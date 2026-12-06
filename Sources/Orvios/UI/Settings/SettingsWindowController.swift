@@ -1,0 +1,64 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+public final class SettingsWindowController: NSObject, NSWindowDelegate {
+    private let registry: UtilityRegistry
+    private let preferences: AppPreferences
+    private let launchAtLogin: LaunchAtLoginManager
+    private let onQuit: () -> Void
+    private let navigation = SettingsNavigationState()
+
+    private var window: NSWindow?
+
+    public init(
+        registry: UtilityRegistry,
+        preferences: AppPreferences,
+        launchAtLogin: LaunchAtLoginManager,
+        onQuit: @escaping () -> Void
+    ) {
+        self.registry = registry
+        self.preferences = preferences
+        self.launchAtLogin = launchAtLogin
+        self.onQuit = onQuit
+        super.init()
+    }
+
+    public func show(utilityID: String? = nil) {
+        if let utilityID {
+            navigation.selection = .utility(utilityID)
+        } else {
+            navigation.selection = .general
+        }
+
+        if window == nil {
+            let rootView = SettingsView(
+                navigation: navigation,
+                registry: registry,
+                preferences: preferences,
+                launchAtLogin: launchAtLogin,
+                onQuit: onQuit
+            )
+            let hosting = NSHostingController(rootView: rootView)
+            let newWindow = NSWindow(contentViewController: hosting)
+            newWindow.title = "orvios Settings"
+            newWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+            newWindow.toolbarStyle = .unified
+            newWindow.setContentSize(NSSize(width: 660, height: 480))
+            newWindow.minSize = NSSize(width: 600, height: 420)
+            newWindow.isReleasedWhenClosed = false
+            newWindow.center()
+            newWindow.delegate = self
+            window = newWindow
+        }
+
+        guard let window else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    public func windowDidBecomeKey(_ notification: Notification) {
+        registry.refreshAllPermissions()
+        launchAtLogin.refresh()
+    }
+}

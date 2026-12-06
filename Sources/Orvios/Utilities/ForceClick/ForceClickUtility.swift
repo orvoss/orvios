@@ -1,0 +1,164 @@
+import Foundation
+import Observation
+import OrviosCore
+import SwiftUI
+
+@MainActor
+@Observable
+public final class ForceClickUtility: OrviosUtility {
+    private static let configStorageKey = "orvios.utility.forceClick.configuration"
+
+    public let descriptor = UtilityDescriptor(
+        id: "force-click-middle-click",
+        name: "Force Click",
+        shortName: "Force Click",
+        subtitle: "Bind Force Click on your trackpad to middle click",
+        symbolName: "hand.tap"
+    )
+
+    public let requiresAccessibilityPermission = true
+    public var onStateChange: (() -> Void)?
+
+    public let permissionManager: AccessibilityPermissionManager
+
+    public var configuration: ForceClickConfiguration {
+        didSet {
+            guard configuration != oldValue else { return }
+            persistConfiguration()
+            eventTap.configuration = configuration
+            reconcileTapLifecycle()
+            onStateChange?()
+        }
+    }
+
+    public private(set) var isTapRunning: Bool = false
+    public private(set) var sessionMiddleClickCount: Int = 0
+
+    private let defaults: UserDefaults
+    private let eventTap: ForceClickEventTap
+
+    public var isEnabled: Bool {
+        get { configuration.isEnabled }
+        set { configuration.isEnabled = newValue }
+    }
+
+    public var healthState: UtilityHealthState {
+        if !configuration.isEnabled {
+            return .disabled
+        }
+        if !permissionManager.isTrusted {
+            return .needsPermission("Accessibility access needed")
+        }
+        if !isTapRunning {
+            return .error("Event tap paused")
+        }
+        return .active
+    }
+
+    public init(
+        permissionManager: AccessibilityPermissionManager,
+        defaults: UserDefaults = .standard
+    ) {
+        self.permissionManager = permissionManager
+        self.defaults = defaults
+        let initialConfig = Self.loadConfiguration(from: defaults)
+        self.configuration = initialConfig
+        self.eventTap = ForceClickEventTap(configuration: initialConfig)
+
+        self.eventTap.onMiddleClickEmitted = { [weak self] in
+            self?.sessionMiddleClickCount += 1
+        }
+        self.eventTap.onTapRunningChanged = { [weak self] running in
+            self?.isTapRunning = running
+            self?.onStateChange?()
+        }
+    }
+
+    public func start() {
+        reconcileTapLifecycle()
+    }
+
+    public func stop() {
+        eventTap.stop()
+        isTapRunning = false
+        onStateChange?()
+    }
+
+    public func refreshPermissions() {
+        _ = permissionManager.refresh()
+        reconcileTapLifecycle()
+    }
+
+    public func restartTap() {
+        eventTap.stop()
+        _ = permissionManager.refresh()
+        reconcileTapLifecycle()
+    }
+
+    public func resetSessionCount() {
+        sessionMiddleClickCount = 0
+    }
+
+    public func requestAccessibilityPermission() {
+        permissionManager.requestPermissionPrompt()
+        reconcileTapLifecycle()
+    }
+
+    public func addExcludedBundle(_ bundleIdentifier: String) {
+        var updated = configuration
+        updated.addExcludedBundle(bundleIdentifier)
+        configuration = updated
+    }
+
+    public func removeExcludedBundle(_ bundleIdentifier: String) {
+        var updated = configuration
+        updated.removeExcludedBundle(bundleIdentifier)
+        configuration = updated
+    }
+
+    public func makePopoverView(openSettings: @escaping () -> Void) -> AnyView {
+        AnyView(
+            ForceClickPopoverView(utility: self, openSettings: openSettings)
+        )
+    }
+
+    public func makeSettingsView() -> AnyView {
+        AnyView(
+            ForceClickSettingsView(utility: self)
+        )
+    }
+
+    private func reconcileTapLifecycle() {
+        guard configuration.isEnabled else {
+            eventTap.stop()
+            isTapRunning = false
+            onStateChange?()
+            return
+        }
+
+        if permissionManager.isTrusted {
+            let started = eventTap.start()
+            isTapRunning = started
+        } else {
+            eventTap.stop()
+            isTapRunning = false
+            permissionManager.startPollingIfNeeded()
+        }
+        onStateChange?()
+    }
+
+    private func persistConfiguration() {
+        if let data = try? JSONEncoder().encode(configuration) {
+            defaults.set(data, forKey: Self.configStorageKey)
+        }
+    }
+
+    private static func loadConfiguration(from defaults: UserDefaults) -> ForceClickConfiguration {
+        guard let data = defaults.data(forKey: Self.configStorageKey),
+              let decoded = try? JSONDecoder().decode(ForceClickConfiguration.self, from: data)
+        else {
+            return ForceClickConfiguration()
+        }
+        return decoded
+    }
+}

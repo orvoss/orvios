@@ -1,0 +1,137 @@
+name: Build macOS App
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "Target architecture (arm64 or universal)"
+        required: false
+        default: "arm64"
+        type: choice
+        options:
+          - arm64
+          - universal
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    name: Build & Test orvios.app
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Check Swift & Xcode
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Run Unit Tests
+        run: swift test
+
+      - name: Build and Package orvios.app
+        env:
+          ARCH: ${{ inputs.arch || 'arm64' }}
+          ORVIOS_BUILD_COMMIT: ${{ github.sha }}
+          ORVIOS_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          export ORVIOS_BUILD_SHORT_COMMIT="${SHORT_SHA}"
+          export ORVIOS_BUILD_DATE="${BUILD_DATE}"
+          echo "BUILT_AT=${BUILD_DATE}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+
+          bash scripts/bundle-app.sh
+
+          ZIP_SHA256=$(shasum -a 256 build/orvios.app.zip | awk '{print $1}')
+          ZIP_SIZE=$(stat -f%z build/orvios.app.zip)
+
+          python3 - "$ZIP_SHA256" "$ZIP_SIZE" <<'PY'
+          import json, os, subprocess, sys
+
+          zip_sha256 = sys.argv[1]
+          zip_size = int(sys.argv[2])
+          repo = os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          short_sha = os.environ["SHORT_SHA"]
+          build_num = int(os.environ["GITHUB_RUN_NUMBER"])
+          built_at = os.environ["BUILT_AT"]
+          run_url = f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+
+          title = subprocess.check_output(
+              ["git", "log", "-1", "--pretty=%s"], text=True
+          ).strip()
+          recent = subprocess.check_output(
+              ["git", "log", "-n", "5", "--pretty=- %h %s"], text=True
+          ).strip()
+
+          manifest = {
+              "sha": sha,
+              "shortSha": short_sha,
+              "buildNumber": build_num,
+              "title": title,
+              "notes": recent,
+              "builtAt": built_at,
+              "downloadURL": f"https://github.com/{repo}/releases/download/latest/orvios.app.zip",
+              "sha256": zip_sha256,
+              "sizeBytes": zip_size,
+              "runURL": run_url,
+          }
+          with open("build/release.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+          cat build/release.json
+
+      - name: Upload orvios.app.zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orvios-macos
+          path: build/orvios.app.zip
+          retention-days: 30
+
+      - name: Publish Rolling Release (latest)
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="latest"
+          NOTES_FILE="build/release_notes.md"
+          {
+            echo "Latest automated macOS build from \`main\`."
+            echo ""
+            echo "- **Commit:** \`${SHORT_SHA}\` (\`${GITHUB_SHA}\`)"
+            echo "- **Build:** #${GITHUB_RUN_NUMBER}"
+            echo "- **Built:** ${BUILT_AT}"
+            echo ""
+            echo "### Recent Changes"
+            git log -n 5 --pretty='- \`%h\` %s'
+          } > "$NOTES_FILE"
+
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/${TAG}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/orvios.app.zip --clobber
+            gh release upload "$TAG" build/release.json --clobber
+            gh release edit "$TAG" \
+              --title "Latest (${SHORT_SHA})" \
+              --notes-file "$NOTES_FILE" \
+              --prerelease=false
+          else
+            gh release create "$TAG" \
+              build/orvios.app.zip \
+              build/release.json \
+              --title "Latest (${SHORT_SHA})" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi
