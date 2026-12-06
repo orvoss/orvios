@@ -31,7 +31,7 @@ final class ForceClickStateMachineTests: XCTestCase {
         XCTAssertEqual(machine.phase, .idle)
     }
 
-    func testForceClickTriggersMiddleClickImmediatelyAndCancelsLeftClick() {
+    func testForceClickTriggersMiddleClickImmediatelyAndCancelsLeftClickOnce() {
         var machine = ForceClickStateMachine()
         let config = ForceClickConfiguration(
             isEnabled: true,
@@ -63,6 +63,7 @@ final class ForceClickStateMachineTests: XCTestCase {
             stage2,
             ForceClickDecision(
                 consumeOriginalEvent: true,
+                cancelPendingLeftClick: true,
                 emitMiddleClickAt: jitterPoint,
                 performHapticFeedback: true
             )
@@ -84,17 +85,18 @@ final class ForceClickStateMachineTests: XCTestCase {
         )
         XCTAssertEqual(postDrag, .consume)
 
-        // Left mouse up must be swallowed so the link does not also open in the current tab.
+        // Left mouse up is swallowed without sending a duplicate synthetic cancel.
         let up = machine.process(
             event: .leftMouseUp(location: PointerPoint(x: 405, y: 304), timestamp: 1.2),
             configuration: config,
             frontmostBundleIdentifier: "com.google.Chrome"
         )
         XCTAssertEqual(up, .consume)
+        XCTAssertFalse(up.cancelPendingLeftClick)
         XCTAssertEqual(machine.phase, .idle)
     }
 
-    func testForceClickOnReleaseTimingEmitsMiddleClickOnMouseUp() {
+    func testForceClickOnReleaseTimingEmitsMiddleClickAndCancelsLeftClickOnMouseUp() {
         var machine = ForceClickStateMachine()
         let config = ForceClickConfiguration(
             isEnabled: true,
@@ -116,6 +118,7 @@ final class ForceClickStateMachineTests: XCTestCase {
             frontmostBundleIdentifier: "com.apple.Safari"
         )
         XCTAssertEqual(stage2, .consume)
+        XCTAssertFalse(stage2.cancelPendingLeftClick)
 
         let up = machine.process(
             event: .leftMouseUp(location: PointerPoint(x: 404, y: 303), timestamp: 1.25),
@@ -126,10 +129,63 @@ final class ForceClickStateMachineTests: XCTestCase {
             up,
             ForceClickDecision(
                 consumeOriginalEvent: true,
+                cancelPendingLeftClick: true,
                 emitMiddleClickAt: stage2Point,
                 performHapticFeedback: false
             )
         )
+        XCTAssertEqual(machine.phase, .idle)
+    }
+
+    func testOnReleaseForceClickCanBeAbortedByDraggingAway() {
+        var machine = ForceClickStateMachine()
+        let config = ForceClickConfiguration(
+            isEnabled: true,
+            triggerTiming: .onRelease,
+            cancelLeftClick: true,
+            dragTolerancePoints: 8.0
+        )
+
+        _ = machine.process(
+            event: .leftMouseDown(location: origin, timestamp: 1.0),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        let stage2 = machine.process(
+            event: .pressure(stage: 2, pressure: 0.95, location: origin, timestamp: 1.1),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(stage2, .consume)
+
+        // Drag far away before releasing to cancel the armed middle click.
+        let abortDrag = machine.process(
+            event: .leftMouseDragged(location: PointerPoint(x: 450, y: 300), timestamp: 1.15),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(
+            abortDrag,
+            ForceClickDecision(consumeOriginalEvent: true, cancelPendingLeftClick: true)
+        )
+
+        // Subsequent pressure events remain swallowed so Look Up does not appear mid-abort.
+        let strayPressure = machine.process(
+            event: .pressure(stage: 2, pressure: 0.8, location: PointerPoint(x: 450, y: 300), timestamp: 1.18),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(strayPressure, .consume)
+
+        // Release must NOT emit a middle click and must NOT send a duplicate cancel.
+        let up = machine.process(
+            event: .leftMouseUp(location: PointerPoint(x: 450, y: 300), timestamp: 1.25),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(up, .consume)
+        XCTAssertNil(up.emitMiddleClickAt)
+        XCTAssertFalse(up.cancelPendingLeftClick)
         XCTAssertEqual(machine.phase, .idle)
     }
 
@@ -256,6 +312,7 @@ final class ForceClickStateMachineTests: XCTestCase {
         )
         XCTAssertEqual(stage2.emitMiddleClickAt, origin)
         XCTAssertTrue(stage2.consumeOriginalEvent)
+        XCTAssertFalse(stage2.cancelPendingLeftClick)
 
         let up = machine.process(
             event: .leftMouseUp(location: origin, timestamp: 1.2),

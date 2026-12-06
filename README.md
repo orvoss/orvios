@@ -37,17 +37,19 @@ Run the unit tests:
 swift test
 ```
 
-Build and package `build/orvios.app` (Apple Silicon `arm64`):
+Build and package a universal `build/orvios.app` (`arm64` + `x86_64`):
 
 ```bash
 bash scripts/bundle-app.sh
 ```
 
-Build a universal binary (`arm64` + `x86_64`):
+Build an Apple Silicon-only binary (`arm64`):
 
 ```bash
-ARCH=universal bash scripts/bundle-app.sh
+ARCH=arm64 bash scripts/bundle-app.sh
 ```
+
+Optional persistent code signing (preserves macOS Accessibility permission across in-app updates): set `ORVIOS_CODESIGN_IDENTITY` locally, or configure `MACOS_CERT_P12` (base64 `.p12`) and `MACOS_CERT_PASSWORD` in GitHub Actions repository secrets.
 
 Install into `/Applications`:
 

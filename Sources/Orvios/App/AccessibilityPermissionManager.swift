@@ -6,17 +6,29 @@ import Observation
 @MainActor
 @Observable
 public final class AccessibilityPermissionManager {
+    public nonisolated static let postUpdateMarkerKey = "orvios.updater.justUpdatedFromCommit"
+
     public private(set) var isTrusted: Bool
     public private(set) var isSystemForceClickSuppressed: Bool = false
+    public private(set) var didUpdateSinceLastTrust: Bool = false
 
     public var onTrustChanged: ((Bool) -> Void)?
 
     @ObservationIgnored
     private nonisolated(unsafe) var pollingTask: Task<Void, Never>?
+    private let defaults: UserDefaults
 
-    public init() {
-        self.isTrusted = Self.checkSystemTrust(prompt: false)
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let trusted = Self.checkSystemTrust(prompt: false)
+        self.isTrusted = trusted
         self.isSystemForceClickSuppressed = Self.readForceClickSuppressed()
+        if trusted {
+            defaults.removeObject(forKey: Self.postUpdateMarkerKey)
+            self.didUpdateSinceLastTrust = false
+        } else {
+            self.didUpdateSinceLastTrust = defaults.string(forKey: Self.postUpdateMarkerKey) != nil
+        }
     }
 
     deinit {
@@ -30,6 +42,13 @@ public final class AccessibilityPermissionManager {
 
         if newSuppressed != isSystemForceClickSuppressed {
             isSystemForceClickSuppressed = newSuppressed
+        }
+
+        if newTrust {
+            if didUpdateSinceLastTrust {
+                didUpdateSinceLastTrust = false
+            }
+            defaults.removeObject(forKey: Self.postUpdateMarkerKey)
         }
 
         if newTrust != isTrusted {

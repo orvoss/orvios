@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 APP_NAME="orvios"
-ARCH="${ARCH:-arm64}"
+ARCH="${ARCH:-universal}"
 BUILD_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
 ZIP_PATH="${BUILD_DIR}/${APP_NAME}.app.zip"
@@ -52,8 +52,17 @@ fi
 echo "==> Generating AppIcon.icns..."
 swift "${ROOT_DIR}/scripts/generate-icon.swift" "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
-echo "==> Ad-hoc signing ${APP_BUNDLE}..."
-codesign --force --deep --sign - "$APP_BUNDLE"
+if [[ -n "${ORVIOS_CODESIGN_IDENTITY:-}" ]]; then
+  echo "==> Signing ${APP_BUNDLE} with identity '${ORVIOS_CODESIGN_IDENTITY}'..."
+  SIGN_ARGS=(--force --deep --sign "${ORVIOS_CODESIGN_IDENTITY}")
+  if [[ "${ORVIOS_CODESIGN_IDENTITY}" == "Developer ID Application:"* || "${ORVIOS_CODESIGN_HARDENED:-0}" == "1" ]]; then
+    SIGN_ARGS+=(--options runtime --timestamp)
+  fi
+  codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
+else
+  echo "==> Ad-hoc signing ${APP_BUNDLE}..."
+  codesign --force --deep --sign - "$APP_BUNDLE"
+fi
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> Verifying binary architectures..."

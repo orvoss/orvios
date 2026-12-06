@@ -40,6 +40,10 @@ public final class AppUpdateManager {
     @ObservationIgnored
     private var timerTask: Task<Void, Never>?
     @ObservationIgnored
+    private var startupCheckTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var autoDismissTask: Task<Void, Never>?
+    @ObservationIgnored
     private var checkTask: Task<Void, Never>?
     @ObservationIgnored
     private var installTask: Task<Void, Never>?
@@ -47,6 +51,16 @@ public final class AppUpdateManager {
     private var activeDownloadTask: URLSessionDownloadTask?
     @ObservationIgnored
     private var dismissedUpdateSHA: String?
+
+    public nonisolated static var currentArchitecture: String {
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "unknown"
+        #endif
+    }
 
     public init() {}
 
@@ -141,7 +155,8 @@ public final class AppUpdateManager {
     public func start(autoCheckEnabled: Bool) {
         if autoCheckEnabled {
             startPeriodicChecks()
-            Task { [weak self] in
+            startupCheckTask?.cancel()
+            startupCheckTask = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled else { return }
                 self?.checkForUpdates(userInitiated: false)
@@ -160,6 +175,8 @@ public final class AppUpdateManager {
 
     public func stop() {
         stopPeriodicChecks()
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
         checkTask?.cancel()
         checkTask = nil
     }
@@ -180,6 +197,8 @@ public final class AppUpdateManager {
     }
 
     public func stopPeriodicChecks() {
+        startupCheckTask?.cancel()
+        startupCheckTask = nil
         timerTask?.cancel()
         timerTask = nil
     }
@@ -189,6 +208,8 @@ public final class AppUpdateManager {
     public func checkForUpdates(userInitiated: Bool = false) {
         guard !isBusy else { return }
         checkTask?.cancel()
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
 
         if userInitiated {
             dismissedUpdateSHA = nil
@@ -214,6 +235,7 @@ public final class AppUpdateManager {
                     self.status = .upToDate
                     if userInitiated {
                         self.isBannerVisible = true
+                        self.scheduleUpToDateAutoDismiss()
                     }
                 }
             } catch is CancellationError {
@@ -230,7 +252,20 @@ public final class AppUpdateManager {
         }
     }
 
+    private func scheduleUpToDateAutoDismiss() {
+        autoDismissTask?.cancel()
+        autoDismissTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self else { return }
+            if case .upToDate = self.status {
+                self.isBannerVisible = false
+            }
+        }
+    }
+
     public func dismissBanner() {
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
         if case .updateAvailable = status {
             dismissedUpdateSHA = latestRelease?.sha
         }
@@ -246,7 +281,7 @@ public final class AppUpdateManager {
     }
 
     public func openReleasePage() {
-        let urlString = latestRelease?.runURL ?? Self.releasesPageURL
+        let urlString = latestRelease?.releaseURL ?? Self.releasesPageURL
         if let url = URL(string: urlString) {
             NSWorkspace.shared.open(url)
         }
@@ -255,7 +290,18 @@ public final class AppUpdateManager {
     public func downloadAndInstallUpdate() {
         guard !isBusy, let manifest = latestRelease else { return }
 
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
         isBannerVisible = true
+
+        guard UpdateDownloadPolicy.isCompatibleArchitecture(
+            manifestArch: manifest.arch,
+            currentArch: Self.currentArchitecture
+        ) else {
+            let releaseArch = manifest.arch ?? "unknown"
+            status = .failed("Latest release is built for \(releaseArch), which is incompatible with this Mac (\(Self.currentArchitecture)).")
+            return
+        }
 
         let targetAppPath = Bundle.main.bundlePath
         let parentDir = (targetAppPath as NSString).deletingLastPathComponent
@@ -280,8 +326,16 @@ public final class AppUpdateManager {
 
         installTask = Task { [weak self] in
             guard let self else { return }
-            let stagingDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("orvios-update-\(UUID().uuidString)", isDirectory: true)
+            // Prefer staging alongside the target bundle so `mv` is same-volume atomic.
+            let siblingStaging = URL(fileURLWithPath: parentDir, isDirectory: true)
+                .appendingPathComponent(".orvios-update-\(UUID().uuidString)", isDirectory: true)
+            let stagingDir: URL
+            if (try? FileManager.default.createDirectory(at: siblingStaging, withIntermediateDirectories: true)) != nil {
+                stagingDir = siblingStaging
+            } else {
+                stagingDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("orvios-update-\(UUID().uuidString)", isDirectory: true)
+            }
             let zipURL = stagingDir.appendingPathComponent("orvios.app.zip")
             let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
 
@@ -331,13 +385,15 @@ public final class AppUpdateManager {
                         throw AppUpdateError.invalidAppBundle
                     }
 
-                    if let expectedBundleID,
-                       let extractedBundleID = extractedBundle.bundleIdentifier,
-                       extractedBundleID != expectedBundleID {
-                        throw AppUpdateError.bundleIdentifierMismatch(
-                            expected: expectedBundleID,
-                            actual: extractedBundleID
-                        )
+                    if let expectedBundleID {
+                        guard let extractedBundleID = extractedBundle.bundleIdentifier,
+                              extractedBundleID == expectedBundleID
+                        else {
+                            throw AppUpdateError.bundleIdentifierMismatch(
+                                expected: expectedBundleID,
+                                actual: extractedBundle.bundleIdentifier ?? "<missing>"
+                            )
+                        }
                     }
 
                     // Best-effort clear quarantine attribute on extracted bundle.
@@ -352,6 +408,11 @@ public final class AppUpdateManager {
                 }
 
                 try Task.checkCancellation()
+
+                // Record that we just updated so the next launch can offer a helpful hint
+                // if macOS TCC requires re-toggling Accessibility for an ad-hoc build.
+                let previousMarker = self.installedBuild.commit ?? self.installedBuild.shortVersion
+                UserDefaults.standard.set(previousMarker, forKey: AccessibilityPermissionManager.postUpdateMarkerKey)
 
                 // 3. Spawn detached swap-and-relaunch helper, then terminate
                 try Self.launchSwapHelper(
@@ -389,7 +450,23 @@ public final class AppUpdateManager {
         )
         request.setValue("orvios-updater", forHTTPHeaderField: "User-Agent")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let redirectDelegate = TrustedRedirectSessionDelegate()
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        let session = URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            if let redirectError = redirectDelegate.redirectError {
+                throw redirectError
+            }
+            throw error
+        }
+
         guard let http = response as? HTTPURLResponse else {
             throw AppUpdateError.networkError("Invalid server response.")
         }
@@ -790,5 +867,31 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
         } else {
             finish(with: .failure(AppUpdateError.networkError("Download did not produce a file.")))
         }
+    }
+}
+
+private final class TrustedRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _redirectError: Error?
+
+    var redirectError: Error? {
+        get { lock.lock(); defer { lock.unlock() }; return _redirectError }
+        set { lock.lock(); _redirectError = newValue; lock.unlock() }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, UpdateDownloadPolicy.isTrustedRedirectTarget(url) else {
+            redirectError = AppUpdateError.untrustedRedirect(request.url?.host ?? "unknown")
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(request)
     }
 }

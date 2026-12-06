@@ -55,7 +55,7 @@ public enum UtilityTileClickBehavior: String, CaseIterable, Codable, Sendable, I
         case .openControls:
             return "Click an icon to expand its controls. Right-click or Option-click to toggle immediately."
         case .quickToggle:
-            return "Click an icon to toggle immediately. Right-click or click the details dot to expand controls."
+            return "Click an icon to toggle immediately. Right-click or Option-click to expand controls."
         }
     }
 }

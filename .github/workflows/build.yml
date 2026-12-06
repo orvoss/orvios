@@ -8,16 +8,21 @@ on:
   workflow_dispatch:
     inputs:
       arch:
-        description: "Target architecture (arm64 or universal)"
+        description: "Target architecture (universal or arm64)"
         required: false
-        default: "arm64"
+        default: "universal"
         type: choice
         options:
-          - arm64
           - universal
+          - arm64
 
 permissions:
   contents: write
+
+# Serialize builds on main so rolling release uploads never race; cancel superseded PR builds.
+concurrency:
+  group: build-macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   build-and-test:
@@ -37,25 +42,57 @@ jobs:
       - name: Run Unit Tests
         run: swift test
 
+      - name: Import Signing Certificate (Optional)
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ github.run_id }}-orvios-keychain
+        run: |
+          if [[ -z "${MACOS_CERT_P12:-}" || -z "${MACOS_CERT_PASSWORD:-}" ]]; then
+            echo "No signing certificate secrets configured; falling back to ad-hoc signing."
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/orvios-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/orvios-cert.p12"
+
+          printf '%s' "$MACOS_CERT_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' 'NR==1{print $2}')
+          if [[ -n "$IDENTITY" ]]; then
+            echo "ORVIOS_CODESIGN_IDENTITY=${IDENTITY}" >> "$GITHUB_ENV"
+            echo "Configured signing identity: ${IDENTITY}"
+          fi
+          rm -f "$CERT_PATH"
+
       - name: Build and Package orvios.app
         env:
-          ARCH: ${{ inputs.arch || 'arm64' }}
+          ARCH: ${{ inputs.arch || 'universal' }}
           ORVIOS_BUILD_COMMIT: ${{ github.sha }}
           ORVIOS_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           SHORT_SHA="${GITHUB_SHA:0:7}"
+          VERSIONED_ZIP="build/orvios-${SHORT_SHA}.app.zip"
           export SHORT_SHA
           export BUILT_AT="${BUILD_DATE}"
+          export TARGET_ARCH="${ARCH}"
           export ORVIOS_BUILD_SHORT_COMMIT="${SHORT_SHA}"
           export ORVIOS_BUILD_DATE="${BUILD_DATE}"
           echo "BUILT_AT=${BUILD_DATE}" >> "$GITHUB_ENV"
           echo "SHORT_SHA=${SHORT_SHA}" >> "$GITHUB_ENV"
+          echo "TARGET_ARCH=${ARCH}" >> "$GITHUB_ENV"
 
           bash scripts/bundle-app.sh
+          cp build/orvios.app.zip "$VERSIONED_ZIP"
 
-          ZIP_SHA256=$(shasum -a 256 build/orvios.app.zip | awk '{print $1}')
-          ZIP_SIZE=$(stat -f%z build/orvios.app.zip)
+          ZIP_SHA256=$(shasum -a 256 "$VERSIONED_ZIP" | awk '{print $1}')
+          ZIP_SIZE=$(stat -f%z "$VERSIONED_ZIP")
 
           python3 - "$ZIP_SHA256" "$ZIP_SIZE" <<'PY'
           import json, os, subprocess, sys
@@ -65,9 +102,11 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           sha = os.environ["GITHUB_SHA"]
           short_sha = os.environ["SHORT_SHA"]
+          arch = os.environ["TARGET_ARCH"]
           build_num = int(os.environ["GITHUB_RUN_NUMBER"])
           built_at = os.environ["BUILT_AT"]
           run_url = f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          release_url = f"https://github.com/{repo}/releases/tag/latest"
 
           title = subprocess.check_output(
               ["git", "log", "-1", "--pretty=%s"], text=True
@@ -83,9 +122,11 @@ jobs:
               "title": title,
               "notes": recent,
               "builtAt": built_at,
-              "downloadURL": f"https://github.com/{repo}/releases/download/latest/orvios.app.zip",
+              "arch": arch,
+              "downloadURL": f"https://github.com/{repo}/releases/download/latest/orvios-{short_sha}.app.zip",
               "sha256": zip_sha256,
               "sizeBytes": zip_size,
+              "releaseURL": release_url,
               "runURL": run_url,
           }
           with open("build/release.json", "w", encoding="utf-8") as f:
@@ -107,11 +148,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="latest"
+          VERSIONED_ASSET="orvios-${SHORT_SHA}.app.zip"
           NOTES_FILE="build/release_notes.md"
           {
             echo "Latest automated macOS build from \`main\`."
             echo ""
             echo "- **Commit:** \`${SHORT_SHA}\` (\`${GITHUB_SHA}\`)"
+            echo "- **Architecture:** \`${TARGET_ARCH}\`"
             echo "- **Build:** #${GITHUB_RUN_NUMBER}"
             echo "- **Built:** ${BUILT_AT}"
             echo ""
@@ -123,6 +166,9 @@ jobs:
           git push -f origin "refs/tags/${TAG}"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # Upload immutable versioned zip first, then convenience copy, then release.json LAST
+            # so clients fetching release.json never race against an asset upload or stale CDN entry.
+            gh release upload "$TAG" "build/${VERSIONED_ASSET}" --clobber
             gh release upload "$TAG" build/orvios.app.zip --clobber
             gh release upload "$TAG" build/release.json --clobber
             gh release edit "$TAG" \
@@ -131,9 +177,19 @@ jobs:
               --prerelease=false
           else
             gh release create "$TAG" \
+              "build/${VERSIONED_ASSET}" \
               build/orvios.app.zip \
               build/release.json \
               --title "Latest (${SHORT_SHA})" \
               --notes-file "$NOTES_FILE" \
               --latest
           fi
+
+          # Prune older versioned zip assets while keeping the newest 3 for in-flight downloads.
+          OLD_ASSETS=$(gh release view "$TAG" --json assets --jq \
+            '.assets | map(select(.name | test("^orvios-[0-9a-f]{7,}\\.app\\.zip$"))) | sort_by(.updatedAt) | reverse | .[3:] | .[].name')
+          for asset in $OLD_ASSETS; do
+            if [[ -n "$asset" && "$asset" != "$VERSIONED_ASSET" ]]; then
+              gh release delete-asset "$TAG" "$asset" --yes || true
+            fi
+          done

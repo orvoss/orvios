@@ -26,6 +26,7 @@ final class ForceClickConfigurationTests: XCTestCase {
     }
 
     func testCodableRoundTrip() throws {
+        let shortcut = GlobalHotkey(keyCode: 3, modifiers: [.control, .option])
         let original = ForceClickConfiguration(
             isEnabled: true,
             triggerTiming: .onRelease,
@@ -33,10 +34,41 @@ final class ForceClickConfigurationTests: XCTestCase {
             preserveModifierKeys: true,
             extraHapticFeedback: true,
             dragTolerancePoints: 12.5,
-            excludedBundleIdentifiers: ["com.apple.Preview"]
+            excludedBundleIdentifiers: ["com.apple.Preview"],
+            toggleShortcut: shortcut
         )
         let data = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(ForceClickConfiguration.self, from: data)
         XCTAssertEqual(decoded, original)
+    }
+
+    func testLegacyConfigurationDecodesWithoutToggleShortcut() throws {
+        let legacyJSON = """
+        {
+          "isEnabled": true,
+          "triggerTiming": "onForceClick",
+          "cancelLeftClick": true,
+          "preserveModifierKeys": true,
+          "extraHapticFeedback": false,
+          "dragTolerancePoints": 8.0,
+          "excludedBundleIdentifiers": ["com.apple.Preview"]
+        }
+        """
+        let decoded = try JSONDecoder().decode(ForceClickConfiguration.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decoded.toggleShortcut)
+        XCTAssertEqual(decoded.excludedBundleIdentifiers, ["com.apple.Preview"])
+    }
+
+    func testGlobalHotkeyValidationAndFormatting() {
+        let valid = GlobalHotkey(keyCode: 3, modifiers: [.control, .option])
+        XCTAssertTrue(valid.isValidGlobalShortcut)
+        XCTAssertEqual(valid.displayString, "⌃⌥F")
+
+        let shiftOnly = GlobalHotkey(keyCode: 3, modifiers: [.shift])
+        XCTAssertFalse(shiftOnly.isValidGlobalShortcut)
+
+        let noModifiers = GlobalHotkey(keyCode: 49, modifiers: [])
+        XCTAssertFalse(noModifiers.isValidGlobalShortcut)
+        XCTAssertEqual(noModifiers.displayString, "Space")
     }
 }

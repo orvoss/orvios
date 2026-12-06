@@ -11,6 +11,7 @@ public final class StatusBarController: NSObject {
     private let onQuit: () -> Void
 
     private let statusItem: NSStatusItem
+    private var statusBadgeView: NSView?
     private var panel: UtilityBarPanel?
     private var hostingView: NSHostingView<UtilityBarView>?
     private nonisolated(unsafe) var globalClickMonitor: Any?
@@ -66,11 +67,55 @@ public final class StatusBarController: NSObject {
             button.image = image
         }
 
+        // Dim subtly when all utilities are turned off and nothing needs attention.
+        let allDisabled = !registry.needsAttention && registry.activeUtilitiesCount == 0
+        button.alphaValue = (allDisabled && !isPanelVisible) ? 0.55 : 1.0
+
+        // Render a subtle indicator dot without breaking SF Symbol template tinting.
+        let badgeColor: NSColor?
+        if registry.needsAttention {
+            badgeColor = .systemOrange
+        } else if updateManager.hasUpdate && !updateManager.isBusy {
+            badgeColor = .controlAccentColor
+        } else {
+            badgeColor = nil
+        }
+        updateStatusBadge(on: button, color: badgeColor)
+
         if updateManager.hasUpdate, let shortSha = updateManager.latestRelease?.shortSha {
             button.toolTip = "\(registry.statusSummary) • Update available (\(shortSha))"
         } else {
             button.toolTip = registry.statusSummary
         }
+    }
+
+    private func updateStatusBadge(on button: NSStatusBarButton, color: NSColor?) {
+        guard let color else {
+            statusBadgeView?.isHidden = true
+            return
+        }
+
+        let badge: NSView
+        if let existing = statusBadgeView {
+            badge = existing
+        } else {
+            let dot = NSView(frame: .zero)
+            dot.wantsLayer = true
+            dot.translatesAutoresizingMaskIntoConstraints = false
+            dot.layer?.cornerRadius = 2.75
+            button.addSubview(dot)
+            NSLayoutConstraint.activate([
+                dot.widthAnchor.constraint(equalToConstant: 5.5),
+                dot.heightAnchor.constraint(equalToConstant: 5.5),
+                dot.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -3),
+                dot.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -3)
+            ])
+            statusBadgeView = dot
+            badge = dot
+        }
+
+        badge.layer?.backgroundColor = color.cgColor
+        badge.isHidden = false
     }
 
     public func showPanel(autoSelectAttentionUtility: Bool = false) {
@@ -184,9 +229,11 @@ public final class StatusBarController: NSObject {
         quitItem.target = self
         menu.addItem(quitItem)
 
-        statusItem.menu = menu
-        button.performClick(nil)
-        statusItem.menu = nil
+        menu.popUp(
+            positioning: nil,
+            at: NSPoint(x: 0, y: button.bounds.height + 4),
+            in: button
+        )
     }
 
     private func makeUpdateMenuItem() -> NSMenuItem {

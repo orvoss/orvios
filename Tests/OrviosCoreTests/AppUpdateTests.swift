@@ -5,7 +5,8 @@ final class AppUpdateTests: XCTestCase {
     private func sampleManifest(
         sha: String = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
         shortSha: String = "bbbbbbb",
-        buildNumber: Int? = 5
+        buildNumber: Int? = 5,
+        arch: String? = "universal"
     ) -> AppReleaseManifest {
         AppReleaseManifest(
             sha: sha,
@@ -14,9 +15,11 @@ final class AppUpdateTests: XCTestCase {
             title: "Add menu bar self-updater",
             notes: "- bbbbbbb Add menu bar self-updater\n- aaaaaaa Initial scaffold",
             builtAt: "2026-12-06T12:30:00Z",
-            downloadURL: "https://github.com/orvoss/orvios/releases/download/latest/orvios.app.zip",
+            arch: arch,
+            downloadURL: "https://github.com/orvoss/orvios/releases/download/latest/orvios-\(shortSha).app.zip",
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
             sizeBytes: 2_500_000,
+            releaseURL: "https://github.com/orvoss/orvios/releases/tag/latest",
             runURL: "https://github.com/orvoss/orvios/actions/runs/123"
         )
     }
@@ -30,9 +33,11 @@ final class AppUpdateTests: XCTestCase {
           "title": "Fix force click",
           "notes": "- 1234567 Fix force click\\n\\n  - 0000000 Initial\\n",
           "builtAt": "2026-12-06T12:00:00Z",
-          "downloadURL": "https://github.com/orvoss/orvios/releases/download/latest/orvios.app.zip",
+          "arch": "universal",
+          "downloadURL": "https://github.com/orvoss/orvios/releases/download/latest/orvios-1234567.app.zip",
           "sha256": "deadbeef",
           "sizeBytes": 1048576,
+          "releaseURL": "https://github.com/orvoss/orvios/releases/tag/latest",
           "runURL": "https://github.com/orvoss/orvios/actions/runs/42"
         }
         """
@@ -40,6 +45,8 @@ final class AppUpdateTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AppReleaseManifest.self, from: Data(json.utf8))
         XCTAssertEqual(decoded.shortSha, "1234567")
         XCTAssertEqual(decoded.buildNumber, 4)
+        XCTAssertEqual(decoded.arch, "universal")
+        XCTAssertEqual(decoded.releaseURL, "https://github.com/orvoss/orvios/releases/tag/latest")
         XCTAssertEqual(decoded.noteLines, ["- 1234567 Fix force click", "- 0000000 Initial"])
         XCTAssertNotNil(decoded.formattedSize)
     }
@@ -102,9 +109,9 @@ final class AppUpdateTests: XCTestCase {
         XCTAssertTrue(UpdateComparison.hasUpdate(installed: unstampedApp, latest: sampleManifest()))
     }
 
-    func testDownloadPolicyValidatesGitHubRepoAndRejectsUntrustedHosts() {
+    func testDownloadPolicyValidatesGitHubRepoAndRejectsTraversalAndUntrustedHosts() {
         let valid = UpdateDownloadPolicy.validatedDownloadURL(
-            "https://github.com/orvoss/orvios/releases/download/latest/orvios.app.zip",
+            "https://github.com/orvoss/orvios/releases/download/latest/orvios-bbbbbbb.app.zip",
             repository: "orvoss/orvios"
         )
         XCTAssertNotNil(valid)
@@ -114,6 +121,19 @@ final class AppUpdateTests: XCTestCase {
             repository: "orvoss/orvios"
         )
         XCTAssertNil(wrongRepo)
+
+        let pathTraversal = UpdateDownloadPolicy.validatedDownloadURL(
+            "https://github.com/orvoss/orvios/../../attacker/repo/releases/download/v1/evil.zip",
+            repository: "orvoss/orvios"
+        )
+        XCTAssertNil(pathTraversal)
+
+        // Direct CDN URLs must not bypass the initial repository check; they are allowed on redirects only.
+        let directCDN = UpdateDownloadPolicy.validatedDownloadURL(
+            "https://objects.githubusercontent.com/github-production-release-asset/123",
+            repository: "orvoss/orvios"
+        )
+        XCTAssertNil(directCDN)
 
         let insecureHTTP = UpdateDownloadPolicy.validatedDownloadURL(
             "http://github.com/orvoss/orvios/releases/download/latest/orvios.app.zip",
@@ -137,6 +157,15 @@ final class AppUpdateTests: XCTestCase {
                 URL(string: "https://evil.example.com/payload.zip")!
             )
         )
+    }
+
+    func testArchitectureCompatibility() {
+        XCTAssertTrue(UpdateDownloadPolicy.isCompatibleArchitecture(manifestArch: "universal", currentArch: "arm64"))
+        XCTAssertTrue(UpdateDownloadPolicy.isCompatibleArchitecture(manifestArch: "universal", currentArch: "x86_64"))
+        XCTAssertTrue(UpdateDownloadPolicy.isCompatibleArchitecture(manifestArch: nil, currentArch: "arm64"))
+        XCTAssertTrue(UpdateDownloadPolicy.isCompatibleArchitecture(manifestArch: "arm64", currentArch: "arm64"))
+        XCTAssertFalse(UpdateDownloadPolicy.isCompatibleArchitecture(manifestArch: "arm64", currentArch: "x86_64"))
+        XCTAssertFalse(UpdateDownloadPolicy.isCompatibleArchitecture(manifestArch: "x86_64", currentArch: "arm64"))
     }
 
     func testInstallTargetValidation() {

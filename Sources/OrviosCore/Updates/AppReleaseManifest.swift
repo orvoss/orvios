@@ -8,9 +8,11 @@ public struct AppReleaseManifest: Codable, Equatable, Sendable {
     public let title: String
     public let notes: String?
     public let builtAt: String?
+    public let arch: String?
     public let downloadURL: String
     public let sha256: String
     public let sizeBytes: Int64?
+    public let releaseURL: String?
     public let runURL: String?
 
     public init(
@@ -20,9 +22,11 @@ public struct AppReleaseManifest: Codable, Equatable, Sendable {
         title: String,
         notes: String?,
         builtAt: String?,
+        arch: String? = nil,
         downloadURL: String,
         sha256: String,
         sizeBytes: Int64?,
+        releaseURL: String? = nil,
         runURL: String?
     ) {
         self.sha = sha
@@ -31,9 +35,11 @@ public struct AppReleaseManifest: Codable, Equatable, Sendable {
         self.title = title
         self.notes = notes
         self.builtAt = builtAt
+        self.arch = arch
         self.downloadURL = downloadURL
         self.sha256 = sha256
         self.sizeBytes = sizeBytes
+        self.releaseURL = releaseURL
         self.runURL = runURL
     }
 
@@ -120,19 +126,24 @@ public enum UpdateDownloadPolicy {
         "github-releases.githubusercontent.com"
     ]
 
-    /// Returns the URL only if it is HTTPS, on a trusted GitHub host, and (for `github.com`)
-    /// under `/<repository>/`.
+    /// Returns the URL only if it is HTTPS on `github.com` under `/<repository>/`
+    /// with no `..` path traversal segments. Redirects to GitHub's CDN hosts are
+    /// validated separately by `isTrustedRedirectTarget(_:)`.
     public static func validatedDownloadURL(_ string: String, repository: String) -> URL? {
         guard let url = URL(string: string),
               url.scheme?.lowercased() == "https",
               let host = url.host?.lowercased(),
-              trustedHosts.contains(host)
+              host == "github.com"
         else { return nil }
 
-        if host == "github.com" {
-            let repoPrefix = "/\(repository.lowercased())/"
-            guard url.path.lowercased().hasPrefix(repoPrefix) else { return nil }
+        let components = url.pathComponents
+        guard !components.contains(".."), !components.contains(".") else {
+            return nil
         }
+
+        let normalizedPath = url.standardized.path.lowercased()
+        let repoPrefix = "/\(repository.lowercased())/"
+        guard normalizedPath.hasPrefix(repoPrefix) else { return nil }
         return url
     }
 
@@ -142,6 +153,19 @@ public enum UpdateDownloadPolicy {
               let host = url.host?.lowercased()
         else { return false }
         return trustedHosts.contains(host)
+    }
+
+    /// Returns `true` if a release built for `manifestArch` can run on `currentArch` (`arm64` or `x86_64`).
+    public static func isCompatibleArchitecture(manifestArch: String?, currentArch: String) -> Bool {
+        guard let manifestArch = manifestArch?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !manifestArch.isEmpty
+        else {
+            return true
+        }
+        if manifestArch == "universal" {
+            return true
+        }
+        return manifestArch == currentArch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     /// Validates that the currently running app bundle can safely be replaced in-place.

@@ -37,6 +37,7 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
     public var extraHapticFeedback: Bool
     public var dragTolerancePoints: Double
     public var excludedBundleIdentifiers: [String]
+    public var toggleShortcut: GlobalHotkey?
 
     public init(
         isEnabled: Bool = true,
@@ -45,7 +46,8 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
         preserveModifierKeys: Bool = true,
         extraHapticFeedback: Bool = false,
         dragTolerancePoints: Double = ForceClickConfiguration.defaultDragTolerancePoints,
-        excludedBundleIdentifiers: [String] = []
+        excludedBundleIdentifiers: [String] = [],
+        toggleShortcut: GlobalHotkey? = nil
     ) {
         self.isEnabled = isEnabled
         self.triggerTiming = triggerTiming
@@ -54,6 +56,42 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
         self.extraHapticFeedback = extraHapticFeedback
         self.dragTolerancePoints = Self.clampDragTolerance(dragTolerancePoints)
         self.excludedBundleIdentifiers = Self.normalizeBundleIdentifiers(excludedBundleIdentifiers)
+        self.toggleShortcut = toggleShortcut
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled
+        case triggerTiming
+        case cancelLeftClick
+        case preserveModifierKeys
+        case extraHapticFeedback
+        case dragTolerancePoints
+        case excludedBundleIdentifiers
+        case toggleShortcut
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        let triggerTiming = try container.decodeIfPresent(ForceClickTriggerTiming.self, forKey: .triggerTiming) ?? .onForceClick
+        let cancelLeftClick = try container.decodeIfPresent(Bool.self, forKey: .cancelLeftClick) ?? true
+        let preserveModifierKeys = try container.decodeIfPresent(Bool.self, forKey: .preserveModifierKeys) ?? true
+        let extraHapticFeedback = try container.decodeIfPresent(Bool.self, forKey: .extraHapticFeedback) ?? false
+        let dragTolerancePoints = try container.decodeIfPresent(Double.self, forKey: .dragTolerancePoints)
+            ?? ForceClickConfiguration.defaultDragTolerancePoints
+        let excludedBundleIdentifiers = try container.decodeIfPresent([String].self, forKey: .excludedBundleIdentifiers) ?? []
+        let toggleShortcut = try container.decodeIfPresent(GlobalHotkey.self, forKey: .toggleShortcut)
+
+        self.init(
+            isEnabled: isEnabled,
+            triggerTiming: triggerTiming,
+            cancelLeftClick: cancelLeftClick,
+            preserveModifierKeys: preserveModifierKeys,
+            extraHapticFeedback: extraHapticFeedback,
+            dragTolerancePoints: dragTolerancePoints,
+            excludedBundleIdentifiers: excludedBundleIdentifiers,
+            toggleShortcut: toggleShortcut
+        )
     }
 
     public func isBundleExcluded(_ bundleIdentifier: String?) -> Bool {

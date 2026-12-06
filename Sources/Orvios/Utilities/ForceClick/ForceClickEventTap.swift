@@ -9,17 +9,21 @@ public final class ForceClickEventTap {
     private static let syntheticEventTag: Int64 = 0x4F525649 // "ORVI"
     private static let gestureRawValue: UInt32 = UInt32(NSEvent.EventType.gesture.rawValue)   // 29
     private static let pressureRawValue: UInt32 = UInt32(NSEvent.EventType.pressure.rawValue) // 34
+    private static let offScreenCancelPoint = CGPoint(x: -100_000, y: -100_000)
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
     private var stateMachine = ForceClickStateMachine()
     private var frontmostBundleIdentifier: String?
-    private var workspaceObserver: NSObjectProtocol?
+    private var activePressBundleIdentifier: String?
+    private var lastMouseLocation: CGPoint?
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     public var configuration: ForceClickConfiguration {
         didSet {
             if !configuration.isEnabled {
                 stateMachine.reset()
+                activePressBundleIdentifier = nil
             }
         }
     }
@@ -38,14 +42,15 @@ public final class ForceClickEventTap {
     public init(configuration: ForceClickConfiguration) {
         self.configuration = configuration
         self.frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        installWorkspaceObserver()
+        installWorkspaceObservers()
     }
 
     deinit {
         stop()
-        if let workspaceObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
+        workspaceObservers.removeAll()
     }
 
     @discardableResult
@@ -56,6 +61,8 @@ public final class ForceClickEventTap {
         }
 
         frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        activePressBundleIdentifier = nil
+        lastMouseLocation = nil
         stateMachine.reset()
 
         let eventMask: CGEventMask =
@@ -94,6 +101,8 @@ public final class ForceClickEventTap {
 
     public func stop() {
         stateMachine.reset()
+        activePressBundleIdentifier = nil
+        lastMouseLocation = nil
 
         if let tap = eventTap {
             CGEvent.tapEnable(tap: tap, enable: false)
@@ -108,14 +117,50 @@ public final class ForceClickEventTap {
         isRunning = false
     }
 
-    private func installWorkspaceObserver() {
-        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+    private func installWorkspaceObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+
+        let activateObserver = center.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
         ) { [weak self] notification in
             let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             self?.frontmostBundleIdentifier = app?.bundleIdentifier
+        }
+
+        let wakeObserver = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.recoverAfterSystemResume()
+        }
+
+        let sessionObserver = center.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.recoverAfterSystemResume()
+        }
+
+        workspaceObservers = [activateObserver, wakeObserver, sessionObserver]
+    }
+
+    private func recoverAfterSystemResume() {
+        stateMachine.reset()
+        activePressBundleIdentifier = nil
+        lastMouseLocation = nil
+        frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+
+        guard let tap = eventTap else { return }
+        if !CGEvent.tapIsEnabled(tap: tap) {
+            CGEvent.tapEnable(tap: tap, enable: true)
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                stop()
+                _ = start()
+            }
         }
     }
 
@@ -133,6 +178,8 @@ public final class ForceClickEventTap {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            activePressBundleIdentifier = nil
+            lastMouseLocation = nil
             _ = stateMachine.process(
                 event: .tapReset,
                 configuration: configuration,
@@ -154,11 +201,39 @@ public final class ForceClickEventTap {
             return Unmanaged.passUnretained(event)
         }
 
+        let targetBundleID: String?
+        switch inputEvent {
+        case .leftMouseDown(let loc, _):
+            if configuration.excludedBundleIdentifiers.isEmpty {
+                activePressBundleIdentifier = frontmostBundleIdentifier
+            } else {
+                activePressBundleIdentifier = Self.bundleIdentifierUnderCursor(
+                    at: CGPoint(x: loc.x, y: loc.y)
+                ) ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? frontmostBundleIdentifier
+            }
+            targetBundleID = activePressBundleIdentifier
+
+        case .leftMouseUp:
+            targetBundleID = activePressBundleIdentifier ?? frontmostBundleIdentifier
+            activePressBundleIdentifier = nil
+
+        case .tapReset:
+            activePressBundleIdentifier = nil
+            targetBundleID = frontmostBundleIdentifier
+
+        case .leftMouseDragged, .pressure:
+            targetBundleID = activePressBundleIdentifier ?? frontmostBundleIdentifier
+        }
+
         let decision = stateMachine.process(
             event: inputEvent,
             configuration: configuration,
-            frontmostBundleIdentifier: frontmostBundleIdentifier
+            frontmostBundleIdentifier: targetBundleID
         )
+
+        if decision.cancelPendingLeftClick {
+            postSyntheticLeftMouseUpOffScreen()
+        }
 
         if let target = decision.emitMiddleClickAt {
             postMiddleClick(at: CGPoint(x: target.x, y: target.y), flags: event.flags)
@@ -183,6 +258,7 @@ public final class ForceClickEventTap {
         switch type {
         case .leftMouseDown:
             let loc = event.location
+            lastMouseLocation = loc
             return .leftMouseDown(
                 location: PointerPoint(x: Double(loc.x), y: Double(loc.y)),
                 timestamp: timestamp
@@ -190,6 +266,7 @@ public final class ForceClickEventTap {
 
         case .leftMouseDragged:
             let loc = event.location
+            lastMouseLocation = loc
             return .leftMouseDragged(
                 location: PointerPoint(x: Double(loc.x), y: Double(loc.y)),
                 timestamp: timestamp
@@ -197,6 +274,7 @@ public final class ForceClickEventTap {
 
         case .leftMouseUp:
             let loc = event.location
+            lastMouseLocation = loc
             return .leftMouseUp(
                 location: PointerPoint(x: Double(loc.x), y: Double(loc.y)),
                 timestamp: timestamp
@@ -209,7 +287,8 @@ public final class ForceClickEventTap {
                 guard let nsEvent = NSEvent(cgEvent: event), nsEvent.type == .pressure else {
                     return nil
                 }
-                let loc = CGEvent(source: nil)?.location ?? event.location
+                let rawLoc = event.location
+                let loc = (rawLoc == .zero ? lastMouseLocation : nil) ?? rawLoc
                 return .pressure(
                     stage: nsEvent.stage,
                     pressure: Double(nsEvent.pressure),
@@ -219,6 +298,68 @@ public final class ForceClickEventTap {
             }
             return nil
         }
+    }
+
+    /// Resolves the bundle identifier of the topmost visible window under `point` (in CG global coordinates).
+    /// Handles both background-window clicks and first-click-to-focus on excluded apps.
+    private static func bundleIdentifierUnderCursor(at point: CGPoint) -> String? {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        for windowInfo in infoList {
+            guard let pidNumber = windowInfo[kCGWindowOwnerPID as String] as? NSNumber else {
+                continue
+            }
+            let pid = pid_t(pidNumber.int32Value)
+            if pid == ownPID {
+                continue
+            }
+
+            // Skip invisible or non-normal overlay windows (e.g. menu bar extras, cursors).
+            if let alpha = windowInfo[kCGWindowAlpha as String] as? Double, alpha <= 0 {
+                continue
+            }
+            if let layer = windowInfo[kCGWindowLayer as String] as? Int, layer < 0 {
+                continue
+            }
+
+            guard let boundsDict = windowInfo[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  !bounds.isEmpty,
+                  bounds.contains(point)
+            else {
+                continue
+            }
+
+            if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
+                return bundleID
+            }
+        }
+
+        return nil
+    }
+
+    /// Posts a tagged synthetic `leftMouseUp` far off-screen so target applications cleanly clear
+    /// their left-button pressed state without triggering link navigation or leaving drag-select stuck.
+    private func postSyntheticLeftMouseUpOffScreen() {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let up = CGEvent(
+            mouseEventSource: source,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: Self.offScreenCancelPoint,
+            mouseButton: .left
+        ) else {
+            return
+        }
+        up.setIntegerValueField(.mouseEventClickState, value: 1)
+        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
+        up.post(tap: .cgSessionEventTap)
     }
 
     private func postMiddleClick(at location: CGPoint, flags: CGEventFlags) {

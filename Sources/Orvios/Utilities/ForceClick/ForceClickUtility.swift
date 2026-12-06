@@ -26,6 +26,9 @@ public final class ForceClickUtility: OrviosUtility {
             guard configuration != oldValue else { return }
             persistConfiguration()
             eventTap.configuration = configuration
+            if configuration.toggleShortcut != oldValue.toggleShortcut {
+                reconcileHotkey()
+            }
             reconcileTapLifecycle()
             onStateChange?()
         }
@@ -33,9 +36,11 @@ public final class ForceClickUtility: OrviosUtility {
 
     public private(set) var isTapRunning: Bool = false
     public private(set) var sessionMiddleClickCount: Int = 0
+    public private(set) var hotkeyRegistrationFailed: Bool = false
 
     private let defaults: UserDefaults
     private let eventTap: ForceClickEventTap
+    private let hotkeyManager = GlobalHotkeyManager()
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -72,13 +77,18 @@ public final class ForceClickUtility: OrviosUtility {
             self?.isTapRunning = running
             self?.onStateChange?()
         }
+        self.hotkeyManager.onHotKeyPressed = { [weak self] in
+            self?.toggle()
+        }
     }
 
     public func start() {
+        reconcileHotkey()
         reconcileTapLifecycle()
     }
 
     public func stop() {
+        hotkeyManager.unregister()
         eventTap.stop()
         isTapRunning = false
         onStateChange?()
@@ -114,6 +124,17 @@ public final class ForceClickUtility: OrviosUtility {
         var updated = configuration
         updated.removeExcludedBundle(bundleIdentifier)
         configuration = updated
+    }
+
+    public func setToggleShortcut(_ shortcut: GlobalHotkey?) {
+        var updated = configuration
+        updated.toggleShortcut = shortcut
+        configuration = updated
+    }
+
+    private func reconcileHotkey() {
+        let succeeded = hotkeyManager.register(configuration.toggleShortcut)
+        hotkeyRegistrationFailed = !succeeded && configuration.toggleShortcut != nil
     }
 
     public func makePopoverView(openSettings: @escaping () -> Void) -> AnyView {

@@ -77,7 +77,11 @@ public struct ForceClickPopoverView: View {
                     Text("Accessibility Permission Required")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                Text("Allow orvios in Accessibility settings so it can turn Force Clicks into middle clicks.")
+                Text(
+                    utility.permissionManager.didUpdateSinceLastTrust
+                        ? "After updating an ad-hoc build, toggle orvios off and back on in Accessibility settings to restore access."
+                        : "Allow orvios in Accessibility settings so it can turn Force Clicks into middle clicks."
+                )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
