@@ -6,6 +6,7 @@ public final class StatusBarController: NSObject {
     private let registry: UtilityRegistry
     private let preferences: AppPreferences
     private let launchAtLogin: LaunchAtLoginManager
+    private let updateManager: AppUpdateManager
     private let onOpenSettings: (_ utilityID: String?) -> Void
     private let onQuit: () -> Void
 
@@ -25,12 +26,14 @@ public final class StatusBarController: NSObject {
         registry: UtilityRegistry,
         preferences: AppPreferences,
         launchAtLogin: LaunchAtLoginManager,
+        updateManager: AppUpdateManager,
         onOpenSettings: @escaping (_ utilityID: String?) -> Void,
         onQuit: @escaping () -> Void
     ) {
         self.registry = registry
         self.preferences = preferences
         self.launchAtLogin = launchAtLogin
+        self.updateManager = updateManager
         self.onOpenSettings = onOpenSettings
         self.onQuit = onQuit
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -62,7 +65,12 @@ public final class StatusBarController: NSObject {
             image.isTemplate = true
             button.image = image
         }
-        button.toolTip = registry.statusSummary
+
+        if updateManager.hasUpdate, let shortSha = updateManager.latestRelease?.shortSha {
+            button.toolTip = "\(registry.statusSummary) • Update available (\(shortSha))"
+        } else {
+            button.toolTip = registry.statusSummary
+        }
     }
 
     public func showPanel(autoSelectAttentionUtility: Bool = false) {
@@ -156,6 +164,8 @@ public final class StatusBarController: NSObject {
         openBarItem.target = self
         menu.addItem(openBarItem)
 
+        menu.addItem(makeUpdateMenuItem())
+
         let settingsItem = NSMenuItem(
             title: "Settings…",
             action: #selector(handleSettingsMenuItem),
@@ -179,6 +189,49 @@ public final class StatusBarController: NSObject {
         statusItem.menu = nil
     }
 
+    private func makeUpdateMenuItem() -> NSMenuItem {
+        switch updateManager.status {
+        case .updateAvailable:
+            let shortSha = updateManager.latestRelease?.shortSha ?? "latest"
+            let item = NSMenuItem(
+                title: "Install Update (\(shortSha))…",
+                action: #selector(handleInstallUpdateMenuItem),
+                keyEquivalent: ""
+            )
+            item.target = self
+            return item
+
+        case .downloading(let progress):
+            let percent = Int((progress * 100).rounded())
+            let item = NSMenuItem(
+                title: "Downloading Update (\(percent)%)…",
+                action: #selector(handleOpenBarMenuItem),
+                keyEquivalent: ""
+            )
+            item.target = self
+            return item
+
+        case .installing:
+            let item = NSMenuItem(title: "Installing Update…", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            return item
+
+        case .checking:
+            let item = NSMenuItem(title: "Checking for Updates…", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            return item
+
+        case .idle, .upToDate, .failed:
+            let item = NSMenuItem(
+                title: "Check for Updates…",
+                action: #selector(handleCheckForUpdatesMenuItem),
+                keyEquivalent: ""
+            )
+            item.target = self
+            return item
+        }
+    }
+
     @objc private func handleQuickToggleMenuItem(_ sender: NSMenuItem) {
         guard let utilityID = sender.representedObject as? String,
               let utility = registry.utility(withID: utilityID)
@@ -191,6 +244,16 @@ public final class StatusBarController: NSObject {
     }
 
     @objc private func handleOpenBarMenuItem() {
+        showPanel(autoSelectAttentionUtility: false)
+    }
+
+    @objc private func handleCheckForUpdatesMenuItem() {
+        updateManager.checkForUpdates(userInitiated: true)
+        showPanel(autoSelectAttentionUtility: false)
+    }
+
+    @objc private func handleInstallUpdateMenuItem() {
+        updateManager.downloadAndInstallUpdate()
         showPanel(autoSelectAttentionUtility: false)
     }
 
@@ -209,6 +272,7 @@ public final class StatusBarController: NSObject {
             registry: registry,
             preferences: preferences,
             launchAtLogin: launchAtLogin,
+            updateManager: updateManager,
             onOpenSettings: { [weak self] utilityID in
                 self?.dismissPanel()
                 self?.onOpenSettings(utilityID)

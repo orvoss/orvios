@@ -5,6 +5,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let preferences = AppPreferences()
     private let permissionManager = AccessibilityPermissionManager()
     private let launchAtLogin = LaunchAtLoginManager()
+    private let updateManager = AppUpdateManager()
     private let registry = UtilityRegistry()
 
     private var statusBarController: StatusBarController?
@@ -26,10 +27,19 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.statusBarController?.updateStatusIcon()
         }
 
+        preferences.onAutoUpdatesChanged = { [weak self] enabled in
+            self?.updateManager.setAutoCheckEnabled(enabled)
+        }
+
+        updateManager.onStateChanged = { [weak self] in
+            self?.statusBarController?.updateStatusIcon()
+        }
+
         settingsWindowController = SettingsWindowController(
             registry: registry,
             preferences: preferences,
             launchAtLogin: launchAtLogin,
+            updateManager: updateManager,
             onQuit: { NSApp.terminate(nil) }
         )
 
@@ -37,6 +47,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             registry: registry,
             preferences: preferences,
             launchAtLogin: launchAtLogin,
+            updateManager: updateManager,
             onOpenSettings: { [weak self] utilityID in
                 self?.settingsWindowController?.show(utilityID: utilityID)
             },
@@ -44,6 +55,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         registry.startAll()
+        updateManager.start(autoCheckEnabled: preferences.automaticallyCheckForUpdates)
         statusBarController?.updateStatusIcon()
 
         // On first launch (or whenever an enabled utility needs permission), reveal the utility bar
@@ -56,6 +68,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        updateManager.stop()
         permissionManager.stopPolling()
         registry.stopAll()
         statusBarController?.dismissPanel()

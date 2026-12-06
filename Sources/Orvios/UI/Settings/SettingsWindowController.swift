@@ -6,6 +6,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let registry: UtilityRegistry
     private let preferences: AppPreferences
     private let launchAtLogin: LaunchAtLoginManager
+    private let updateManager: AppUpdateManager
     private let onQuit: () -> Void
     private let navigation = SettingsNavigationState()
 
@@ -15,11 +16,13 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         registry: UtilityRegistry,
         preferences: AppPreferences,
         launchAtLogin: LaunchAtLoginManager,
+        updateManager: AppUpdateManager,
         onQuit: @escaping () -> Void
     ) {
         self.registry = registry
         self.preferences = preferences
         self.launchAtLogin = launchAtLogin
+        self.updateManager = updateManager
         self.onQuit = onQuit
         super.init()
     }
@@ -37,6 +40,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
                 registry: registry,
                 preferences: preferences,
                 launchAtLogin: launchAtLogin,
+                updateManager: updateManager,
                 onQuit: onQuit
             )
             let hosting = NSHostingController(rootView: rootView)

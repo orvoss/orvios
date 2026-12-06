@@ -1,0 +1,794 @@
+import AppKit
+import CryptoKit
+import Foundation
+import Observation
+import OrviosCore
+
+@MainActor
+@Observable
+public final class AppUpdateManager {
+    public static let repository = "orvoss/orvios"
+    public static let releaseTag = "latest"
+    public static let manifestBaseURL = "https://github.com/\(repository)/releases/download/\(releaseTag)/release.json"
+    public static let releasesPageURL = "https://github.com/\(repository)/releases/tag/\(releaseTag)"
+
+    public enum Status: Equatable, Sendable {
+        case idle
+        case checking
+        case upToDate
+        case updateAvailable
+        case downloading(progress: Double)
+        case installing
+        case failed(String)
+    }
+
+    public private(set) var status: Status = .idle {
+        didSet {
+            if oldValue != status {
+                onStateChanged?()
+            }
+        }
+    }
+
+    public private(set) var latestRelease: AppReleaseManifest?
+    public private(set) var lastChecked: Date?
+    public private(set) var isBannerVisible: Bool = false
+
+    @ObservationIgnored
+    public var onStateChanged: (() -> Void)?
+
+    @ObservationIgnored
+    private var timerTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var checkTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var installTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var activeDownloadTask: URLSessionDownloadTask?
+    @ObservationIgnored
+    private var dismissedUpdateSHA: String?
+
+    public init() {}
+
+    // MARK: - Installed Build Metadata
+
+    public var installedBuild: InstalledBuildInfo {
+        let info = Bundle.main.infoDictionary
+        let shortVersion = (info?["CFBundleShortVersionString"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "0.1.0"
+        let commit = (info?["OrviosBuildCommit"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let shortCommit = (info?["OrviosBuildShortCommit"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let buildDate = (info?["OrviosBuildDate"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+
+        var buildNumber: Int?
+        if let num = info?["OrviosBuildNumber"] as? Int {
+            buildNumber = num
+        } else if let str = info?["OrviosBuildNumber"] as? String, let parsed = Int(str) {
+            buildNumber = parsed
+        } else if commit != nil, let str = info?["CFBundleVersion"] as? String, let parsed = Int(str) {
+            buildNumber = parsed
+        }
+
+        let bundlePath = Bundle.main.bundlePath
+        let isLocalDev = bundlePath.contains("/DerivedData/")
+            || bundlePath.contains("/.build/")
+            || !bundlePath.hasSuffix(".app")
+
+        return InstalledBuildInfo(
+            shortVersion: shortVersion,
+            commit: commit,
+            shortCommit: shortCommit,
+            buildNumber: buildNumber,
+            buildDate: buildDate,
+            isLocalDevelopmentBuild: isLocalDev
+        )
+    }
+
+    public var installedBuildLabel: String {
+        installedBuild.displayLabel
+    }
+
+    // MARK: - Computed State
+
+    public var hasUpdate: Bool {
+        guard let latestRelease else { return false }
+        return UpdateComparison.hasUpdate(installed: installedBuild, latest: latestRelease)
+    }
+
+    public var isChecking: Bool {
+        if case .checking = status { return true }
+        return false
+    }
+
+    public var isDownloading: Bool {
+        if case .downloading = status { return true }
+        return false
+    }
+
+    public var isInstalling: Bool {
+        if case .installing = status { return true }
+        return false
+    }
+
+    public var isBusy: Bool {
+        isDownloading || isInstalling
+    }
+
+    public var downloadProgress: Double {
+        if case .downloading(let progress) = status { return progress }
+        return 0
+    }
+
+    public var errorMessage: String? {
+        if case .failed(let message) = status { return message }
+        return nil
+    }
+
+    public var shouldShowMenuBarBanner: Bool {
+        switch status {
+        case .downloading, .installing:
+            return true
+        case .updateAvailable:
+            return isBannerVisible
+        case .checking, .upToDate, .failed:
+            return isBannerVisible
+        case .idle:
+            return false
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    public func start(autoCheckEnabled: Bool) {
+        if autoCheckEnabled {
+            startPeriodicChecks()
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                guard !Task.isCancelled else { return }
+                self?.checkForUpdates(userInitiated: false)
+            }
+        }
+    }
+
+    public func setAutoCheckEnabled(_ enabled: Bool) {
+        if enabled {
+            startPeriodicChecks()
+            checkForUpdates(userInitiated: false)
+        } else {
+            stopPeriodicChecks()
+        }
+    }
+
+    public func stop() {
+        stopPeriodicChecks()
+        checkTask?.cancel()
+        checkTask = nil
+    }
+
+    public func startPeriodicChecks() {
+        timerTask?.cancel()
+        timerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                // Check every 30 minutes via GitHub Releases CDN (no API rate limit).
+                try? await Task.sleep(for: .seconds(30 * 60))
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, !self.isBusy else { return }
+                    self.checkForUpdates(userInitiated: false)
+                }
+            }
+        }
+    }
+
+    public func stopPeriodicChecks() {
+        timerTask?.cancel()
+        timerTask = nil
+    }
+
+    // MARK: - User Actions
+
+    public func checkForUpdates(userInitiated: Bool = false) {
+        guard !isBusy else { return }
+        checkTask?.cancel()
+
+        if userInitiated {
+            dismissedUpdateSHA = nil
+            isBannerVisible = true
+        }
+        status = .checking
+
+        checkTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let manifest = try await Self.fetchManifest()
+                guard !Task.isCancelled else { return }
+
+                self.latestRelease = manifest
+                self.lastChecked = Date()
+
+                if self.hasUpdate {
+                    self.status = .updateAvailable
+                    if userInitiated || self.dismissedUpdateSHA != manifest.sha {
+                        self.isBannerVisible = true
+                    }
+                } else {
+                    self.status = .upToDate
+                    if userInitiated {
+                        self.isBannerVisible = true
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                if userInitiated {
+                    self.status = .failed(error.localizedDescription)
+                    self.isBannerVisible = true
+                } else {
+                    self.status = self.hasUpdate ? .updateAvailable : .idle
+                }
+            }
+        }
+    }
+
+    public func dismissBanner() {
+        if case .updateAvailable = status {
+            dismissedUpdateSHA = latestRelease?.sha
+        }
+        isBannerVisible = false
+    }
+
+    public func cancelUpdate() {
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
+        installTask?.cancel()
+        installTask = nil
+        status = hasUpdate ? .updateAvailable : .idle
+    }
+
+    public func openReleasePage() {
+        let urlString = latestRelease?.runURL ?? Self.releasesPageURL
+        if let url = URL(string: urlString) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func downloadAndInstallUpdate() {
+        guard !isBusy, let manifest = latestRelease else { return }
+
+        isBannerVisible = true
+
+        let targetAppPath = Bundle.main.bundlePath
+        let parentDir = (targetAppPath as NSString).deletingLastPathComponent
+        let isParentWritable = FileManager.default.isWritableFile(atPath: parentDir)
+        if let locationError = UpdateDownloadPolicy.validateInstallTarget(
+            appPath: targetAppPath,
+            isParentWritable: isParentWritable
+        ) {
+            status = .failed(locationError)
+            return
+        }
+
+        guard let downloadURL = UpdateDownloadPolicy.validatedDownloadURL(
+            manifest.downloadURL,
+            repository: Self.repository
+        ) else {
+            status = .failed("Update download URL is not a trusted GitHub release URL.")
+            return
+        }
+
+        status = .downloading(progress: 0)
+
+        installTask = Task { [weak self] in
+            guard let self else { return }
+            let stagingDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("orvios-update-\(UUID().uuidString)", isDirectory: true)
+            let zipURL = stagingDir.appendingPathComponent("orvios.app.zip")
+            let extractDir = stagingDir.appendingPathComponent("extracted", isDirectory: true)
+
+            do {
+                try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: extractDir, withIntermediateDirectories: true)
+
+                // 1. Download with live progress
+                try await self.downloadFile(from: downloadURL, to: zipURL)
+                try Task.checkCancellation()
+
+                // 2. Verify SHA-256 & extract off the main actor
+                self.status = .installing
+                let expectedBundleID = Bundle.main.bundleIdentifier
+                let expectedSHA256 = manifest.sha256
+                let expectedSize = manifest.sizeBytes
+
+                let extractWork = Task.detached(priority: .userInitiated) { () throws -> URL in
+                    if let expectedSize, expectedSize > 0 {
+                        let attrs = try FileManager.default.attributesOfItem(atPath: zipURL.path)
+                        let actualSize = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+                        guard actualSize == expectedSize else {
+                            throw AppUpdateError.sizeMismatch(expected: expectedSize, actual: actualSize)
+                        }
+                    }
+
+                    let actualHash = try Self.sha256Hex(of: zipURL)
+                    guard actualHash.caseInsensitiveCompare(expectedSHA256) == .orderedSame else {
+                        throw AppUpdateError.checksumMismatch
+                    }
+
+                    try Self.runProcess("/usr/bin/ditto", arguments: ["-x", "-k", zipURL.path, extractDir.path])
+
+                    let contents = try FileManager.default.contentsOfDirectory(
+                        at: extractDir,
+                        includingPropertiesForKeys: [.isDirectoryKey],
+                        options: [.skipsHiddenFiles]
+                    )
+                    guard let appURL = contents.first(where: { $0.pathExtension == "app" }) else {
+                        throw AppUpdateError.missingAppBundle
+                    }
+
+                    guard let extractedBundle = Bundle(url: appURL),
+                          let execURL = extractedBundle.executableURL,
+                          FileManager.default.isExecutableFile(atPath: execURL.path)
+                    else {
+                        throw AppUpdateError.invalidAppBundle
+                    }
+
+                    if let expectedBundleID,
+                       let extractedBundleID = extractedBundle.bundleIdentifier,
+                       extractedBundleID != expectedBundleID {
+                        throw AppUpdateError.bundleIdentifierMismatch(
+                            expected: expectedBundleID,
+                            actual: extractedBundleID
+                        )
+                    }
+
+                    // Best-effort clear quarantine attribute on extracted bundle.
+                    _ = try? Self.runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", appURL.path])
+                    return appURL
+                }
+
+                let extractedAppURL = try await withTaskCancellationHandler {
+                    try await extractWork.value
+                } onCancel: {
+                    extractWork.cancel()
+                }
+
+                try Task.checkCancellation()
+
+                // 3. Spawn detached swap-and-relaunch helper, then terminate
+                try Self.launchSwapHelper(
+                    newAppPath: extractedAppURL.path,
+                    targetAppPath: targetAppPath,
+                    stagingDirPath: stagingDir.path
+                )
+
+                try? await Task.sleep(for: .milliseconds(150))
+                NSApplication.shared.terminate(nil)
+            } catch is CancellationError {
+                try? FileManager.default.removeItem(at: stagingDir)
+                self.activeDownloadTask = nil
+                self.status = self.hasUpdate ? .updateAvailable : .idle
+            } catch {
+                try? FileManager.default.removeItem(at: stagingDir)
+                self.activeDownloadTask = nil
+                self.status = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    // MARK: - Networking & Install Helpers
+
+    private nonisolated static func fetchManifest() async throws -> AppReleaseManifest {
+        let timestamp = Int(Date().timeIntervalSince1970)
+        guard let url = URL(string: "\(manifestBaseURL)?t=\(timestamp)") else {
+            throw AppUpdateError.invalidURL
+        }
+
+        var request = URLRequest(
+            url: url,
+            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+            timeoutInterval: 15
+        )
+        request.setValue("orvios-updater", forHTTPHeaderField: "User-Agent")
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw AppUpdateError.networkError("Invalid server response.")
+        }
+        if http.statusCode == 404 {
+            throw AppUpdateError.networkError("No published release found yet.")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw AppUpdateError.networkError("HTTP \(http.statusCode)")
+        }
+
+        return try JSONDecoder().decode(AppReleaseManifest.self, from: data)
+    }
+
+    private func downloadFile(from url: URL, to destinationURL: URL) async throws {
+        let delegate = UpdateDownloadDelegate(destinationURL: destinationURL) { [weak self] progress in
+            Task { @MainActor [weak self] in
+                guard let self, self.isDownloading else { return }
+                self.status = .downloading(progress: progress)
+            }
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 300
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData)
+        request.setValue("orvios-updater", forHTTPHeaderField: "User-Agent")
+
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                delegate.setContinuation(continuation)
+                let task = session.downloadTask(with: request)
+                Task { @MainActor [weak self] in
+                    self?.activeDownloadTask = task
+                }
+                task.resume()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.activeDownloadTask?.cancel()
+                self?.activeDownloadTask = nil
+            }
+        }
+
+        activeDownloadTask = nil
+    }
+
+    private nonisolated static func sha256Hex(of fileURL: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+
+        var hasher = SHA256()
+        while true {
+            let chunk = try handle.read(upToCount: 1024 * 1024)
+            guard let chunk, !chunk.isEmpty else { break }
+            hasher.update(data: chunk)
+        }
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    @discardableResult
+    private nonisolated static func runProcess(_ launchPath: String, arguments: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: launchPath)
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let stderrBuffer = LockedDataBuffer()
+        let drainGroup = DispatchGroup()
+        for (pipe, buffer) in [(stdoutPipe, nil), (stderrPipe, stderrBuffer)] as [(Pipe, LockedDataBuffer?)] {
+            drainGroup.enter()
+            pipe.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    drainGroup.leave()
+                } else {
+                    buffer?.append(data)
+                }
+            }
+        }
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exitSemaphore.signal() }
+
+        do {
+            try process.run()
+        } catch {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            throw error
+        }
+
+        var wasCancelled = false
+        while exitSemaphore.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+            if Task.isCancelled, !wasCancelled {
+                wasCancelled = true
+                process.terminate()
+            }
+        }
+
+        if drainGroup.wait(timeout: .now() + 2) == .timedOut {
+            stdoutPipe.fileHandleForReading.readabilityHandler = nil
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+        }
+
+        if wasCancelled || Task.isCancelled {
+            throw CancellationError()
+        }
+
+        let stderrText = String(data: stderrBuffer.snapshot(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        guard process.terminationStatus == 0 else {
+            throw AppUpdateError.processFailed(
+                command: (launchPath as NSString).lastPathComponent,
+                status: process.terminationStatus,
+                stderr: stderrText
+            )
+        }
+        return stderrText
+    }
+
+    private nonisolated static func launchSwapHelper(
+        newAppPath: String,
+        targetAppPath: String,
+        stagingDirPath: String
+    ) throws {
+        let script = """
+        #!/bin/sh
+        PID="$1"
+        NEW_APP="$2"
+        TARGET_APP="$3"
+        STAGING_DIR="$4"
+        BACKUP_APP="${TARGET_APP}.backup-$$"
+
+        i=0
+        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 75 ]; do
+          sleep 0.2
+          i=$((i + 1))
+        done
+
+        # Never swap the bundle out from under a still-running app.
+        if kill -0 "$PID" 2>/dev/null; then
+          echo "apply_update: old process $PID still running after timeout; aborting update" >&2
+          rm -rf "$STAGING_DIR"
+          exit 2
+        fi
+
+        if [ -e "$TARGET_APP" ]; then
+          if ! mv "$TARGET_APP" "$BACKUP_APP"; then
+            echo "apply_update: could not move $TARGET_APP aside" >&2
+            rm -rf "$STAGING_DIR"
+            exit 1
+          fi
+        fi
+
+        if mv "$NEW_APP" "$TARGET_APP"; then
+          rm -rf "$BACKUP_APP"
+        else
+          echo "apply_update: could not move new app into place; restoring backup" >&2
+          if [ -e "$BACKUP_APP" ]; then
+            mv "$BACKUP_APP" "$TARGET_APP"
+          fi
+          rm -rf "$STAGING_DIR"
+          exit 1
+        fi
+
+        /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+        /usr/bin/open -n "$TARGET_APP"
+        rm -rf "$STAGING_DIR"
+        """
+
+        let scriptURL = URL(fileURLWithPath: stagingDirPath).appendingPathComponent("apply_update.sh")
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = [
+            scriptURL.path,
+            String(ProcessInfo.processInfo.processIdentifier),
+            newAppPath,
+            targetAppPath,
+            stagingDirPath
+        ]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+
+        let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("orvios-apply-update.log")
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+        if let logHandle = try? FileHandle(forWritingTo: logURL) {
+            _ = try? logHandle.seekToEnd()
+            process.standardError = logHandle
+        } else {
+            process.standardError = FileHandle.nullDevice
+        }
+
+        try process.run()
+    }
+}
+
+private final class LockedDataBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    func append(_ chunk: Data) {
+        lock.lock()
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func snapshot() -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+}
+
+private enum AppUpdateError: LocalizedError {
+    case invalidURL
+    case networkError(String)
+    case checksumMismatch
+    case sizeMismatch(expected: Int64, actual: Int64)
+    case untrustedRedirect(String)
+    case missingAppBundle
+    case invalidAppBundle
+    case bundleIdentifierMismatch(expected: String, actual: String)
+    case processFailed(command: String, status: Int32, stderr: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Invalid update URL."
+        case .networkError(let detail):
+            return detail
+        case .checksumMismatch:
+            return "Downloaded update failed SHA-256 verification."
+        case .sizeMismatch(let expected, let actual):
+            return "Downloaded update size mismatch (expected \(expected) bytes, got \(actual))."
+        case .untrustedRedirect(let host):
+            return "Update download was redirected to an untrusted host (\(host))."
+        case .missingAppBundle:
+            return "Update archive did not contain an app bundle."
+        case .invalidAppBundle:
+            return "Extracted app bundle is missing its executable."
+        case .bundleIdentifierMismatch(let expected, let actual):
+            return "Bundle ID mismatch (expected \(expected), got \(actual))."
+        case .processFailed(let command, let status, let stderr):
+            return stderr.isEmpty ? "\(command) exited with status \(status)." : "\(command): \(stderr)"
+        }
+    }
+}
+
+private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destinationURL: URL
+    private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var didMoveFile = false
+    private var moveError: Error?
+    private var lastReportedFraction: Double = -1
+    private var lastReportedAt: Date = .distantPast
+    private var _redirectError: Error?
+
+    private var redirectError: Error? {
+        get { lock.lock(); defer { lock.unlock() }; return _redirectError }
+        set { lock.lock(); _redirectError = newValue; lock.unlock() }
+    }
+
+    init(destinationURL: URL, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.destinationURL = destinationURL
+        self.onProgress = onProgress
+    }
+
+    func setContinuation(_ continuation: CheckedContinuation<Void, Error>) {
+        lock.lock()
+        self.continuation = continuation
+        lock.unlock()
+    }
+
+    private func finish(with result: Result<Void, Error>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        lock.unlock()
+
+        switch result {
+        case .success:
+            cont?.resume()
+        case .failure(let error):
+            cont?.resume(throwing: error)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let fraction = min(1.0, max(0.0, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)))
+        let isComplete = totalBytesWritten >= totalBytesExpectedToWrite
+
+        let now = Date()
+        lock.lock()
+        let shouldReport = isComplete
+            || fraction - lastReportedFraction >= 0.01
+            || now.timeIntervalSince(lastReportedAt) >= 0.1
+        if shouldReport {
+            lastReportedFraction = fraction
+            lastReportedAt = now
+        }
+        lock.unlock()
+
+        if shouldReport {
+            onProgress(fraction)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, UpdateDownloadPolicy.isTrustedRedirectTarget(url) else {
+            redirectError = AppUpdateError.untrustedRedirect(request.url?.host ?? "unknown")
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
+        completionHandler(request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        do {
+            if FileManager.default.fileExists(atPath: destinationURL.path) {
+                try FileManager.default.removeItem(at: destinationURL)
+            }
+            try FileManager.default.moveItem(at: location, to: destinationURL)
+            lock.lock()
+            didMoveFile = true
+            lock.unlock()
+        } catch {
+            lock.lock()
+            moveError = error
+            lock.unlock()
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        if let redirectError {
+            finish(with: .failure(redirectError))
+            return
+        }
+
+        if let error {
+            finish(with: .failure(error))
+            return
+        }
+
+        if let http = task.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            finish(with: .failure(AppUpdateError.networkError("Download failed (HTTP \(http.statusCode)).")))
+            return
+        }
+
+        lock.lock()
+        let moved = didMoveFile
+        let moveErr = moveError
+        lock.unlock()
+
+        if let moveErr {
+            finish(with: .failure(moveErr))
+        } else if moved {
+            onProgress(1.0)
+            finish(with: .success(()))
+        } else {
+            finish(with: .failure(AppUpdateError.networkError("Download did not produce a file.")))
+        }
+    }
+}

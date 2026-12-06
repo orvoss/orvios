@@ -15,6 +15,14 @@ Maps Force Touch **Stage 2 Force Click** on a MacBook or Magic Trackpad to a nat
 - Configurable trigger timing (**On Force Click** vs **On Release**), drag tolerance, modifier key preservation (e.g. `Shift + Force Click`), optional extra haptic feedback, and per-app exclusions.
 - Self-healing `CGEventTap` with automatic Accessibility permission detection.
 
+## Updating
+
+**orvios** checks the rolling `latest` GitHub Release automatically and can update itself directly from the menu bar:
+
+- Click the menu bar icon and open the `⋯` menu (or right-click the menu bar icon) → **Check for Updates…** / **Install Update**.
+- When an update is available, an inline banner appears in the floating utility bar with a one-click **Update** button that verifies the SHA-256 checksum, replaces `orvios.app`, and relaunches automatically.
+- Automatic update checks can be toggled in **Settings → General → Updates**.
+
 ## Requirements
 
 - macOS 14.0 (Sonoma) or later

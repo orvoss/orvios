@@ -67,6 +67,7 @@ public final class AppPreferences {
         static let menuBarIcon = "orvios.preferences.menuBarIcon"
         static let tileClickBehavior = "orvios.preferences.tileClickBehavior"
         static let autoCloseAfterQuickToggle = "orvios.preferences.autoCloseAfterQuickToggle"
+        static let automaticallyCheckForUpdates = "orvios.preferences.automaticallyCheckForUpdates"
     }
 
     private let defaults: UserDefaults
@@ -92,7 +93,16 @@ public final class AppPreferences {
         }
     }
 
+    public var automaticallyCheckForUpdates: Bool {
+        didSet {
+            defaults.set(automaticallyCheckForUpdates, forKey: Keys.automaticallyCheckForUpdates)
+            onAutoUpdatesChanged?(automaticallyCheckForUpdates)
+            onChanged?()
+        }
+    }
+
     public var onChanged: (() -> Void)?
+    public var onAutoUpdatesChanged: ((Bool) -> Void)?
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -112,5 +122,11 @@ public final class AppPreferences {
         }
 
         self.autoCloseAfterQuickToggle = defaults.bool(forKey: Keys.autoCloseAfterQuickToggle)
+
+        if defaults.object(forKey: Keys.automaticallyCheckForUpdates) == nil {
+            self.automaticallyCheckForUpdates = true
+        } else {
+            self.automaticallyCheckForUpdates = defaults.bool(forKey: Keys.automaticallyCheckForUpdates)
+        }
     }
 }

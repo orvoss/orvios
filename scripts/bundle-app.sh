@@ -41,6 +41,8 @@ if [[ -n "${ORVIOS_BUILD_SHORT_COMMIT:-}" ]]; then
 fi
 if [[ -n "${ORVIOS_BUILD_NUMBER:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${ORVIOS_BUILD_NUMBER}" "$PLIST"
+  /usr/libexec/PlistBuddy -c "Delete :OrviosBuildNumber" "$PLIST" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :OrviosBuildNumber integer ${ORVIOS_BUILD_NUMBER}" "$PLIST"
 fi
 if [[ -n "${ORVIOS_BUILD_DATE:-}" ]]; then
   /usr/libexec/PlistBuddy -c "Delete :OrviosBuildDate" "$PLIST" 2>/dev/null || true

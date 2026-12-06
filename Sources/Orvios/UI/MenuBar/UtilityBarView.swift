@@ -34,6 +34,7 @@ public struct UtilityBarView: View {
     @Bindable var registry: UtilityRegistry
     let preferences: AppPreferences
     let launchAtLogin: LaunchAtLoginManager
+    @Bindable var updateManager: AppUpdateManager
     let onOpenSettings: (_ utilityID: String?) -> Void
     let onRequestDismiss: () -> Void
     let onQuit: () -> Void
@@ -43,6 +44,7 @@ public struct UtilityBarView: View {
         registry: UtilityRegistry,
         preferences: AppPreferences,
         launchAtLogin: LaunchAtLoginManager,
+        updateManager: AppUpdateManager,
         onOpenSettings: @escaping (_ utilityID: String?) -> Void,
         onRequestDismiss: @escaping () -> Void,
         onQuit: @escaping () -> Void,
@@ -51,6 +53,7 @@ public struct UtilityBarView: View {
         self.registry = registry
         self.preferences = preferences
         self.launchAtLogin = launchAtLogin
+        self.updateManager = updateManager
         self.onOpenSettings = onOpenSettings
         self.onRequestDismiss = onRequestDismiss
         self.onQuit = onQuit
@@ -63,6 +66,14 @@ public struct UtilityBarView: View {
 
         VStack(spacing: 0) {
             iconDockStrip
+
+            if updateManager.shouldShowMenuBarBanner {
+                Divider()
+                    .opacity(0.75)
+
+                UpdateBarBannerView(updateManager: updateManager)
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            }
 
             if let selected = registry.selectedUtility {
                 Divider()
@@ -158,6 +169,10 @@ public struct UtilityBarView: View {
             }
 
             Menu {
+                updateMenuSection
+
+                Divider()
+
                 Button("Settings…") {
                     onOpenSettings(nil)
                 }
@@ -176,19 +191,63 @@ public struct UtilityBarView: View {
                     onQuit()
                 }
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 26, height: 22)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.primary.opacity(0.05))
-                    )
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 22)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color.primary.opacity(0.05))
+                        )
+
+                    if updateManager.hasUpdate && !updateManager.isBusy {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                            .offset(x: 1, y: -1)
+                    }
+                }
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("More Actions")
+            .help(updateManager.hasUpdate ? "More Actions (Update Available)" : "More Actions")
+        }
+    }
+
+    @ViewBuilder
+    private var updateMenuSection: some View {
+        switch updateManager.status {
+        case .updateAvailable:
+            let shortSha = updateManager.latestRelease?.shortSha ?? "latest"
+            Button("Install Update (\(shortSha))") {
+                updateManager.downloadAndInstallUpdate()
+            }
+            Button("View Release Notes") {
+                updateManager.openReleasePage()
+            }
+
+        case .downloading(let progress):
+            let percent = Int((progress * 100).rounded())
+            Button("Downloading Update (\(percent)%)…") {}
+                .disabled(true)
+            Button("Cancel Update") {
+                updateManager.cancelUpdate()
+            }
+
+        case .installing:
+            Button("Installing Update…") {}
+                .disabled(true)
+
+        case .checking:
+            Button("Checking for Updates…") {}
+                .disabled(true)
+
+        case .idle, .upToDate, .failed:
+            Button("Check for Updates…") {
+                updateManager.checkForUpdates(userInitiated: true)
+            }
         }
     }
 
@@ -251,5 +310,185 @@ private struct HubActionIconButton: View {
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .help(tooltip)
+    }
+}
+
+private struct UpdateBarBannerView: View {
+    @Bindable var updateManager: AppUpdateManager
+
+    var body: some View {
+        Group {
+            switch updateManager.status {
+            case .updateAvailable:
+                availableContent
+            case .checking:
+                checkingContent
+            case .downloading(let progress):
+                downloadingContent(progress: progress)
+            case .installing:
+                installingContent
+            case .upToDate:
+                upToDateContent
+            case .failed(let message):
+                failedContent(message: message)
+            case .idle:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .frame(width: 288, alignment: .leading)
+    }
+
+    private var availableContent: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    Text("Update Available")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    if let shortSha = updateManager.latestRelease?.shortSha {
+                        Text(shortSha)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let title = updateManager.latestRelease?.title, !title.isEmpty {
+                    Text(title)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button("Update") {
+                updateManager.downloadAndInstallUpdate()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+
+            dismissButton
+        }
+        .help(updateManager.latestRelease?.title ?? "Install the latest build of orvios")
+    }
+
+    private var checkingContent: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.75)
+            Text("Checking for updates…")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+    }
+
+    private func downloadingContent(progress: Double) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Downloading update…")
+                    .font(.system(size: 11.5, weight: .medium))
+                Spacer()
+                Text("\(Int((progress * 100).rounded()))%")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Button("Cancel") {
+                    updateManager.cancelUpdate()
+                }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            }
+
+            ProgressView(value: progress, total: 1.0)
+                .progressViewStyle(.linear)
+        }
+    }
+
+    private var installingContent: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.75)
+            Text("Installing update & relaunching…")
+                .font(.system(size: 11.5, weight: .medium))
+            Spacer()
+        }
+    }
+
+    private var upToDateContent: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.green)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("orvios is up to date")
+                    .font(.system(size: 11.5, weight: .medium))
+                Text(updateManager.installedBuildLabel)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            dismissButton
+        }
+    }
+
+    private func failedContent(message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(.orange)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Update failed")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text(message)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("Retry") {
+                if updateManager.hasUpdate {
+                    updateManager.downloadAndInstallUpdate()
+                } else {
+                    updateManager.checkForUpdates(userInitiated: true)
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+            dismissButton
+        }
+        .help(message)
+    }
+
+    private var dismissButton: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.16)) {
+                updateManager.dismissBanner()
+            }
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Dismiss")
     }
 }

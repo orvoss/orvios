@@ -5,6 +5,7 @@ public struct GeneralSettingsView: View {
     @Bindable var preferences: AppPreferences
     @Bindable var registry: UtilityRegistry
     @Bindable var launchAtLogin: LaunchAtLoginManager
+    @Bindable var updateManager: AppUpdateManager
     let onSelectUtility: (String) -> Void
     let onQuit: () -> Void
 
@@ -12,12 +13,14 @@ public struct GeneralSettingsView: View {
         preferences: AppPreferences,
         registry: UtilityRegistry,
         launchAtLogin: LaunchAtLoginManager,
+        updateManager: AppUpdateManager,
         onSelectUtility: @escaping (String) -> Void,
         onQuit: @escaping () -> Void
     ) {
         self.preferences = preferences
         self.registry = registry
         self.launchAtLogin = launchAtLogin
+        self.updateManager = updateManager
         self.onSelectUtility = onSelectUtility
         self.onQuit = onQuit
     }
@@ -109,6 +112,57 @@ public struct GeneralSettingsView: View {
                 }
             }
 
+            Section("Updates") {
+                Toggle("Automatically Check for Updates", isOn: $preferences.automaticallyCheckForUpdates)
+
+                HStack(alignment: .center, spacing: 10) {
+                    updateStatusSummary
+
+                    Spacer()
+
+                    updateActionButtons
+                }
+
+                if case .downloading(let progress) = updateManager.status {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: progress, total: 1.0)
+                            .progressViewStyle(.linear)
+                        Text("Downloading update… \(Int((progress * 100).rounded()))%")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+
+                if case .installing = updateManager.status {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Verifying and installing update… orvios will relaunch automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let release = updateManager.latestRelease,
+                   updateManager.hasUpdate,
+                   !release.noteLines.isEmpty {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Recent Changes")
+                            .font(.caption)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(.secondary)
+                        ForEach(Array(release.noteLines.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
             Section("About") {
                 HStack {
                     Text("Version")
@@ -147,5 +201,101 @@ public struct GeneralSettingsView: View {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
         return "\(short) (\(build))"
+    }
+
+    @ViewBuilder
+    private var updateStatusSummary: some View {
+        switch updateManager.status {
+        case .idle:
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Installed: \(updateManager.installedBuildLabel)")
+                if let lastChecked = updateManager.lastChecked {
+                    Text("Last checked \(lastChecked.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Checking for updates…")
+                    .foregroundStyle(.secondary)
+            }
+
+        case .upToDate:
+            VStack(alignment: .leading, spacing: 2) {
+                Label("orvios is up to date", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+                Text(updateManager.installedBuildLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+        case .updateAvailable:
+            VStack(alignment: .leading, spacing: 2) {
+                if let release = updateManager.latestRelease {
+                    let sizeSuffix = release.formattedSize.map { " · \($0)" } ?? ""
+                    Text("Update available: \(release.shortSha)\(sizeSuffix)")
+                        .fontWeight(.medium)
+                    if !release.title.isEmpty {
+                        Text(release.title)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                } else {
+                    Text("Update available")
+                        .fontWeight(.medium)
+                }
+            }
+
+        case .downloading:
+            Text("Downloading latest build…")
+                .foregroundStyle(.secondary)
+
+        case .installing:
+            Text("Installing update…")
+                .foregroundStyle(.secondary)
+
+        case .failed(let message):
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Update failed", systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var updateActionButtons: some View {
+        HStack(spacing: 8) {
+            if updateManager.isDownloading {
+                Button("Cancel") {
+                    updateManager.cancelUpdate()
+                }
+                .controlSize(.small)
+            } else if updateManager.hasUpdate && !updateManager.isInstalling {
+                Button("Release Notes") {
+                    updateManager.openReleasePage()
+                }
+                .controlSize(.small)
+
+                Button("Install & Relaunch") {
+                    updateManager.downloadAndInstallUpdate()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            } else {
+                Button("Check for Updates") {
+                    updateManager.checkForUpdates(userInitiated: true)
+                }
+                .controlSize(.small)
+                .disabled(updateManager.isChecking || updateManager.isInstalling)
+            }
+        }
     }
 }
