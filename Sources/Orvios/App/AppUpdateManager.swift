@@ -11,6 +11,9 @@ public final class AppUpdateManager {
     public nonisolated static let releaseTag = "latest"
     public nonisolated static let manifestBaseURL = "https://github.com/\(repository)/releases/download/\(releaseTag)/release.json"
     public nonisolated static let releasesPageURL = "https://github.com/\(repository)/releases/tag/\(releaseTag)"
+    public nonisolated static let automaticCheckInterval: TimeInterval = 6 * 60 * 60
+    public nonisolated static let automaticCheckTolerance: TimeInterval = 2 * 60 * 60
+    private nonisolated static let backgroundActivityIdentifier = "com.orvoss.orvios.update-check"
 
     public enum Status: Equatable, Sendable {
         case idle
@@ -38,7 +41,7 @@ public final class AppUpdateManager {
     public var onStateChanged: (() -> Void)?
 
     @ObservationIgnored
-    private var timerTask: Task<Void, Never>?
+    private var updateScheduler: NSBackgroundActivityScheduler?
     @ObservationIgnored
     private var startupCheckTask: Task<Void, Never>?
     @ObservationIgnored
@@ -51,6 +54,10 @@ public final class AppUpdateManager {
     private var activeDownloadTask: URLSessionDownloadTask?
     @ObservationIgnored
     private var dismissedUpdateSHA: String?
+    @ObservationIgnored
+    private var lastManifestETag: String?
+    @ObservationIgnored
+    private var lastManifestLastModified: String?
 
     public nonisolated static var currentArchitecture: String {
         #if arch(arm64)
@@ -157,8 +164,9 @@ public final class AppUpdateManager {
             startPeriodicChecks()
             startupCheckTask?.cancel()
             startupCheckTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(4))
+                try? await Task.sleep(for: .seconds(5))
                 guard !Task.isCancelled else { return }
+                guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { return }
                 self?.checkForUpdates(userInitiated: false)
             }
         }
@@ -167,7 +175,9 @@ public final class AppUpdateManager {
     public func setAutoCheckEnabled(_ enabled: Bool) {
         if enabled {
             startPeriodicChecks()
-            checkForUpdates(userInitiated: false)
+            if !ProcessInfo.processInfo.isLowPowerModeEnabled {
+                checkForUpdates(userInitiated: false)
+            }
         } else {
             stopPeriodicChecks()
         }
@@ -182,25 +192,39 @@ public final class AppUpdateManager {
     }
 
     public func startPeriodicChecks() {
-        timerTask?.cancel()
-        timerTask = Task { [weak self] in
-            while !Task.isCancelled {
-                // Check every 30 minutes via GitHub Releases CDN (no API rate limit).
-                try? await Task.sleep(for: .seconds(30 * 60))
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    guard let self, !self.isBusy else { return }
-                    self.checkForUpdates(userInitiated: false)
+        updateScheduler?.invalidate()
+        let scheduler = NSBackgroundActivityScheduler(identifier: Self.backgroundActivityIdentifier)
+        scheduler.repeats = true
+        scheduler.interval = Self.automaticCheckInterval
+        scheduler.tolerance = Self.automaticCheckTolerance
+        scheduler.qualityOfService = .utility
+        scheduler.schedule { [weak self] completion in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion(.finished)
+                    return
                 }
+                if self.updateScheduler?.shouldDefer == true || ProcessInfo.processInfo.isLowPowerModeEnabled {
+                    completion(.deferred)
+                    return
+                }
+                if self.isBusy {
+                    completion(.finished)
+                    return
+                }
+                self.checkForUpdates(userInitiated: false)
+                await self.checkTask?.value
+                completion(.finished)
             }
         }
+        updateScheduler = scheduler
     }
 
     public func stopPeriodicChecks() {
         startupCheckTask?.cancel()
         startupCheckTask = nil
-        timerTask?.cancel()
-        timerTask = nil
+        updateScheduler?.invalidate()
+        updateScheduler = nil
     }
 
     // MARK: - User Actions
@@ -217,16 +241,29 @@ public final class AppUpdateManager {
         }
         status = .checking
 
+        let cachedETag = latestRelease != nil ? lastManifestETag : nil
+        let cachedLastModified = latestRelease != nil ? lastManifestLastModified : nil
+
         checkTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let manifest = try await Self.fetchManifest()
+                let result = try await Self.fetchManifest(
+                    etag: cachedETag,
+                    lastModified: cachedLastModified
+                )
                 guard !Task.isCancelled else { return }
 
-                self.latestRelease = manifest
+                switch result {
+                case .updated(let manifest, let etag, let lastModified):
+                    self.latestRelease = manifest
+                    self.lastManifestETag = etag
+                    self.lastManifestLastModified = lastModified
+                case .notModified:
+                    break
+                }
                 self.lastChecked = Date()
 
-                if self.hasUpdate {
+                if self.hasUpdate, let manifest = self.latestRelease {
                     self.status = .updateAvailable
                     if userInitiated || self.dismissedUpdateSHA != manifest.sha {
                         self.isBannerVisible = true
@@ -437,20 +474,36 @@ public final class AppUpdateManager {
 
     // MARK: - Networking & Install Helpers
 
-    private nonisolated static func fetchManifest() async throws -> AppReleaseManifest {
-        let timestamp = Int(Date().timeIntervalSince1970)
-        guard let url = URL(string: "\(manifestBaseURL)?t=\(timestamp)") else {
+    private enum ManifestFetchResult: Sendable {
+        case updated(manifest: AppReleaseManifest, etag: String?, lastModified: String?)
+        case notModified
+    }
+
+    private nonisolated static func fetchManifest(
+        etag: String?,
+        lastModified: String?
+    ) async throws -> ManifestFetchResult {
+        guard let url = URL(string: manifestBaseURL) else {
             throw AppUpdateError.invalidURL
         }
 
         var request = URLRequest(
             url: url,
-            cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+            cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: 15
         )
         request.setValue("orvios-updater", forHTTPHeaderField: "User-Agent")
+        if let etag {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let lastModified {
+            request.setValue(lastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
 
-        let redirectDelegate = TrustedRedirectSessionDelegate()
+        let redirectDelegate = TrustedRedirectSessionDelegate(
+            conditionalETag: etag,
+            conditionalLastModified: lastModified
+        )
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
@@ -470,6 +523,9 @@ public final class AppUpdateManager {
         guard let http = response as? HTTPURLResponse else {
             throw AppUpdateError.networkError("Invalid server response.")
         }
+        if http.statusCode == 304 {
+            return .notModified
+        }
         if http.statusCode == 404 {
             throw AppUpdateError.networkError("No published release found yet.")
         }
@@ -477,7 +533,12 @@ public final class AppUpdateManager {
             throw AppUpdateError.networkError("HTTP \(http.statusCode)")
         }
 
-        return try JSONDecoder().decode(AppReleaseManifest.self, from: data)
+        let manifest = try JSONDecoder().decode(AppReleaseManifest.self, from: data)
+        return .updated(
+            manifest: manifest,
+            etag: http.value(forHTTPHeaderField: "ETag"),
+            lastModified: http.value(forHTTPHeaderField: "Last-Modified")
+        )
     }
 
     private func downloadFile(from url: URL, to destinationURL: URL) async throws {
@@ -873,6 +934,13 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
 private final class TrustedRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private var _redirectError: Error?
+    private let conditionalETag: String?
+    private let conditionalLastModified: String?
+
+    init(conditionalETag: String? = nil, conditionalLastModified: String? = nil) {
+        self.conditionalETag = conditionalETag
+        self.conditionalLastModified = conditionalLastModified
+    }
 
     var redirectError: Error? {
         get { lock.lock(); defer { lock.unlock() }; return _redirectError }
@@ -892,6 +960,13 @@ private final class TrustedRedirectSessionDelegate: NSObject, URLSessionTaskDele
             task.cancel()
             return
         }
-        completionHandler(request)
+        var updatedRequest = request
+        if let conditionalETag, updatedRequest.value(forHTTPHeaderField: "If-None-Match") == nil {
+            updatedRequest.setValue(conditionalETag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let conditionalLastModified, updatedRequest.value(forHTTPHeaderField: "If-Modified-Since") == nil {
+            updatedRequest.setValue(conditionalLastModified, forHTTPHeaderField: "If-Modified-Since")
+        }
+        completionHandler(updatedRequest)
     }
 }

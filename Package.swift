@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .executable(name: "orvios", targets: ["Orvios"]),
+        .executable(name: "orvios-smc", targets: ["OrviosSMC"]),
         .library(name: "OrviosCore", targets: ["OrviosCore"])
     ],
     targets: [
@@ -19,6 +20,11 @@ let package = Package(
             name: "Orvios",
             dependencies: ["OrviosCore"],
             path: "Sources/Orvios"
+        ),
+        .executableTarget(
+            name: "OrviosSMC",
+            dependencies: ["OrviosCore"],
+            path: "Sources/OrviosSMC"
         ),
         .testTarget(
             name: "OrviosCoreTests",

@@ -1,0 +1,310 @@
+import AppKit
+import Foundation
+import OrviosCore
+
+public struct SMCHelperResult: Decodable, Sendable {
+    public let ok: Bool
+    public let helperVersion: Int?
+    public let strategy: String?
+    public let inhibited: Bool?
+    public let error: String?
+    public let errorCode: String?
+}
+
+public enum BatteryHelperError: LocalizedError, Sendable {
+    case bundledHelperMissing
+    case helperNotInstalled
+    case authorizationCancelled
+    case installFailed(String)
+    case commandFailed(String, code: String?)
+
+    public var errorDescription: String? {
+        switch self {
+        case .bundledHelperMissing:
+            return "The bundled orvios-smc helper is missing from this app build."
+        case .helperNotInstalled:
+            return "Battery control helper is not installed yet."
+        case .authorizationCancelled:
+            return "Administrator authorization was cancelled."
+        case .installFailed(let detail):
+            return detail
+        case .commandFailed(let detail, _):
+            return detail
+        }
+    }
+}
+
+/// Manages installation, removal, and privileged invocation of the root-owned `orvios-smc` helper.
+///
+/// The helper binary is installed owned by `root:wheel` (`0755`) at `/usr/local/libexec/orvios-smc`
+/// alongside a narrow `visudo`-validated `/etc/sudoers.d/orvios-smc` rule that permits only the
+/// whitelisted battery charge-control flags without repeated password prompts.
+public final class BatteryHelperManager: Sendable {
+    public static let expectedHelperVersion = 1
+    public static let installedHelperPath = "/usr/local/libexec/orvios-smc"
+    public static let sudoersPath = "/etc/sudoers.d/orvios-smc"
+
+    public init() {}
+
+    public var bundledHelperURL: URL? {
+        let bundled = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Helpers/orvios-smc")
+        if FileManager.default.isExecutableFile(atPath: bundled.path) {
+            return bundled
+        }
+
+        // Local SwiftPM development fallback (`swift run` places sibling executables next to `orvios`).
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            let sibling = execDir.appendingPathComponent("orvios-smc")
+            if FileManager.default.isExecutableFile(atPath: sibling.path) {
+                return sibling
+            }
+        }
+        return nil
+    }
+
+    public var isHelperInstalled: Bool {
+        let fm = FileManager.default
+        guard fm.isExecutableFile(atPath: Self.installedHelperPath),
+              fm.fileExists(atPath: Self.sudoersPath)
+        else {
+            return false
+        }
+
+        guard let attrs = try? fm.attributesOfItem(atPath: Self.installedHelperPath),
+              let ownerID = (attrs[.ownerAccountID] as? NSNumber)?.uint32Value,
+              let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        else {
+            return false
+        }
+
+        // Verify the binary is root-owned and not writable by group or others.
+        return ownerID == 0 && (perms & 0o022) == 0
+    }
+
+    public func installedHelperVersion() -> Int? {
+        guard isHelperInstalled else { return nil }
+        guard let output = try? Self.runProcess(
+            launchPath: Self.installedHelperPath,
+            arguments: ["--version"]
+        ), output.status == 0 else {
+            return nil
+        }
+        return Int(output.stdout.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// Probes hardware SMC key support (read-only; runs the installed or bundled helper without elevation).
+    public func probeHardware() async throws -> SMCHelperResult {
+        let binaryPath: String
+        if isHelperInstalled {
+            binaryPath = Self.installedHelperPath
+        } else if let bundled = bundledHelperURL {
+            binaryPath = bundled.path
+        } else {
+            throw BatteryHelperError.bundledHelperMissing
+        }
+
+        return try await Task.detached(priority: .utility) {
+            try Self.executeHelperCommand(
+                useSudo: false,
+                binaryPath: binaryPath,
+                arguments: ["--probe"]
+            )
+        }.value
+    }
+
+    public func readStatus() async throws -> SMCHelperResult {
+        guard isHelperInstalled else {
+            throw BatteryHelperError.helperNotInstalled
+        }
+        return try await Task.detached(priority: .utility) {
+            try Self.executeHelperCommand(
+                useSudo: true,
+                binaryPath: Self.installedHelperPath,
+                arguments: ["--status"]
+            )
+        }.value
+    }
+
+    public func inhibitCharging(limitPercent: Int) async throws -> SMCHelperResult {
+        guard isHelperInstalled else {
+            throw BatteryHelperError.helperNotInstalled
+        }
+        let clamped = BatteryLimitConfiguration.clampLimit(limitPercent)
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.executeHelperCommand(
+                useSudo: true,
+                binaryPath: Self.installedHelperPath,
+                arguments: ["--limit", "\(clamped)"]
+            )
+        }.value
+    }
+
+    public func allowCharging() async throws -> SMCHelperResult {
+        guard isHelperInstalled else {
+            throw BatteryHelperError.helperNotInstalled
+        }
+        return try await Task.detached(priority: .userInitiated) {
+            try Self.executeHelperCommand(
+                useSudo: true,
+                binaryPath: Self.installedHelperPath,
+                arguments: ["--allow"]
+            )
+        }.value
+    }
+
+    /// Best-effort synchronous restore used during `applicationWillTerminate`.
+    public func allowChargingSynchronously() {
+        guard isHelperInstalled else { return }
+        _ = try? Self.executeHelperCommand(
+            useSudo: true,
+            binaryPath: Self.installedHelperPath,
+            arguments: ["--allow"]
+        )
+    }
+
+    /// Installs the root-owned helper and narrow `sudoers.d` rule using macOS's standard
+    /// administrator authorization prompt (Touch ID / password).
+    @MainActor
+    public func installHelper() async throws {
+        guard let bundledURL = bundledHelperURL else {
+            throw BatteryHelperError.bundledHelperMissing
+        }
+
+        let sourcePath = Self.shellSingleQuoted(bundledURL.path)
+        let helperDest = Self.shellSingleQuoted(Self.installedHelperPath)
+        let helperTmp = Self.shellSingleQuoted("\(Self.installedHelperPath).tmp.$$")
+        let sudoersDest = Self.shellSingleQuoted(Self.sudoersPath)
+        let sudoersTmp = Self.shellSingleQuoted("/tmp/orvios-smc.sudoers.$$")
+
+        let sudoersRule =
+            "%admin ALL=(root) NOPASSWD: " +
+            "\(Self.installedHelperPath) --inhibit, " +
+            "\(Self.installedHelperPath) --allow, " +
+            "\(Self.installedHelperPath) --status, " +
+            "\(Self.installedHelperPath) --probe, " +
+            "\(Self.installedHelperPath) --version, " +
+            "\(Self.installedHelperPath) --limit [5-9][0-9], " +
+            "\(Self.installedHelperPath) --limit 100"
+
+        let commands = [
+            "/bin/mkdir -p /usr/local/libexec /etc/sudoers.d",
+            "/bin/cp \(sourcePath) \(helperTmp)",
+            "/usr/sbin/chown root:wheel \(helperTmp)",
+            "/bin/chmod 755 \(helperTmp)",
+            "/bin/mv -f \(helperTmp) \(helperDest)",
+            "/usr/bin/printf '%s\\n' \(Self.shellSingleQuoted(sudoersRule)) > \(sudoersTmp)",
+            "/usr/sbin/chown root:wheel \(sudoersTmp)",
+            "/bin/chmod 440 \(sudoersTmp)",
+            "/usr/sbin/visudo -cf \(sudoersTmp) >/dev/null",
+            "/bin/mv -f \(sudoersTmp) \(sudoersDest)"
+        ]
+        let script = commands.joined(separator: " && ") + " || { /bin/rm -f \(helperTmp) \(sudoersTmp); exit 1; }"
+
+        try await runPrivilegedShellScript(script)
+    }
+
+    /// Restores normal charging and removes the root-owned helper and `sudoers.d` rule.
+    @MainActor
+    public func uninstallHelper() async throws {
+        let helperDest = Self.shellSingleQuoted(Self.installedHelperPath)
+        let sudoersDest = Self.shellSingleQuoted(Self.sudoersPath)
+
+        let script = "( [ ! -x \(helperDest) ] || \(helperDest) --allow >/dev/null 2>&1 || true ) && /bin/rm -f \(sudoersDest) \(helperDest)"
+
+        try await runPrivilegedShellScript(script)
+    }
+
+    // MARK: - Execution Helpers
+
+    @MainActor
+    private func runPrivilegedShellScript(_ shellScript: String) async throws {
+        let appleScriptSource = "do shell script \(Self.appleScriptQuoted(shellScript)) with administrator privileges"
+
+        try await Task.detached(priority: .userInitiated) {
+            var errorDict: NSDictionary?
+            guard let script = NSAppleScript(source: appleScriptSource) else {
+                throw BatteryHelperError.installFailed("Could not prepare administrator authorization prompt.")
+            }
+            _ = script.executeAndReturnError(&errorDict)
+            if let errorDict {
+                let errorNumber = (errorDict[NSAppleScript.errorNumber] as? NSNumber)?.intValue
+                if errorNumber == -128 {
+                    throw BatteryHelperError.authorizationCancelled
+                }
+                let message = (errorDict[NSAppleScript.errorMessage] as? String)
+                    ?? "Administrator command failed."
+                throw BatteryHelperError.installFailed(message)
+            }
+        }.value
+    }
+
+    private static func executeHelperCommand(
+        useSudo: Bool,
+        binaryPath: String,
+        arguments: [String]
+    ) throws -> SMCHelperResult {
+        let launchPath = useSudo ? "/usr/bin/sudo" : binaryPath
+        let fullArgs = useSudo ? (["-n", binaryPath] + arguments) : arguments
+
+        let output = try runProcess(launchPath: launchPath, arguments: fullArgs)
+        let trimmedOut = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let data = trimmedOut.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(SMCHelperResult.self, from: data) {
+            if decoded.ok {
+                return decoded
+            }
+            throw BatteryHelperError.commandFailed(
+                decoded.error ?? "Battery helper returned an error.",
+                code: decoded.errorCode
+            )
+        }
+
+        let stderrText = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if stderrText.localizedCaseInsensitiveContains("password is required")
+            || stderrText.localizedCaseInsensitiveContains("not allowed") {
+            throw BatteryHelperError.helperNotInstalled
+        }
+        throw BatteryHelperError.commandFailed(
+            stderrText.isEmpty ? "Battery helper exited with status \(output.status)." : stderrText,
+            code: nil
+        )
+    }
+
+    private static func runProcess(
+        launchPath: String,
+        arguments: [String]
+    ) throws -> (status: Int32, stdout: String, stderr: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: launchPath)
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.standardInput = FileHandle.nullDevice
+
+        try process.run()
+        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        let stdout = String(data: stdoutData, encoding: .utf8) ?? ""
+        let stderr = String(data: stderrData, encoding: .utf8) ?? ""
+        return (process.terminationStatus, stdout, stderr)
+    }
+
+    private static func shellSingleQuoted(_ string: String) -> String {
+        "'" + string.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func appleScriptQuoted(_ string: String) -> String {
+        let escaped = string
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+        return "\"\(escaped)\""
+    }
+}

@@ -23,6 +23,19 @@ public struct ForceClickStateMachine: Sendable {
 
     public private(set) var phase: Phase = .idle
 
+    /// True only while an active left-button press can still observe drags or pressure events
+    /// that affect state transitions or Look Up / Quick Look suppression.
+    public var needsActiveGestureMonitoring: Bool {
+        switch phase {
+        case .idle:
+            return false
+        case .pressed(_, _, let hasExceededDragTolerance, _):
+            return !hasExceededDragTolerance
+        case .forceClickArmed, .forceClickAborted:
+            return true
+        }
+    }
+
     public init() {}
 
     public mutating func reset() {
@@ -96,6 +109,7 @@ public struct ForceClickStateMachine: Sendable {
                 guard configuration.isEnabled,
                       !configuration.isBundleExcluded(frontmostBundleIdentifier)
                 else {
+                    phase = .idle
                     return .passThrough
                 }
 

@@ -82,6 +82,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private func registerUtilities() {
         let forceClick = ForceClickUtility(permissionManager: permissionManager)
         registry.register(forceClick)
+
+        let batteryLimit = BatteryLimitUtility()
+        registry.register(batteryLimit)
     }
 
     /// Prevents duplicate menu bar icons and competing `CGEventTap`s when a second copy is launched.

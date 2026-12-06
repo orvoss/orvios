@@ -7,6 +7,7 @@ import Observation
 @Observable
 public final class AccessibilityPermissionManager {
     public nonisolated static let postUpdateMarkerKey = "orvios.updater.justUpdatedFromCommit"
+    private nonisolated static let accessibilityDistributedNotification = Notification.Name("com.apple.accessibility.api")
 
     public private(set) var isTrusted: Bool
     public private(set) var isSystemForceClickSuppressed: Bool = false
@@ -16,6 +17,10 @@ public final class AccessibilityPermissionManager {
 
     @ObservationIgnored
     private nonisolated(unsafe) var pollingTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var notificationFollowUpTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
     private let defaults: UserDefaults
 
     public init(defaults: UserDefaults = .standard) {
@@ -33,6 +38,10 @@ public final class AccessibilityPermissionManager {
 
     deinit {
         pollingTask?.cancel()
+        notificationFollowUpTask?.cancel()
+        if let accessibilityObserver {
+            DistributedNotificationCenter.default().removeObserver(accessibilityObserver)
+        }
     }
 
     @discardableResult
@@ -69,7 +78,7 @@ public final class AccessibilityPermissionManager {
         }
         if !trusted {
             openAccessibilitySettings()
-            startPollingIfNeeded()
+            startPollingIfNeeded(resetBackoff: true)
         }
     }
 
@@ -92,13 +101,39 @@ public final class AccessibilityPermissionManager {
         }
     }
 
-    public func startPollingIfNeeded() {
-        guard !isTrusted, pollingTask == nil else { return }
+    /// Watches for Accessibility grant via macOS's zero-CPU `com.apple.accessibility.api`
+    /// distributed notification plus a bounded backoff polling fallback that stops automatically
+    /// after ~2 minutes so leaving permission ungranted never causes indefinite timer wakeups.
+    public func startPollingIfNeeded(resetBackoff: Bool = false) {
+        guard !isTrusted else {
+            stopPolling()
+            return
+        }
+
+        installDistributedObserverIfNeeded()
+
+        if resetBackoff {
+            pollingTask?.cancel()
+            pollingTask = nil
+        }
+        guard pollingTask == nil else { return }
+
+        // Responsive for 30s while the user is in System Settings, then exponentially back off
+        // and stop polling altogether (the distributed notification remains active with 0 wakeups).
+        let intervalsMilliseconds: [UInt64] =
+            Array(repeating: 1_500, count: 20) +
+            [3_000, 5_000, 10_000, 20_000, 30_000, 30_000]
+
         pollingTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(1500))
-                guard !Task.isCancelled else { break }
-                _ = self?.refresh()
+            for delayMs in intervalsMilliseconds {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self else { return }
+                if self.refresh() {
+                    return
+                }
+            }
+            if !Task.isCancelled {
+                self?.pollingTask = nil
             }
         }
     }
@@ -106,6 +141,39 @@ public final class AccessibilityPermissionManager {
     public func stopPolling() {
         pollingTask?.cancel()
         pollingTask = nil
+        notificationFollowUpTask?.cancel()
+        notificationFollowUpTask = nil
+        removeDistributedObserver()
+    }
+
+    private func installDistributedObserverIfNeeded() {
+        guard accessibilityObserver == nil else { return }
+        accessibilityObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.accessibilityDistributedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.refresh() {
+                    return
+                }
+                // TCC can commit the Accessibility grant slightly after posting the notification.
+                self.notificationFollowUpTask?.cancel()
+                self.notificationFollowUpTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard !Task.isCancelled else { return }
+                    _ = self?.refresh()
+                }
+            }
+        }
+    }
+
+    private func removeDistributedObserver() {
+        if let accessibilityObserver {
+            DistributedNotificationCenter.default().removeObserver(accessibilityObserver)
+            self.accessibilityObserver = nil
+        }
     }
 
     private static func checkSystemTrust(prompt: Bool) -> Bool {

@@ -12,22 +12,27 @@ ZIP_PATH="${BUILD_DIR}/${APP_NAME}.app.zip"
 
 mkdir -p "$BUILD_DIR"
 
-echo "==> Building ${APP_NAME} (${ARCH}, release)..."
+echo "==> Building ${APP_NAME} & orvios-smc (${ARCH}, release)..."
 if [[ "$ARCH" == "universal" ]]; then
   swift build -c release --arch arm64 --arch x86_64
-  BIN_PATH="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)/${APP_NAME}"
+  BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --show-bin-path)"
 else
   swift build -c release --arch "$ARCH"
-  BIN_PATH="$(swift build -c release --arch "$ARCH" --show-bin-path)/${APP_NAME}"
+  BIN_DIR="$(swift build -c release --arch "$ARCH" --show-bin-path)"
 fi
 
+BIN_PATH="${BIN_DIR}/${APP_NAME}"
+HELPER_BIN_PATH="${BIN_DIR}/orvios-smc"
 test -x "$BIN_PATH"
+test -x "$HELPER_BIN_PATH"
 
 echo "==> Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE" "$ZIP_PATH"
-mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
+mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Helpers" "${APP_BUNDLE}/Contents/Resources"
 
 cp "$BIN_PATH" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+cp "$HELPER_BIN_PATH" "${APP_BUNDLE}/Contents/Helpers/orvios-smc"
+chmod 755 "${APP_BUNDLE}/Contents/Helpers/orvios-smc"
 cp "${ROOT_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 
 PLIST="${APP_BUNDLE}/Contents/Info.plist"
@@ -54,19 +59,22 @@ swift "${ROOT_DIR}/scripts/generate-icon.swift" "${APP_BUNDLE}/Contents/Resource
 
 if [[ -n "${ORVIOS_CODESIGN_IDENTITY:-}" ]]; then
   echo "==> Signing ${APP_BUNDLE} with identity '${ORVIOS_CODESIGN_IDENTITY}'..."
-  SIGN_ARGS=(--force --deep --sign "${ORVIOS_CODESIGN_IDENTITY}")
+  SIGN_ARGS=(--force --sign "${ORVIOS_CODESIGN_IDENTITY}")
   if [[ "${ORVIOS_CODESIGN_IDENTITY}" == "Developer ID Application:"* || "${ORVIOS_CODESIGN_HARDENED:-0}" == "1" ]]; then
     SIGN_ARGS+=(--options runtime --timestamp)
   fi
-  codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
+  codesign "${SIGN_ARGS[@]}" "${APP_BUNDLE}/Contents/Helpers/orvios-smc"
+  codesign "${SIGN_ARGS[@]}" --deep "$APP_BUNDLE"
 else
   echo "==> Ad-hoc signing ${APP_BUNDLE}..."
+  codesign --force --sign - "${APP_BUNDLE}/Contents/Helpers/orvios-smc"
   codesign --force --deep --sign - "$APP_BUNDLE"
 fi
 codesign --verify --deep --strict "$APP_BUNDLE"
 
 echo "==> Verifying binary architectures..."
 lipo -info "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+lipo -info "${APP_BUNDLE}/Contents/Helpers/orvios-smc"
 
 echo "==> Packaging ${ZIP_PATH}..."
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"

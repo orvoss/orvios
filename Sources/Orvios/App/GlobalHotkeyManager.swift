@@ -8,15 +8,18 @@ import OrviosCore
 @MainActor
 public final class GlobalHotkeyManager {
     private nonisolated static let signature: OSType = 0x4F525648 // "ORVH"
-    private nonisolated static let defaultHotKeyID: UInt32 = 1
+    private static var nextHotKeyID: UInt32 = 1
 
     public var onHotKeyPressed: (() -> Void)?
 
+    private nonisolated let hotKeyID: UInt32
     private nonisolated(unsafe) var hotKeyRef: EventHotKeyRef?
     private nonisolated(unsafe) var eventHandlerRef: EventHandlerRef?
     private var registeredHotkey: GlobalHotkey?
 
     public init() {
+        self.hotKeyID = Self.nextHotKeyID
+        Self.nextHotKeyID &+= 1
         installEventHandler()
     }
 
@@ -42,7 +45,7 @@ public final class GlobalHotkeyManager {
         }
 
         var ref: EventHotKeyRef?
-        let id = EventHotKeyID(signature: Self.signature, id: Self.defaultHotKeyID)
+        let id = EventHotKeyID(signature: Self.signature, id: hotKeyID)
         let status = RegisterEventHotKey(
             hotkey.keyCode,
             Self.carbonModifiers(from: hotkey.modifiers),
@@ -106,14 +109,14 @@ public final class GlobalHotkeyManager {
             nil,
             &hotKeyID
         )
+        let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
         guard status == noErr,
               hotKeyID.signature == GlobalHotkeyManager.signature,
-              hotKeyID.id == GlobalHotkeyManager.defaultHotKeyID
+              hotKeyID.id == manager.hotKeyID
         else {
             return OSStatus(eventNotHandledErr)
         }
 
-        let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
         Task { @MainActor in
             manager.onHotKeyPressed?()
         }

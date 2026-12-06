@@ -321,4 +321,99 @@ final class ForceClickStateMachineTests: XCTestCase {
         )
         XCTAssertEqual(up, .passThrough)
     }
+
+    func testNeedsActiveGestureMonitoringTracksIdleDragAndForceClickLifecycle() {
+        var machine = ForceClickStateMachine()
+        let config = ForceClickConfiguration(
+            triggerTiming: .onRelease,
+            cancelLeftClick: true,
+            dragTolerancePoints: 8.0
+        )
+
+        XCTAssertFalse(machine.needsActiveGestureMonitoring)
+
+        _ = machine.process(
+            event: .leftMouseDown(location: origin, timestamp: 1.0),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertTrue(machine.needsActiveGestureMonitoring)
+
+        // Small jitter stays within drag tolerance -> keep monitoring.
+        _ = machine.process(
+            event: .leftMouseDragged(location: PointerPoint(x: 403, y: 301), timestamp: 1.02),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertTrue(machine.needsActiveGestureMonitoring)
+
+        // Exceeding drag tolerance turns off gesture monitoring for the remainder of the drag.
+        _ = machine.process(
+            event: .leftMouseDragged(location: PointerPoint(x: 430, y: 300), timestamp: 1.05),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertFalse(machine.needsActiveGestureMonitoring)
+
+        _ = machine.process(
+            event: .leftMouseUp(location: PointerPoint(x: 430, y: 300), timestamp: 1.1),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertFalse(machine.needsActiveGestureMonitoring)
+
+        // Force click armed & aborted must keep gesture monitoring active until release to suppress Look Up.
+        _ = machine.process(
+            event: .leftMouseDown(location: origin, timestamp: 2.0),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertTrue(machine.needsActiveGestureMonitoring)
+
+        _ = machine.process(
+            event: .pressure(stage: 2, pressure: 0.95, location: origin, timestamp: 2.1),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertTrue(machine.needsActiveGestureMonitoring)
+
+        _ = machine.process(
+            event: .leftMouseDragged(location: PointerPoint(x: 450, y: 300), timestamp: 2.15),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertTrue(machine.needsActiveGestureMonitoring)
+
+        _ = machine.process(
+            event: .leftMouseUp(location: PointerPoint(x: 450, y: 300), timestamp: 2.2),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertFalse(machine.needsActiveGestureMonitoring)
+    }
+
+    func testDeferredExcludedBundleResolvedAtStage2ResetsToIdleAndStopsMonitoring() {
+        var machine = ForceClickStateMachine()
+        let config = ForceClickConfiguration(
+            excludedBundleIdentifiers: ["com.figma.Desktop"]
+        )
+
+        // Deferring bundle lookup on leftMouseDown passes nil initially.
+        _ = machine.process(
+            event: .leftMouseDown(location: origin, timestamp: 1.0),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertTrue(machine.needsActiveGestureMonitoring)
+
+        // When Stage 2 arrives and resolves to an excluded bundle, pass through and drop back to idle.
+        let stage2 = machine.process(
+            event: .pressure(stage: 2, pressure: 1.0, location: origin, timestamp: 1.1),
+            configuration: config,
+            frontmostBundleIdentifier: "com.figma.desktop"
+        )
+        XCTAssertEqual(stage2, .passThrough)
+        XCTAssertEqual(machine.phase, .idle)
+        XCTAssertFalse(machine.needsActiveGestureMonitoring)
+    }
 }
