@@ -45,6 +45,8 @@ jobs:
         run: |
           BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
           SHORT_SHA="${GITHUB_SHA:0:7}"
+          export SHORT_SHA
+          export BUILT_AT="${BUILD_DATE}"
           export ORVIOS_BUILD_SHORT_COMMIT="${SHORT_SHA}"
           export ORVIOS_BUILD_DATE="${BUILD_DATE}"
           echo "BUILT_AT=${BUILD_DATE}" >> "$GITHUB_ENV"
