@@ -11,7 +11,8 @@ public final class AccessibilityPermissionManager {
 
     public var onTrustChanged: ((Bool) -> Void)?
 
-    private var pollingTimer: Timer?
+    @ObservationIgnored
+    private nonisolated(unsafe) var pollingTask: Task<Void, Never>?
 
     public init() {
         self.isTrusted = Self.checkSystemTrust(prompt: false)
@@ -19,7 +20,7 @@ public final class AccessibilityPermissionManager {
     }
 
     deinit {
-        pollingTimer?.invalidate()
+        pollingTask?.cancel()
     }
 
     @discardableResult
@@ -73,17 +74,19 @@ public final class AccessibilityPermissionManager {
     }
 
     public func startPollingIfNeeded() {
-        guard !isTrusted, pollingTimer == nil else { return }
-        pollingTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
+        guard !isTrusted, pollingTask == nil else { return }
+        pollingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { break }
                 _ = self?.refresh()
             }
         }
     }
 
     public func stopPolling() {
-        pollingTimer?.invalidate()
-        pollingTimer = nil
+        pollingTask?.cancel()
+        pollingTask = nil
     }
 
     private static func checkSystemTrust(prompt: Bool) -> Bool {

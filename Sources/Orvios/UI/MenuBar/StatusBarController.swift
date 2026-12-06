@@ -13,8 +13,8 @@ public final class StatusBarController: NSObject {
     private let statusItem: NSStatusItem
     private var panel: UtilityBarPanel?
     private var hostingView: NSHostingView<UtilityBarView>?
-    private var globalClickMonitor: Any?
-    private var localKeyMonitor: Any?
+    private nonisolated(unsafe) var globalClickMonitor: Any?
+    private nonisolated(unsafe) var localKeyMonitor: Any?
     private var lastAnchorRect: NSRect?
     private var lastContentSize: CGSize = CGSize(width: 140, height: 76)
 
@@ -377,7 +377,9 @@ public final class StatusBarController: NSObject {
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             if event.keyCode == 53 { // Escape
-                self?.dismissPanel()
+                MainActor.assumeIsolated {
+                    self?.dismissPanel()
+                }
                 return nil
             }
             return event

@@ -7,10 +7,10 @@ import OrviosCore
 @MainActor
 @Observable
 public final class AppUpdateManager {
-    public static let repository = "orvoss/orvios"
-    public static let releaseTag = "latest"
-    public static let manifestBaseURL = "https://github.com/\(repository)/releases/download/\(releaseTag)/release.json"
-    public static let releasesPageURL = "https://github.com/\(repository)/releases/tag/\(releaseTag)"
+    public nonisolated static let repository = "orvoss/orvios"
+    public nonisolated static let releaseTag = "latest"
+    public nonisolated static let manifestBaseURL = "https://github.com/\(repository)/releases/download/\(releaseTag)/release.json"
+    public nonisolated static let releasesPageURL = "https://github.com/\(repository)/releases/tag/\(releaseTag)"
 
     public enum Status: Equatable, Sendable {
         case idle
