@@ -11,9 +11,14 @@ public struct MaccyBridgeState: Equatable, Sendable {
     /// Path of the plist the preferences were read from, or `nil` when they came from
     /// `UserDefaults` (or defaults only).
     public var preferencesSourcePath: String?
-    /// `true` for the Mac App Store build, whose preferences live in a sandbox container that
-    /// orvios must not write to.
+    /// `true` when Maccy is sandboxed (Maccy 2.x across all channels, as well as the Mac App
+    /// Store build), whose preferences live in a container that orvios must not write to.
     public var isSandboxed: Bool
+    /// `true` when the installed Maccy bundle carries a Mac App Store receipt.
+    public var hasAppStoreReceipt: Bool
+    /// Whether Maccy's preferences plist could be read, was blocked by macOS App Data privacy,
+    /// or was not found on disk.
+    public var preferencesAccess: MaccyPreferencesAccess
 
     public var installationState: MaccyInstallationState {
         MaccyInstallationState.resolve(isInstalled: applicationURL != nil, isRunning: isRunning)
@@ -24,7 +29,9 @@ public struct MaccyBridgeState: Equatable, Sendable {
         isRunning: false,
         preferences: MaccyPreferencesSnapshot(),
         preferencesSourcePath: nil,
-        isSandboxed: false
+        isSandboxed: false,
+        hasAppStoreReceipt: false,
+        preferencesAccess: .unavailable
     )
 }
 
@@ -96,7 +103,9 @@ public final class MaccyBridge {
             isRunning: running,
             preferences: preferences.snapshot,
             preferencesSourcePath: preferences.sourcePath,
-            isSandboxed: preferences.isSandboxed
+            isSandboxed: preferences.isSandboxed,
+            hasAppStoreReceipt: preferences.hasAppStoreReceipt,
+            preferencesAccess: preferences.access
         )
     }
 
@@ -106,6 +115,8 @@ public final class MaccyBridge {
         let snapshot: MaccyPreferencesSnapshot
         let sourcePath: String?
         let isSandboxed: Bool
+        let hasAppStoreReceipt: Bool
+        let access: MaccyPreferencesAccess
     }
 
     private struct PreferencesCandidate {
@@ -155,16 +166,32 @@ public final class MaccyBridge {
         let containerExists = fileManager.fileExists(atPath: containerDirectoryURL.path)
 
         for candidate in candidates {
-            guard let data = try? Data(contentsOf: candidate.url),
-                  let snapshot = MaccyDefaultsParser.parse(plistData: data)
-            else {
-                continue
+            do {
+                let data = try Data(contentsOf: candidate.url)
+                guard let snapshot = MaccyDefaultsParser.parse(plistData: data) else {
+                    continue
+                }
+                return PreferencesRead(
+                    snapshot: snapshot,
+                    sourcePath: candidate.url.path,
+                    isSandboxed: hasAppStoreReceipt || candidate.isContainer,
+                    hasAppStoreReceipt: hasAppStoreReceipt,
+                    access: .readable
+                )
+            } catch {
+                if MaccyDefaultsParser.isPermissionDeniedError(error) {
+                    // The newest plist exists but macOS App Data TCC blocked reading it.
+                    // Surface this explicitly instead of falling back to a stale plist or
+                    // silently pretending Maccy uses its factory default.
+                    return PreferencesRead(
+                        snapshot: MaccyPreferencesSnapshot(),
+                        sourcePath: nil,
+                        isSandboxed: hasAppStoreReceipt || candidate.isContainer || containerExists,
+                        hasAppStoreReceipt: hasAppStoreReceipt,
+                        access: .permissionDenied
+                    )
+                }
             }
-            return PreferencesRead(
-                snapshot: snapshot,
-                sourcePath: candidate.url.path,
-                isSandboxed: hasAppStoreReceipt || candidate.isContainer
-            )
         }
 
         let fallbackSnapshot: MaccyPreferencesSnapshot
@@ -176,8 +203,50 @@ public final class MaccyBridge {
         return PreferencesRead(
             snapshot: fallbackSnapshot,
             sourcePath: nil,
-            isSandboxed: hasAppStoreReceipt || (applicationURL != nil && containerExists)
+            isSandboxed: hasAppStoreReceipt || (applicationURL != nil && containerExists),
+            hasAppStoreReceipt: hasAppStoreReceipt,
+            access: .unavailable
         )
+    }
+
+    /// Clears any previously denied/stale user `SystemPolicyAppData` TCC entry for this app and
+    /// probes Maccy's container plist off the main thread so macOS can show its "access data from
+    /// other apps" prompt without freezing the UI.
+    public func requestContainerPreferencesAccess() async -> MaccyBridgeState {
+        let bundleID = Bundle.main.bundleIdentifier
+        let targetURL = containerPreferencesURL
+
+        NSApp.activate(ignoringOtherApps: true)
+
+        await Task.detached(priority: .userInitiated) {
+            if let bundleID, !bundleID.isEmpty {
+                Self.resetAppDataTCCEntry(bundleID: bundleID)
+            }
+            _ = try? Data(contentsOf: targetURL)
+        }.value
+
+        return currentState()
+    }
+
+    public func openFullDiskAccessSettings() {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") else {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
+    private nonisolated static func resetAppDataTCCEntry(bundleID: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        process.arguments = ["reset", "SystemPolicyAppData", bundleID]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            // Non-fatal: still attempt the read in case macOS prompts directly.
+        }
     }
 
     // MARK: - Launch / Quit

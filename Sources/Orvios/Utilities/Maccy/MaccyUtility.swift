@@ -47,6 +47,7 @@ public final class MaccyUtility: OrviosUtility {
     /// `true` after a preference was changed while Maccy was running.
     public private(set) var needsMaccyRestart: Bool = false
     public private(set) var isBusyWithMaccy: Bool = false
+    public private(set) var isRequestingPreferencesAccess: Bool = false
 
     private let defaults: UserDefaults
     private let bridge: MaccyBridge
@@ -57,9 +58,13 @@ public final class MaccyUtility: OrviosUtility {
     @ObservationIgnored
     private var maintenanceTask: Task<Void, Never>?
     @ObservationIgnored
+    private var preferencesAccessTask: Task<Void, Never>?
+    @ObservationIgnored
     private nonisolated(unsafe) var workspaceCenter: NotificationCenter?
     @ObservationIgnored
     private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    @ObservationIgnored
+    private nonisolated(unsafe) var appActiveObserver: NSObjectProtocol?
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -72,6 +77,9 @@ public final class MaccyUtility: OrviosUtility {
     public var isInstalled: Bool { bridgeState.applicationURL != nil }
     public var isRunning: Bool { bridgeState.isRunning }
     public var isMaccySandboxed: Bool { bridgeState.isSandboxed }
+    public var isMaccyAppStoreBuild: Bool { bridgeState.hasAppStoreReceipt }
+    public var maccyPreferencesAccess: MaccyPreferencesAccess { bridgeState.preferencesAccess }
+    public var isMaccyPreferencesBlocked: Bool { bridgeState.preferencesAccess == .permissionDenied }
     public var maccyApplicationURL: URL? { bridgeState.applicationURL }
     public var maccyPreferences: MaccyPreferencesSnapshot { bridgeState.preferences }
 
@@ -146,6 +154,9 @@ public final class MaccyUtility: OrviosUtility {
                 workspaceCenter.removeObserver(observer)
             }
         }
+        if let appActiveObserver {
+            NotificationCenter.default.removeObserver(appActiveObserver)
+        }
     }
 
     public func start() {
@@ -162,7 +173,10 @@ public final class MaccyUtility: OrviosUtility {
         triggerTask = nil
         maintenanceTask?.cancel()
         maintenanceTask = nil
+        preferencesAccessTask?.cancel()
+        preferencesAccessTask = nil
         isBusyWithMaccy = false
+        isRequestingPreferencesAccess = false
         onStateChange?()
     }
 
@@ -259,6 +273,35 @@ public final class MaccyUtility: OrviosUtility {
         bridge.openMaccyWebsite()
     }
 
+    /// Asks macOS to re-prompt for App Data access so orvios can read Maccy's sandbox container
+    /// plist and detect its popup shortcut automatically.
+    public func requestMaccyPreferencesAccess() {
+        guard !isRequestingPreferencesAccess else { return }
+        isRequestingPreferencesAccess = true
+        lastActionMessage = nil
+
+        preferencesAccessTask?.cancel()
+        preferencesAccessTask = Task { [weak self] in
+            guard let self else { return }
+            let newState = await self.bridge.requestContainerPreferencesAccess()
+            guard !Task.isCancelled else { return }
+
+            self.isRequestingPreferencesAccess = false
+            self.preferencesAccessTask = nil
+            self.bridgeState = newState
+            if newState.preferencesAccess == .permissionDenied {
+                self.lastActionMessage = "macOS still blocked reading Maccy’s settings. Grant Full Disk Access to orvios, or set Custom Popup Shortcut below."
+            } else {
+                self.lastActionMessage = nil
+            }
+            self.onStateChange?()
+        }
+    }
+
+    public func openFullDiskAccessSettings() {
+        bridge.openFullDiskAccessSettings()
+    }
+
     private func runMaintenance(_ work: @escaping @MainActor (MaccyBridge) async -> String?) {
         guard maintenanceTask == nil else { return }
         isBusyWithMaccy = true
@@ -297,7 +340,7 @@ public final class MaccyUtility: OrviosUtility {
             needsMaccyRestart = true
             lastActionMessage = "Restart Maccy for this change to take effect."
         case .manualActionRequired:
-            lastActionMessage = "The App Store version of Maccy keeps its settings private. \(manualHint)"
+            lastActionMessage = "Sandboxed Maccy keeps its settings private. \(manualHint)"
         case .failed:
             lastActionMessage = "Could not update Maccy's preferences."
         }
@@ -369,6 +412,19 @@ public final class MaccyUtility: OrviosUtility {
                 }
             }
         }
+
+        if appActiveObserver == nil {
+            appActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isInstalled else { return }
+                    self.refreshMaccyState()
+                }
+            }
+        }
     }
 
     private func removeWorkspaceObservers() {
@@ -379,6 +435,10 @@ public final class MaccyUtility: OrviosUtility {
         }
         workspaceObservers = []
         workspaceCenter = nil
+        if let appActiveObserver {
+            NotificationCenter.default.removeObserver(appActiveObserver)
+            self.appActiveObserver = nil
+        }
     }
 
     private func handleMaccyProcessEvent(launched: Bool) {

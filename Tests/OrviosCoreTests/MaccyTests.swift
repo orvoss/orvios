@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import OrviosCore
 
@@ -334,5 +335,52 @@ final class MaccyTests: XCTestCase {
         XCTAssertNotEqual(config, original)
         config.customPopupShortcut = nil
         XCTAssertEqual(config, original)
+    }
+
+    // MARK: - Shift-Command-V & permission-denied errors
+
+    func testParsesShiftCommandVShortcut() {
+        let json = #"{"carbonKeyCode":9,"carbonModifiers":768}"#
+        let parsed = MaccyDefaultsParser.parseShortcut(json: json)
+        XCTAssertEqual(parsed, GlobalHotkey(keyCode: 9, modifiers: [.shift, .command]))
+        XCTAssertEqual(parsed?.displayString, "⇧⌘V")
+    }
+
+    func testPermissionDeniedErrorDetection() {
+        let cocoaDenied = NSError(
+            domain: NSCocoaErrorDomain,
+            code: CocoaError.fileReadNoPermission.rawValue
+        )
+        let posixPerm = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(POSIXErrorCode.EPERM.rawValue)
+        )
+        let posixAccess = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(POSIXErrorCode.EACCES.rawValue)
+        )
+        let wrappedPerm = NSError(
+            domain: NSCocoaErrorDomain,
+            code: CocoaError.fileReadUnknown.rawValue,
+            userInfo: [NSUnderlyingErrorKey: posixPerm]
+        )
+        let notFound = NSError(
+            domain: NSCocoaErrorDomain,
+            code: CocoaError.fileReadNoSuchFile.rawValue
+        )
+        let posixNoEnt = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(POSIXErrorCode.ENOENT.rawValue)
+        )
+
+        XCTAssertTrue(MaccyDefaultsParser.isPermissionDeniedError(cocoaDenied))
+        XCTAssertTrue(MaccyDefaultsParser.isPermissionDeniedError(posixPerm))
+        XCTAssertTrue(MaccyDefaultsParser.isPermissionDeniedError(posixAccess))
+        XCTAssertTrue(MaccyDefaultsParser.isPermissionDeniedError(wrappedPerm))
+        XCTAssertFalse(MaccyDefaultsParser.isPermissionDeniedError(notFound))
+        XCTAssertFalse(MaccyDefaultsParser.isPermissionDeniedError(posixNoEnt))
+
+        XCTAssertNotEqual(MaccyPreferencesAccess.readable, .permissionDenied)
+        XCTAssertNotEqual(MaccyPreferencesAccess.permissionDenied, .unavailable)
     }
 }

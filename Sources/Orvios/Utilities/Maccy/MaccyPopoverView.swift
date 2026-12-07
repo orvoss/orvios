@@ -87,6 +87,8 @@ public struct MaccyPopoverView: View {
             notInstalledBanner
         } else if !utility.permissionManager.isTrusted {
             permissionBanner
+        } else if utility.isMaccyPreferencesBlocked && utility.configuration.customPopupShortcut == nil {
+            preferencesBlockedBanner
         }
     }
 
@@ -170,6 +172,43 @@ public struct MaccyPopoverView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(isResetting)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.orange.opacity(0.11))
+        )
+    }
+
+    private var preferencesBlockedBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield.fill")
+                    .foregroundStyle(.orange)
+                    .font(.system(size: 12))
+                Text("Couldn't Read Maccy's Shortcut")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+            Text("macOS blocked reading Maccy's settings, so orvios is assuming \(MaccyDefaultsParser.defaultPopupShortcut.displayString). Allow access to detect your shortcut, or set it in Settings.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                Button(utility.isRequestingPreferencesAccess ? "Requesting…" : "Allow Access") {
+                    utility.requestMaccyPreferencesAccess()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(utility.isRequestingPreferencesAccess)
+
+                Button("Settings…") {
+                    openSettings()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
         .padding(10)
@@ -266,45 +305,59 @@ public struct MaccyPopoverView: View {
     private var menuBarIconRow: some View {
         let iconVisible = utility.maccyPreferences.showInStatusBar
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: iconVisible ? "menubar.rectangle" : "checkmark.circle.fill")
-                    .foregroundStyle(iconVisible ? Color.blue : Color.green)
-                    .font(.system(size: 12))
-                Text(iconVisible ? "Maccy has its own menu bar icon" : "Maccy's menu bar icon is hidden")
-                    .font(.system(size: 11.5, weight: .semibold))
-            }
+            if utility.isMaccyPreferencesBlocked {
+                HStack(spacing: 6) {
+                    Image(systemName: "menubar.rectangle")
+                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12))
+                    Text("Maccy's menu bar icon status unavailable")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                Text("To keep only one icon in the menu bar, turn off the menu bar icon in Maccy's Settings.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                HStack(spacing: 6) {
+                    Image(systemName: iconVisible ? "menubar.rectangle" : "checkmark.circle.fill")
+                        .foregroundStyle(iconVisible ? Color.blue : Color.green)
+                        .font(.system(size: 12))
+                    Text(iconVisible ? "Maccy has its own menu bar icon" : "Maccy's menu bar icon is hidden")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
 
-            if iconVisible {
-                if utility.isMaccySandboxed {
-                    Text("To keep only one icon in the menu bar, turn off the menu bar icon in Maccy's Settings.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text("Hide it so orvios is the only icon you need.")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                    Button("Hide Maccy's Menu Bar Icon") {
-                        utility.setMaccyMenuBarIconVisible(false)
+                if iconVisible {
+                    if utility.isMaccySandboxed {
+                        Text("To keep only one icon in the menu bar, turn off the menu bar icon in Maccy's Settings.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("Hide it so orvios is the only icon you need.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                        Button("Hide Maccy's Menu Bar Icon") {
+                            utility.setMaccyMenuBarIconVisible(false)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                } else if !utility.isMaccySandboxed {
+                    Button("Show Maccy's Menu Bar Icon") {
+                        utility.setMaccyMenuBarIconVisible(true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
+                if utility.needsMaccyRestart && utility.isRunning {
+                    Button(utility.isBusyWithMaccy ? "Restarting…" : "Restart Maccy") {
+                        utility.restartMaccy()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(utility.isBusyWithMaccy)
                 }
-            } else if !utility.isMaccySandboxed {
-                Button("Show Maccy's Menu Bar Icon") {
-                    utility.setMaccyMenuBarIconVisible(true)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-            }
-
-            if utility.needsMaccyRestart && utility.isRunning {
-                Button(utility.isBusyWithMaccy ? "Restarting…" : "Restart Maccy") {
-                    utility.restartMaccy()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(utility.isBusyWithMaccy)
             }
         }
         .padding(10)

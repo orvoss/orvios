@@ -80,7 +80,7 @@ public struct MaccySettingsView: View {
                 }
 
                 if utility.isMaccySandboxed {
-                    Text("The App Store version of Maccy keeps its settings private, so changes to Maccy's own settings, such as hiding its menu bar icon, have to be made in Maccy.")
+                    Text("Sandboxed Maccy (Maccy 2.x and App Store) keeps its settings in a private container, so changes to Maccy's own settings, such as hiding its menu bar icon, have to be made in Maccy.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -123,21 +123,57 @@ public struct MaccySettingsView: View {
     }
 
     private var distributionLabel: String {
-        utility.isMaccySandboxed ? "App Store (sandboxed)" : "Direct download or Homebrew"
+        if utility.isMaccyAppStoreBuild {
+            return "App Store (sandboxed)"
+        }
+        return utility.isMaccySandboxed
+            ? "Direct download or Homebrew (sandboxed)"
+            : "Direct download or Homebrew"
     }
 
     // MARK: - Triggering
 
     private var triggeringSection: some View {
         Section {
-            LabeledContent("Maccy Shortcut") {
-                if let detected = utility.maccyPreferences.popupShortcut {
-                    Text(detected.displayString)
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                } else {
-                    Text("Not detected · assuming \(MaccyDefaultsParser.defaultPopupShortcut.displayString)")
-                        .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                LabeledContent("Maccy Shortcut") {
+                    if let detected = utility.maccyPreferences.popupShortcut {
+                        Text(detected.displayString)
+                            .font(.system(.body, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else if utility.isMaccyPreferencesBlocked {
+                        Text("Blocked by macOS")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("Not detected · assuming \(MaccyDefaultsParser.defaultPopupShortcut.displayString)")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if utility.isMaccyPreferencesBlocked {
+                    Text(
+                        utility.configuration.customPopupShortcut != nil
+                            ? "macOS blocked orvios from reading Maccy's container settings. Using your Custom Popup Shortcut below, or grant access to auto-detect changes."
+                            : "macOS blocked orvios from reading Maccy's container settings, so it's assuming \(MaccyDefaultsParser.defaultPopupShortcut.displayString). Allow access to detect your shortcut automatically, or set Custom Popup Shortcut below."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 6) {
+                        Button(utility.isRequestingPreferencesAccess ? "Requesting…" : "Allow Access") {
+                            utility.requestMaccyPreferencesAccess()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(utility.isRequestingPreferencesAccess)
+
+                        Button("Full Disk Access…") {
+                            utility.openFullDiskAccessSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             }
 
@@ -214,8 +250,13 @@ public struct MaccySettingsView: View {
         Section {
             if utility.isMaccySandboxed {
                 LabeledContent("Maccy's Menu Bar Icon") {
-                    Text(utility.maccyPreferences.showInStatusBar ? "Visible" : "Hidden")
-                        .foregroundStyle(.secondary)
+                    if utility.isMaccyPreferencesBlocked {
+                        Text("Unavailable (access blocked)")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(utility.maccyPreferences.showInStatusBar ? "Visible" : "Hidden")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Text("To keep only orvios in the menu bar, turn off the menu bar icon in Maccy's Settings.")
                     .font(.caption)

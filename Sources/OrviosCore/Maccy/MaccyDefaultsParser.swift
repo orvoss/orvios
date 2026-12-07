@@ -19,6 +19,17 @@ public enum MaccyInstallationState: Equatable, Sendable {
     }
 }
 
+/// Result of attempting to read Maccy's preferences plist from disk.
+public enum MaccyPreferencesAccess: Equatable, Sendable {
+    /// Maccy's preferences plist was read and parsed successfully.
+    case readable
+    /// Maccy's sandbox container plist exists, but macOS denied read access
+    /// (`com.apple.macl` / App Data TCC).
+    case permissionDenied
+    /// No readable Maccy plist was found on disk (fell back to `UserDefaults` / defaults).
+    case unavailable
+}
+
 /// The subset of Maccy's (`org.p0deje.Maccy`) preferences orvios cares about.
 public struct MaccyPreferencesSnapshot: Equatable, Sendable {
     /// Maccy's popup shortcut as stored in its preferences, or `nil` when it was not found
@@ -92,6 +103,27 @@ public enum MaccyDefaultsParser {
             return nil
         }
         return parse(dictionary)
+    }
+
+    /// Returns `true` when `error` (or its underlying error chain) indicates a file-read
+    /// permission denial (`CocoaError.fileReadNoPermission` or POSIX `EPERM` / `EACCES`),
+    /// such as macOS App Data TCC blocking access to another app's sandbox container.
+    public static func isPermissionDeniedError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        for _ in 0..<8 {
+            guard let nsError = current else { return false }
+            if nsError.domain == NSCocoaErrorDomain,
+               nsError.code == CocoaError.fileReadNoPermission.rawValue {
+                return true
+            }
+            if nsError.domain == NSPOSIXErrorDomain,
+               nsError.code == Int(POSIXErrorCode.EPERM.rawValue)
+                || nsError.code == Int(POSIXErrorCode.EACCES.rawValue) {
+                return true
+            }
+            current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     // MARK: - Shortcut parsing
