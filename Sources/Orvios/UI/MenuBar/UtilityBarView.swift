@@ -122,14 +122,16 @@ public struct UtilityBarView: View {
 
     @ViewBuilder
     private var utilityIconsContainer: some View {
-        if registry.entries.count <= 5 {
+        let count = registry.entries.count
+        if count <= 5 {
             HStack(spacing: 4) {
                 ForEach(registry.entries) { entry in
                     tile(for: entry.utility)
                 }
             }
         } else {
-            let columns = Array(repeating: GridItem(.fixed(68), spacing: 4), count: 5)
+            let columnCount = count == 6 ? 3 : (count <= 8 ? 4 : 5)
+            let columns = Array(repeating: GridItem(.fixed(68), spacing: 4), count: columnCount)
             LazyVGrid(columns: columns, spacing: 6) {
                 ForEach(registry.entries) { entry in
                     tile(for: entry.utility)
@@ -144,6 +146,8 @@ public struct UtilityBarView: View {
             utility: utility,
             isSelected: isSelected,
             clickBehavior: preferences.tileClickBehavior,
+            allowPinning: preferences.allowPinningToMenuBar,
+            isPinned: preferences.isUtilityPinned(utility.id),
             onPrimaryAction: { optionPressed in
                 handlePrimaryTileAction(utility: utility, optionPressed: optionPressed)
             },
@@ -152,6 +156,9 @@ public struct UtilityBarView: View {
             },
             onInspect: {
                 toggleSelection(for: utility.id)
+            },
+            onTogglePin: {
+                preferences.toggleUtilityPinned(utility.id)
             },
             onOpenSettings: {
                 onOpenSettings(utility.id)
@@ -252,6 +259,16 @@ public struct UtilityBarView: View {
     }
 
     private func handlePrimaryTileAction(utility: any OrviosUtility, optionPressed: Bool) {
+        if utility.prefersDirectTileAction {
+            if optionPressed {
+                toggleSelection(for: utility.id)
+            } else {
+                onRequestDismiss()
+                utility.performDirectAction()
+            }
+            return
+        }
+
         let shouldQuickToggle: Bool
         switch preferences.tileClickBehavior {
         case .openControls:
@@ -490,5 +507,57 @@ private struct UpdateBarBannerView: View {
         }
         .buttonStyle(.plain)
         .help("Dismiss")
+    }
+}
+
+/// Standalone translucent popover wrapper shown when a user clicks an individually pinned utility in the menu bar.
+public struct PinnedUtilityPopoverView: View {
+    @Bindable var registry: UtilityRegistry
+    let utilityID: String
+    let onOpenSettings: (_ utilityID: String?) -> Void
+    let onContentSizeChange: (CGSize) -> Void
+
+    public init(
+        registry: UtilityRegistry,
+        utilityID: String,
+        onOpenSettings: @escaping (_ utilityID: String?) -> Void,
+        onContentSizeChange: @escaping (CGSize) -> Void
+    ) {
+        self.registry = registry
+        self.utilityID = utilityID
+        self.onOpenSettings = onOpenSettings
+        self.onContentSizeChange = onContentSizeChange
+    }
+
+    public var body: some View {
+        let _ = registry.stateRevision
+
+        Group {
+            if let utility = registry.utility(withID: utilityID) {
+                utility.makePopoverView(openSettings: {
+                    onOpenSettings(utility.id)
+                })
+                .id(utility.id)
+            } else {
+                EmptyView()
+            }
+        }
+        .fixedSize()
+        .background(VisualEffectBackground(material: .popover, blendingMode: .behindWindow))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+        )
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .preference(key: ContentSizePreferenceKey.self, value: proxy.size)
+            }
+        )
+        .onPreferenceChange(ContentSizePreferenceKey.self) { newSize in
+            guard newSize.width > 0, newSize.height > 0 else { return }
+            onContentSizeChange(newSize)
+        }
     }
 }

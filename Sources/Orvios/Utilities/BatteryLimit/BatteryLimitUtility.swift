@@ -69,6 +69,11 @@ public final class BatteryLimitUtility: OrviosUtility {
         set { configuration.isEnabled = newValue }
     }
 
+    public var menuBarTitle: String? {
+        guard snapshot.hasBattery else { return nil }
+        return "\(snapshot.levelPercent)%"
+    }
+
     public var isUsingNativePowerUI: Bool {
         activeStrategy == "PowerUI"
     }

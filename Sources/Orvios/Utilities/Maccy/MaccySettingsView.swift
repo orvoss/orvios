@@ -1,0 +1,324 @@
+import AppKit
+import OrviosCore
+import SwiftUI
+
+public struct MaccySettingsView: View {
+    @Bindable var utility: MaccyUtility
+
+    public init(utility: MaccyUtility) {
+        self.utility = utility
+    }
+
+    public var body: some View {
+        Form {
+            enableSection
+            statusSection
+            triggeringSection
+            menuBarSection
+            permissionsSection
+        }
+        .formStyle(.grouped)
+        .onAppear {
+            utility.refreshPermissions()
+        }
+    }
+
+    // MARK: - Enable
+
+    private var enableSection: some View {
+        Section {
+            Toggle("Enable Maccy Clipboard", isOn: $utility.isEnabled)
+        } header: {
+            Text("Maccy Clipboard")
+        } footer: {
+            Text("Opens your existing Maccy clipboard history from orvios. orvios never reads or stores your clipboard itself.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Status
+
+    private var statusSection: some View {
+        Section {
+            LabeledContent("Installed") {
+                if let url = utility.maccyApplicationURL {
+                    Text(url.path)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                } else {
+                    Text("Not installed")
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            if utility.isInstalled {
+                HStack {
+                    Text("Running")
+                    Spacer()
+                    Text(utility.isRunning ? "Yes" : "No")
+                        .foregroundStyle(utility.isRunning ? .green : .secondary)
+                    if utility.isRunning {
+                        Button("Quit") {
+                            utility.quitMaccy()
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Button(utility.isBusyWithMaccy ? "Launching…" : "Launch Maccy") {
+                            utility.launchMaccy()
+                        }
+                        .controlSize(.small)
+                        .disabled(utility.isBusyWithMaccy)
+                    }
+                }
+
+                LabeledContent("Edition") {
+                    Text(distributionLabel)
+                        .foregroundStyle(.secondary)
+                }
+
+                if utility.isMaccySandboxed {
+                    Text("The App Store version of Maccy keeps its settings private, so changes to Maccy's own settings, such as hiding its menu bar icon, have to be made in Maccy.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if utility.maccyPreferences.pasteByDefault {
+                    Text("Maccy pastes the selected item automatically.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                HStack {
+                    Text("Maccy is a clipboard manager for macOS. Install it to use this utility.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Get Maccy…") {
+                        utility.openMaccyWebsite()
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            HStack {
+                if let message = utility.lastActionMessage {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button("Refresh") {
+                    utility.refreshMaccyState()
+                }
+                .controlSize(.small)
+            }
+        } header: {
+            Text("Maccy Status")
+        }
+    }
+
+    private var distributionLabel: String {
+        utility.isMaccySandboxed ? "App Store (sandboxed)" : "Direct download or Homebrew"
+    }
+
+    // MARK: - Triggering
+
+    private var triggeringSection: some View {
+        Section {
+            LabeledContent("Maccy Shortcut") {
+                if let detected = utility.maccyPreferences.popupShortcut {
+                    Text(detected.displayString)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Not detected · assuming \(MaccyDefaultsParser.defaultPopupShortcut.displayString)")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Custom Popup Shortcut")
+                        Text("Only needed if orvios can't read Maccy's shortcut. It must match the shortcut set in Maccy.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    HotkeyRecorderControl(
+                        shortcut: Binding(
+                            get: { utility.configuration.customPopupShortcut },
+                            set: { utility.setCustomPopupShortcut($0) }
+                        ),
+                        mode: .globalShortcut,
+                        placeholder: "Use Detected"
+                    )
+                }
+            }
+
+            Toggle(isOn: $utility.configuration.autoLaunchMaccyIfNotRunning) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Launch Maccy If Not Running")
+                    Text("Starts Maccy in the background first, then opens its history.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Toggle(isOn: $utility.configuration.openMaccyOnTileClick) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Open Maccy Directly on Click")
+                    Text("Clicking the Clipboard tile or its pinned menu bar icon opens Maccy right away. Option-click or right-click opens these controls instead.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Additional orvios Shortcut")
+                        Text("An extra global shortcut handled by orvios that opens Maccy's history.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    HotkeyRecorderControl(
+                        shortcut: Binding(
+                            get: { utility.configuration.orviosTriggerShortcut },
+                            set: { utility.setOrviosTriggerShortcut($0) }
+                        )
+                    )
+                }
+
+                if utility.hotkeyRegistrationFailed {
+                    Text("This shortcut is already in use by macOS or another app. Choose a different combination.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+        } header: {
+            Text("Triggering")
+        }
+        .disabled(!utility.isEnabled)
+    }
+
+    // MARK: - Menu Bar
+
+    private var menuBarSection: some View {
+        Section {
+            if utility.isMaccySandboxed {
+                LabeledContent("Maccy's Menu Bar Icon") {
+                    Text(utility.maccyPreferences.showInStatusBar ? "Visible" : "Hidden")
+                        .foregroundStyle(.secondary)
+                }
+                Text("To keep only orvios in the menu bar, turn off the menu bar icon in Maccy's Settings.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Toggle(isOn: Binding(
+                    get: { !utility.maccyPreferences.showInStatusBar },
+                    set: { utility.setMaccyMenuBarIconVisible(!$0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Hide Maccy's Menu Bar Icon")
+                        Text("Maccy keeps working in the background and orvios opens it for you.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!utility.isInstalled)
+            }
+
+            if utility.needsMaccyRestart && utility.isRunning {
+                HStack {
+                    Text("Restart Maccy for this change to take effect.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button(utility.isBusyWithMaccy ? "Restarting…" : "Restart Maccy") {
+                        utility.restartMaccy()
+                    }
+                    .controlSize(.small)
+                    .disabled(utility.isBusyWithMaccy)
+                }
+            }
+        } header: {
+            Text("Menu Bar Consolidation")
+        }
+    }
+
+    // MARK: - Permissions
+
+    private var permissionsSection: some View {
+        Section {
+            HStack {
+                Label {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Accessibility Permission")
+                        Text(accessibilityStatusSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        if let resetError = utility.permissionManager.lastResetError {
+                            Text(resetError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                } icon: {
+                    Image(systemName: utility.permissionManager.isTrusted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
+                        .foregroundStyle(utility.permissionManager.isTrusted ? .green : .orange)
+                }
+
+                Spacer()
+
+                if !utility.permissionManager.isTrusted {
+                    let isResetting = utility.permissionManager.isResettingPermission
+                    let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
+                        ? (isResetting ? "Resetting…" : "Reset & Grant")
+                        : "Grant Access"
+
+                    HStack(spacing: 6) {
+                        Button(primaryTitle) {
+                            utility.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isResetting)
+
+                        if !utility.permissionManager.didUpdateSinceLastTrust {
+                            Button(isResetting ? "Resetting…" : "Reset Entry") {
+                                utility.resetAndRequestAccessibilityPermission()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isResetting)
+                        }
+                    }
+                } else {
+                    Text("Granted")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+            }
+        } header: {
+            Text("Permissions")
+        }
+    }
+
+    private var accessibilityStatusSubtitle: String {
+        if utility.permissionManager.isTrusted {
+            return "Granted — orvios can press Maccy's shortcut to open its history."
+        }
+        if utility.permissionManager.didUpdateSinceLastTrust {
+            return "macOS kept a stale Accessibility entry from a previous build. Click Reset & Grant (requires admin authorization) to clear it and re-enable orvios."
+        }
+        return "Required to press Maccy's shortcut for you. If already toggled on in Settings, click Reset Entry."
+    }
+}

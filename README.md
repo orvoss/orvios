@@ -2,7 +2,7 @@
 
 A lightweight, modular macOS menu bar utility hub.
 
-**orvios** keeps a single icon in your menu bar. Click it to reveal a floating utility bar with individual icons for each utility — click a utility icon to open its inline controls, or Option-click / right-click to toggle it on the spot.
+**orvios** keeps a single icon in your menu bar by default. Click it to reveal a floating utility bar with individual icons for each utility — click a utility icon to open its inline controls, or Option-click / right-click to toggle it on the spot. If you prefer direct menu bar access for specific utilities, you can enable **Allow Pinning Utilities to Menu Bar** in **Settings → General** (off by default) and pin any individual utility to its own menu bar item.
 
 ## Included Utilities
 
@@ -27,6 +27,15 @@ Enhances external third-party mice on macOS with smooth scrolling, trackpad-like
 
 ### Charge Limit
 Caps MacBook battery charging at a customizable percentage (e.g. 80%) using macOS PowerUI or SMC backends with an optional one-click **Top Up to 100%** override.
+
+### Speedtest
+Measures your current download speed on demand with live throughput streaming, latency probe, configurable payload size (`10`–`100 MB`) and units (`Mbps` / `MB/s`), recent test history, global hotkey, and optional live menu bar speed readout when pinned.
+
+### Quick Note
+Summons a lightweight floating scratchpad with a global hotkey (`⌥⌘N` by default). Immediately takes keyboard focus so you can start typing with zero extra clicks, autosaves as you type, and automatically vanishes while saving whenever you press the hotkey again, hit `Escape`, or click outside.
+
+### Maccy Clipboard
+Connects with your existing **Maccy** installation (Mac App Store or direct download) so you can open Maccy's clipboard history right from `orvios`, optionally auto-launch Maccy if stopped, click the tile or pinned icon to open Maccy directly, and consolidate your menu bar down to a single `orvios` icon.
 
 ## Updating
 

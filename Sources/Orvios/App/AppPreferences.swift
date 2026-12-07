@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import OrviosCore
 
 public enum MenuBarIconStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case grid
@@ -68,6 +69,7 @@ public final class AppPreferences {
         static let tileClickBehavior = "orvios.preferences.tileClickBehavior"
         static let autoCloseAfterQuickToggle = "orvios.preferences.autoCloseAfterQuickToggle"
         static let automaticallyCheckForUpdates = "orvios.preferences.automaticallyCheckForUpdates"
+        static let menuBarPinningState = "orvios.preferences.menuBarPinningState"
     }
 
     private let defaults: UserDefaults
@@ -101,6 +103,38 @@ public final class AppPreferences {
         }
     }
 
+    /// Opt-in per-utility menu bar pinning state (disabled by default).
+    public var pinningState: MenuBarPinningState {
+        didSet {
+            guard pinningState != oldValue else { return }
+            if let data = try? JSONEncoder().encode(pinningState) {
+                defaults.set(data, forKey: Keys.menuBarPinningState)
+            }
+            onChanged?()
+        }
+    }
+
+    public var allowPinningToMenuBar: Bool {
+        get { pinningState.isEnabled }
+        set { pinningState.isEnabled = newValue }
+    }
+
+    public func isUtilityPinned(_ utilityID: String) -> Bool {
+        pinningState.isPinned(utilityID)
+    }
+
+    public func isUtilityEffectivelyPinned(_ utilityID: String) -> Bool {
+        pinningState.isEffectivelyPinned(utilityID)
+    }
+
+    public func setUtilityPinned(_ pinned: Bool, id utilityID: String) {
+        pinningState.setPinned(pinned, for: utilityID)
+    }
+
+    public func toggleUtilityPinned(_ utilityID: String) {
+        pinningState.togglePinned(for: utilityID)
+    }
+
     public var onChanged: (() -> Void)?
     public var onAutoUpdatesChanged: ((Bool) -> Void)?
 
@@ -127,6 +161,13 @@ public final class AppPreferences {
             self.automaticallyCheckForUpdates = true
         } else {
             self.automaticallyCheckForUpdates = defaults.bool(forKey: Keys.automaticallyCheckForUpdates)
+        }
+
+        if let pinningData = defaults.data(forKey: Keys.menuBarPinningState),
+           let decoded = try? JSONDecoder().decode(MenuBarPinningState.self, from: pinningData) {
+            self.pinningState = decoded
+        } else {
+            self.pinningState = MenuBarPinningState()
         }
     }
 }

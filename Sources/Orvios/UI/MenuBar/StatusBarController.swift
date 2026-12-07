@@ -14,13 +14,27 @@ public final class StatusBarController: NSObject {
     private var statusBadgeView: NSView?
     private var panel: UtilityBarPanel?
     private var hostingView: NSHostingView<UtilityBarView>?
+
+    private var pinnedStatusItems: [String: NSStatusItem] = [:]
+    private var pinnedBadgeViews: [String: NSView] = [:]
+    private var pinnedPopoverPanel: UtilityBarPanel?
+    private var pinnedPopoverHostingView: NSHostingView<PinnedUtilityPopoverView>?
+    private var activePinnedUtilityID: String?
+    private var lastPinnedAnchorRect: NSRect?
+    private var lastPinnedContentSize: CGSize = CGSize(width: 288, height: 180)
+
     private nonisolated(unsafe) var globalClickMonitor: Any?
     private nonisolated(unsafe) var localKeyMonitor: Any?
+    private nonisolated(unsafe) var dismissNotificationObserver: NSObjectProtocol?
     private var lastAnchorRect: NSRect?
     private var lastContentSize: CGSize = CGSize(width: 140, height: 76)
 
     public var isPanelVisible: Bool {
         panel?.isVisible == true
+    }
+
+    public var isPinnedPopoverVisible: Bool {
+        pinnedPopoverPanel?.isVisible == true
     }
 
     public init(
@@ -41,6 +55,7 @@ public final class StatusBarController: NSObject {
 
         super.init()
         configureStatusButton()
+        installDismissNotificationObserver()
         updateStatusIcon()
     }
 
@@ -50,6 +65,22 @@ public final class StatusBarController: NSObject {
         }
         if let localKeyMonitor {
             NSEvent.removeMonitor(localKeyMonitor)
+        }
+        if let dismissNotificationObserver {
+            NotificationCenter.default.removeObserver(dismissNotificationObserver)
+        }
+    }
+
+    public func cleanup() {
+        dismissAllPopovers()
+        for (_, item) in pinnedStatusItems {
+            NSStatusBar.system.removeStatusItem(item)
+        }
+        pinnedStatusItems.removeAll()
+        pinnedBadgeViews.removeAll()
+        if let dismissNotificationObserver {
+            NotificationCenter.default.removeObserver(dismissNotificationObserver)
+            self.dismissNotificationObserver = nil
         }
     }
 
@@ -87,6 +118,8 @@ public final class StatusBarController: NSObject {
         } else {
             button.toolTip = registry.statusSummary
         }
+
+        syncPinnedStatusItems()
     }
 
     private func updateStatusBadge(on button: NSStatusBarButton, color: NSColor?) {
@@ -99,17 +132,7 @@ public final class StatusBarController: NSObject {
         if let existing = statusBadgeView {
             badge = existing
         } else {
-            let dot = NSView(frame: .zero)
-            dot.wantsLayer = true
-            dot.translatesAutoresizingMaskIntoConstraints = false
-            dot.layer?.cornerRadius = 2.75
-            button.addSubview(dot)
-            NSLayoutConstraint.activate([
-                dot.widthAnchor.constraint(equalToConstant: 5.5),
-                dot.heightAnchor.constraint(equalToConstant: 5.5),
-                dot.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -3),
-                dot.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -3)
-            ])
+            let dot = makeBadgeDot(on: button)
             statusBadgeView = dot
             badge = dot
         }
@@ -118,7 +141,284 @@ public final class StatusBarController: NSObject {
         badge.isHidden = false
     }
 
+    private func makeBadgeDot(on button: NSStatusBarButton) -> NSView {
+        let dot = NSView(frame: .zero)
+        dot.wantsLayer = true
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.layer?.cornerRadius = 2.75
+        button.addSubview(dot)
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 5.5),
+            dot.heightAnchor.constraint(equalToConstant: 5.5),
+            dot.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -3),
+            dot.bottomAnchor.constraint(equalTo: button.bottomAnchor, constant: -3)
+        ])
+        return dot
+    }
+
+    // MARK: - Pinned Utility Status Items
+
+    private func syncPinnedStatusItems() {
+        let registeredIDs = registry.entries.map(\.id)
+        let desiredIDs = preferences.pinningState.effectivePinnedIDs(registeredIDs: registeredIDs)
+        let desiredSet = Set(desiredIDs)
+
+        for existingID in Array(pinnedStatusItems.keys) where !desiredSet.contains(existingID) {
+            if activePinnedUtilityID == existingID {
+                dismissPinnedPopover()
+            }
+            if let item = pinnedStatusItems.removeValue(forKey: existingID) {
+                NSStatusBar.system.removeStatusItem(item)
+            }
+            pinnedBadgeViews.removeValue(forKey: existingID)?.removeFromSuperview()
+        }
+
+        for utilityID in desiredIDs {
+            guard let utility = registry.utility(withID: utilityID) else { continue }
+            let item: NSStatusItem
+            if let existing = pinnedStatusItems[utilityID] {
+                item = existing
+            } else {
+                let created = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+                if let button = created.button {
+                    button.target = self
+                    button.action = #selector(handlePinnedStatusButtonClick(_:))
+                    button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+                    button.identifier = NSUserInterfaceItemIdentifier(utilityID)
+                }
+                pinnedStatusItems[utilityID] = created
+                item = created
+            }
+            updatePinnedButton(for: utility, item: item)
+        }
+    }
+
+    private func updatePinnedButton(for utility: any OrviosUtility, item: NSStatusItem) {
+        guard let button = item.button else { return }
+
+        let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        if let image = NSImage(
+            systemSymbolName: utility.menuBarSymbolName,
+            accessibilityDescription: utility.descriptor.name
+        )?.withSymbolConfiguration(config) {
+            image.isTemplate = true
+            button.image = image
+        }
+
+        if let title = utility.menuBarTitle, !title.isEmpty {
+            button.imagePosition = .imageLeading
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            button.attributedTitle = NSAttributedString(
+                string: " \(title)",
+                attributes: [.font: font]
+            )
+        } else {
+            button.attributedTitle = NSAttributedString(string: "")
+            button.title = ""
+            button.imagePosition = .imageOnly
+        }
+
+        let isSelected = activePinnedUtilityID == utility.id && isPinnedPopoverVisible
+        let isDimmed = !utility.isEnabled && !utility.healthState.needsAttention && !isSelected
+        button.alphaValue = isDimmed ? 0.55 : 1.0
+
+        if utility.healthState.needsAttention {
+            let dot = pinnedBadgeViews[utility.id] ?? {
+                let created = makeBadgeDot(on: button)
+                pinnedBadgeViews[utility.id] = created
+                return created
+            }()
+            dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+            dot.isHidden = false
+        } else {
+            pinnedBadgeViews[utility.id]?.isHidden = true
+        }
+
+        button.toolTip = "\(utility.descriptor.name) — \(utility.healthState.statusLabel)"
+    }
+
+    @objc private func handlePinnedStatusButtonClick(_ sender: NSStatusBarButton) {
+        guard let utilityID = sender.identifier?.rawValue,
+              let utility = registry.utility(withID: utilityID)
+        else { return }
+
+        guard let event = NSApp.currentEvent else {
+            togglePinnedPopover(for: utilityID)
+            return
+        }
+
+        if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            dismissAllPopovers()
+            showPinnedContextMenu(for: utility, from: sender)
+            return
+        }
+
+        let optionPressed = event.modifierFlags.contains(.option)
+        if optionPressed {
+            if utility.prefersDirectTileAction {
+                togglePinnedPopover(for: utilityID)
+            } else {
+                utility.toggle()
+                if utility.healthState.needsAttention {
+                    showPinnedPopover(for: utilityID)
+                }
+            }
+            return
+        }
+
+        if utility.prefersDirectTileAction {
+            dismissAllPopovers()
+            utility.performDirectAction()
+        } else {
+            togglePinnedPopover(for: utilityID)
+        }
+    }
+
+    private func showPinnedContextMenu(for utility: any OrviosUtility, from button: NSStatusBarButton) {
+        let menu = NSMenu()
+
+        let header = NSMenuItem(title: utility.descriptor.name, action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        menu.addItem(.separator())
+
+        let toggleItem = NSMenuItem(
+            title: utility.isEnabled ? "Turn Off" : "Turn On",
+            action: #selector(handleQuickToggleMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        toggleItem.target = self
+        toggleItem.representedObject = utility.id
+        menu.addItem(toggleItem)
+
+        let controlsItem = NSMenuItem(
+            title: "Open Controls",
+            action: #selector(handleOpenPinnedControlsMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        controlsItem.target = self
+        controlsItem.representedObject = utility.id
+        menu.addItem(controlsItem)
+
+        let settingsItem = NSMenuItem(
+            title: "Settings…",
+            action: #selector(handleUtilitySettingsMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        settingsItem.target = self
+        settingsItem.representedObject = utility.id
+        menu.addItem(settingsItem)
+
+        menu.addItem(.separator())
+
+        let unpinItem = NSMenuItem(
+            title: "Unpin from Menu Bar",
+            action: #selector(handleUnpinUtilityMenuItem(_:)),
+            keyEquivalent: ""
+        )
+        unpinItem.target = self
+        unpinItem.representedObject = utility.id
+        menu.addItem(unpinItem)
+
+        menu.popUp(
+            positioning: nil,
+            at: NSPoint(x: 0, y: button.bounds.height + 4),
+            in: button
+        )
+    }
+
+    @objc private func handleOpenPinnedControlsMenuItem(_ sender: NSMenuItem) {
+        guard let utilityID = sender.representedObject as? String else { return }
+        showPinnedPopover(for: utilityID)
+    }
+
+    @objc private func handleUtilitySettingsMenuItem(_ sender: NSMenuItem) {
+        guard let utilityID = sender.representedObject as? String else { return }
+        dismissAllPopovers()
+        onOpenSettings(utilityID)
+    }
+
+    @objc private func handleUnpinUtilityMenuItem(_ sender: NSMenuItem) {
+        guard let utilityID = sender.representedObject as? String else { return }
+        preferences.setUtilityPinned(false, id: utilityID)
+    }
+
+    public func togglePinnedPopover(for utilityID: String) {
+        if isPinnedPopoverVisible && activePinnedUtilityID == utilityID {
+            dismissPinnedPopover()
+        } else {
+            showPinnedPopover(for: utilityID)
+        }
+    }
+
+    public func showPinnedPopover(for utilityID: String) {
+        guard registry.utility(withID: utilityID) != nil else { return }
+        dismissMainHubPanelOnly()
+        registry.refreshAllPermissions()
+
+        activePinnedUtilityID = utilityID
+
+        let rootView = PinnedUtilityPopoverView(
+            registry: registry,
+            utilityID: utilityID,
+            onOpenSettings: { [weak self] id in
+                self?.dismissAllPopovers()
+                self?.onOpenSettings(id)
+            },
+            onContentSizeChange: { [weak self] newSize in
+                self?.handlePinnedContentSizeChange(newSize)
+            }
+        )
+
+        if let existingHosting = pinnedPopoverHostingView {
+            existingHosting.rootView = rootView
+        } else {
+            let hosting = NSHostingView(rootView: rootView)
+            let newPanel = UtilityBarPanel(
+                contentRect: NSRect(origin: .zero, size: lastPinnedContentSize)
+            )
+            newPanel.contentView = hosting
+            pinnedPopoverHostingView = hosting
+            pinnedPopoverPanel = newPanel
+        }
+
+        guard let popoverPanel = pinnedPopoverPanel, let hosting = pinnedPopoverHostingView else { return }
+
+        hosting.layoutSubtreeIfNeeded()
+        let fitted = hosting.fittingSize
+        if fitted.width > 0 && fitted.height > 0 {
+            lastPinnedContentSize = fitted
+        }
+
+        positionPinnedPanel(popoverPanel, forUtilityID: utilityID, contentSize: lastPinnedContentSize)
+        popoverPanel.orderFrontRegardless()
+        popoverPanel.makeKey()
+        installDismissMonitors()
+        updateStatusIcon()
+    }
+
+    public func dismissPinnedPopover() {
+        pinnedPopoverPanel?.orderOut(nil)
+        activePinnedUtilityID = nil
+        if !isPanelVisible {
+            removeDismissMonitors()
+        }
+        updateStatusIcon()
+    }
+
+    public func dismissAllPopovers() {
+        removeDismissMonitors()
+        panel?.orderOut(nil)
+        registry.selectedUtilityID = nil
+        pinnedPopoverPanel?.orderOut(nil)
+        activePinnedUtilityID = nil
+        updateStatusIcon()
+    }
+
+    // MARK: - Main Hub Panel
+
     public func showPanel(autoSelectAttentionUtility: Bool = false) {
+        dismissPinnedPopoverOnly()
         registry.refreshAllPermissions()
 
         if autoSelectAttentionUtility,
@@ -144,10 +444,7 @@ public final class StatusBarController: NSObject {
     }
 
     public func dismissPanel() {
-        removeDismissMonitors()
-        panel?.orderOut(nil)
-        registry.selectedUtilityID = nil
-        updateStatusIcon()
+        dismissAllPopovers()
     }
 
     public func togglePanel() {
@@ -158,11 +455,33 @@ public final class StatusBarController: NSObject {
         }
     }
 
+    private func dismissMainHubPanelOnly() {
+        panel?.orderOut(nil)
+        registry.selectedUtilityID = nil
+    }
+
+    private func dismissPinnedPopoverOnly() {
+        pinnedPopoverPanel?.orderOut(nil)
+        activePinnedUtilityID = nil
+    }
+
     private func configureStatusButton() {
         guard let button = statusItem.button else { return }
         button.target = self
         button.action = #selector(handleStatusButtonClick(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+    }
+
+    private func installDismissNotificationObserver() {
+        dismissNotificationObserver = NotificationCenter.default.addObserver(
+            forName: .orviosRequestDismissPopover,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.dismissAllPopovers()
+            }
+        }
     }
 
     @objc private func handleStatusButtonClick(_ sender: NSStatusBarButton) {
@@ -172,7 +491,7 @@ public final class StatusBarController: NSObject {
         }
 
         if event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
-            dismissPanel()
+            dismissAllPopovers()
             showContextMenu(from: sender)
         } else {
             togglePanel()
@@ -321,14 +640,14 @@ public final class StatusBarController: NSObject {
             launchAtLogin: launchAtLogin,
             updateManager: updateManager,
             onOpenSettings: { [weak self] utilityID in
-                self?.dismissPanel()
+                self?.dismissAllPopovers()
                 self?.onOpenSettings(utilityID)
             },
             onRequestDismiss: { [weak self] in
-                self?.dismissPanel()
+                self?.dismissAllPopovers()
             },
             onQuit: { [weak self] in
-                self?.dismissPanel()
+                self?.dismissAllPopovers()
                 self?.onQuit()
             },
             onContentSizeChange: { [weak self] newSize in
@@ -358,12 +677,41 @@ public final class StatusBarController: NSObject {
         panel.invalidateShadow()
     }
 
+    private func handlePinnedContentSizeChange(_ newSize: CGSize) {
+        let rounded = CGSize(width: ceil(newSize.width), height: ceil(newSize.height))
+        guard abs(rounded.width - lastPinnedContentSize.width) > 0.5
+            || abs(rounded.height - lastPinnedContentSize.height) > 0.5
+        else { return }
+
+        lastPinnedContentSize = rounded
+        guard let popoverPanel = pinnedPopoverPanel,
+              popoverPanel.isVisible,
+              let utilityID = activePinnedUtilityID
+        else { return }
+        positionPinnedPanel(popoverPanel, forUtilityID: utilityID, contentSize: rounded)
+        popoverPanel.invalidateShadow()
+    }
+
     private func positionPanel(_ panel: NSPanel, forContentSize size: CGSize) {
-        let anchorRect = currentStatusButtonScreenRect() ?? lastAnchorRect
+        let anchorRect = currentStatusButtonScreenRect(for: statusItem) ?? lastAnchorRect
         if let anchorRect {
             lastAnchorRect = anchorRect
         }
+        positionPanel(panel, below: anchorRect, contentSize: size)
+    }
 
+    private func positionPinnedPanel(_ panel: NSPanel, forUtilityID utilityID: String, contentSize size: CGSize) {
+        let item = pinnedStatusItems[utilityID]
+        let anchorRect = item.flatMap { currentStatusButtonScreenRect(for: $0) }
+            ?? lastPinnedAnchorRect
+            ?? currentStatusButtonScreenRect(for: statusItem)
+        if let anchorRect {
+            lastPinnedAnchorRect = anchorRect
+        }
+        positionPanel(panel, below: anchorRect, contentSize: size)
+    }
+
+    private func positionPanel(_ panel: NSPanel, below anchorRect: NSRect?, contentSize size: CGSize) {
         let targetScreen = anchorRect.flatMap { rect in
             NSScreen.screens.first { $0.frame.contains(NSPoint(x: rect.midX, y: rect.midY)) }
         } ?? NSScreen.main ?? NSScreen.screens.first
@@ -396,11 +744,23 @@ public final class StatusBarController: NSObject {
         panel.setFrame(frame, display: true)
     }
 
-    private func currentStatusButtonScreenRect() -> NSRect? {
-        guard let button = statusItem.button, let buttonWindow = button.window else {
+    private func currentStatusButtonScreenRect(for item: NSStatusItem) -> NSRect? {
+        guard let button = item.button, let buttonWindow = button.window else {
             return nil
         }
         return buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+    }
+
+    private func isPointOnAnyStatusItem(_ point: NSPoint) -> Bool {
+        if let mainRect = currentStatusButtonScreenRect(for: statusItem), mainRect.contains(point) {
+            return true
+        }
+        for (_, item) in pinnedStatusItems {
+            if let rect = currentStatusButtonScreenRect(for: item), rect.contains(point) {
+                return true
+            }
+        }
+        return false
     }
 
     private func installDismissMonitors() {
@@ -410,22 +770,25 @@ public final class StatusBarController: NSObject {
             matching: [.leftMouseDown, .rightMouseDown]
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, let panel = self.panel, panel.isVisible else { return }
+                guard let self, self.isPanelVisible || self.isPinnedPopoverVisible else { return }
                 let mouseLocation = NSEvent.mouseLocation
-                if panel.frame.contains(mouseLocation) {
+                if let panel = self.panel, panel.isVisible, panel.frame.contains(mouseLocation) {
                     return
                 }
-                if let buttonRect = self.currentStatusButtonScreenRect(), buttonRect.contains(mouseLocation) {
+                if let popover = self.pinnedPopoverPanel, popover.isVisible, popover.frame.contains(mouseLocation) {
                     return
                 }
-                self.dismissPanel()
+                if self.isPointOnAnyStatusItem(mouseLocation) {
+                    return
+                }
+                self.dismissAllPopovers()
             }
         }
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
             if event.keyCode == 53 { // Escape
                 MainActor.assumeIsolated {
-                    self?.dismissPanel()
+                    self?.dismissAllPopovers()
                 }
                 return nil
             }

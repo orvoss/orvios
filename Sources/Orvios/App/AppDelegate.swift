@@ -76,7 +76,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         updateManager.stop()
         permissionManager.stopPolling()
         registry.stopAll()
-        statusBarController?.dismissPanel()
+        statusBarController?.cleanup()
     }
 
     private func registerUtilities() {
@@ -88,6 +88,15 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let batteryLimit = BatteryLimitUtility()
         registry.register(batteryLimit)
+
+        let speedtest = SpeedtestUtility()
+        registry.register(speedtest)
+
+        let quickNote = QuickNoteUtility()
+        registry.register(quickNote)
+
+        let maccy = MaccyUtility(permissionManager: permissionManager)
+        registry.register(maccy)
     }
 
     /// Prevents duplicate menu bar icons and competing `CGEventTap`s when a second copy is launched.

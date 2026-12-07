@@ -6,9 +6,12 @@ public struct UtilityIconTileView: View {
     let utility: any OrviosUtility
     let isSelected: Bool
     let clickBehavior: UtilityTileClickBehavior
+    let allowPinning: Bool
+    let isPinned: Bool
     let onPrimaryAction: (_ optionPressed: Bool) -> Void
     let onToggleEnabled: () -> Void
     let onInspect: () -> Void
+    let onTogglePin: () -> Void
     let onOpenSettings: () -> Void
 
     @State private var isHovering: Bool = false
@@ -34,7 +37,22 @@ public struct UtilityIconTileView: View {
                         )
 
                     statusBadgeDot
+
+                    if allowPinning && isPinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 7, weight: .bold))
+                            .foregroundStyle(.white)
+                            .padding(2.5)
+                            .background(Circle().fill(Color.accentColor))
+                            .overlay(
+                                Circle()
+                                    .strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1)
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                            .offset(x: -2, y: 2)
+                    }
                 }
+                .frame(width: 36, height: 36)
 
                 Text(utility.descriptor.shortName)
                     .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
@@ -65,6 +83,11 @@ public struct UtilityIconTileView: View {
             }
             Button(isSelected ? "Hide Controls" : "Show Controls") {
                 onInspect()
+            }
+            if allowPinning {
+                Button(isPinned ? "Unpin from Menu Bar" : "Pin to Menu Bar") {
+                    onTogglePin()
+                }
             }
             Divider()
             Button("Settings…") {
@@ -140,6 +163,9 @@ public struct UtilityIconTileView: View {
 
     private var tooltipText: String {
         let state = utility.healthState.statusLabel
+        if utility.prefersDirectTileAction {
+            return "\(utility.descriptor.name) (\(state)) — Click to open, Option-click or right-click for controls"
+        }
         switch clickBehavior {
         case .openControls:
             return "\(utility.descriptor.name) (\(state)) — Click for controls, Option-click to toggle"

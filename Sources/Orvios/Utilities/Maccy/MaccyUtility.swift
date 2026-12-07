@@ -1,0 +1,405 @@
+import AppKit
+import Foundation
+import Observation
+import OrviosCore
+import SwiftUI
+
+/// Surfaces the Maccy clipboard manager inside orvios: one tile / pinned menu bar icon / hotkey
+/// that opens Maccy's history popup, so Maccy's own menu bar icon can stay hidden.
+@MainActor
+@Observable
+public final class MaccyUtility: OrviosUtility {
+    private static let configStorageKey = "orvios.utility.maccy.configuration"
+
+    public let descriptor = UtilityDescriptor(
+        id: "maccy-clipboard",
+        name: "Maccy Clipboard",
+        shortName: "Clipboard",
+        subtitle: "Access Maccy clipboard history through orvios",
+        symbolName: "clipboard"
+    )
+
+    /// Needed to synthesize Maccy's popup shortcut with `CGEvent`.
+    public let requiresAccessibilityPermission = true
+    public var onStateChange: (() -> Void)?
+
+    public let permissionManager: AccessibilityPermissionManager
+
+    public var configuration: MaccyConfiguration {
+        didSet {
+            guard configuration != oldValue else { return }
+            persistConfiguration()
+            if configuration.orviosTriggerShortcut != oldValue.orviosTriggerShortcut
+                || configuration.isEnabled != oldValue.isEnabled {
+                reconcileHotkey()
+            }
+            if configuration.isEnabled != oldValue.isEnabled {
+                reconcilePermissionWatching()
+            }
+            onStateChange?()
+        }
+    }
+
+    public private(set) var bridgeState: MaccyBridgeState
+    public private(set) var hotkeyRegistrationFailed: Bool = false
+    /// Short, user-facing note about the last action that did not fully succeed.
+    public private(set) var lastActionMessage: String?
+    /// `true` after a preference was changed while Maccy was running.
+    public private(set) var needsMaccyRestart: Bool = false
+    public private(set) var isBusyWithMaccy: Bool = false
+
+    private let defaults: UserDefaults
+    private let bridge: MaccyBridge
+    private let hotkeyManager = GlobalHotkeyManager()
+
+    @ObservationIgnored
+    private var triggerTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var maintenanceTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var workspaceCenter: NotificationCenter?
+    @ObservationIgnored
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+
+    public var isEnabled: Bool {
+        get { configuration.isEnabled }
+        set { configuration.isEnabled = newValue }
+    }
+
+    // MARK: - Derived state
+
+    public var installationState: MaccyInstallationState { bridgeState.installationState }
+    public var isInstalled: Bool { bridgeState.applicationURL != nil }
+    public var isRunning: Bool { bridgeState.isRunning }
+    public var isMaccySandboxed: Bool { bridgeState.isSandboxed }
+    public var maccyApplicationURL: URL? { bridgeState.applicationURL }
+    public var maccyPreferences: MaccyPreferencesSnapshot { bridgeState.preferences }
+
+    public var resolvedShortcut: MaccyResolvedShortcut {
+        configuration.resolvePopupShortcut(detected: bridgeState.preferences.popupShortcut)
+    }
+
+    public var effectiveShortcut: GlobalHotkey {
+        resolvedShortcut.shortcut
+    }
+
+    public var healthState: UtilityHealthState {
+        if !configuration.isEnabled {
+            return .disabled
+        }
+        if !isInstalled {
+            return .error("Maccy not installed")
+        }
+        if !permissionManager.isTrusted {
+            return .needsPermission("Accessibility permission needed")
+        }
+        return .active
+    }
+
+    public var prefersDirectTileAction: Bool {
+        configuration.isEnabled
+            && configuration.openMaccyOnTileClick
+            && isInstalled
+            && permissionManager.isTrusted
+    }
+
+    /// One-line status for the popover header.
+    public var statusLine: String {
+        if !configuration.isEnabled {
+            return "Off"
+        }
+        switch installationState {
+        case .notInstalled:
+            return "Maccy not installed"
+        case .installedStopped:
+            return "Stopped"
+        case .running:
+            return "Running · Shortcut \(effectiveShortcut.displayString)"
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    public init(
+        permissionManager: AccessibilityPermissionManager,
+        defaults: UserDefaults = .standard
+    ) {
+        let bridge = MaccyBridge()
+        let initialBridgeState = bridge.currentState()
+        self.permissionManager = permissionManager
+        self.defaults = defaults
+        self.bridge = bridge
+        self.bridgeState = initialBridgeState
+        self.configuration = Self.loadConfiguration(
+            from: defaults,
+            defaultEnabled: initialBridgeState.installationState.isInstalled
+        )
+
+        self.hotkeyManager.onHotKeyPressed = { [weak self] in
+            self?.openMaccyHistory()
+        }
+    }
+
+    deinit {
+        if let workspaceCenter {
+            for observer in workspaceObservers {
+                workspaceCenter.removeObserver(observer)
+            }
+        }
+    }
+
+    public func start() {
+        installWorkspaceObservers()
+        refreshMaccyState()
+        reconcileHotkey()
+        reconcilePermissionWatching()
+    }
+
+    public func stop() {
+        removeWorkspaceObservers()
+        hotkeyManager.unregister()
+        triggerTask?.cancel()
+        triggerTask = nil
+        maintenanceTask?.cancel()
+        maintenanceTask = nil
+        isBusyWithMaccy = false
+        onStateChange?()
+    }
+
+    public func refreshPermissions() {
+        _ = permissionManager.refresh()
+        refreshMaccyState()
+        reconcilePermissionWatching()
+    }
+
+    /// Re-reads whether Maccy is installed / running and its preferences.
+    public func refreshMaccyState() {
+        let newState = bridge.currentState()
+        guard newState != bridgeState else { return }
+        bridgeState = newState
+        onStateChange?()
+    }
+
+    public func requestAccessibilityPermission() {
+        permissionManager.requestPermissionPrompt()
+    }
+
+    public func resetAndRequestAccessibilityPermission() {
+        permissionManager.resetAndRequestPermission()
+    }
+
+    // MARK: - Direct action
+
+    public func performDirectAction() {
+        openMaccyHistory()
+    }
+
+    /// Dismisses the orvios popover and opens Maccy's history popup.
+    public func openMaccyHistory() {
+        guard configuration.isEnabled else { return }
+        guard isInstalled else {
+            lastActionMessage = "Maccy is not installed."
+            return
+        }
+        guard permissionManager.isTrusted else {
+            lastActionMessage = "Grant Accessibility permission so orvios can open Maccy."
+            NotificationCenter.default.post(name: .orviosRequestDismissPopover, object: nil)
+            return
+        }
+
+        let shortcut = effectiveShortcut
+        let autoLaunch = configuration.autoLaunchMaccyIfNotRunning
+        triggerTask?.cancel()
+        triggerTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await self.bridge.triggerPopup(shortcut: shortcut, autoLaunchIfNeeded: autoLaunch)
+            guard !Task.isCancelled else { return }
+            self.handleTriggerResult(result)
+        }
+    }
+
+    private func handleTriggerResult(_ result: MaccyTriggerResult) {
+        switch result {
+        case .posted:
+            lastActionMessage = nil
+        case .notInstalled:
+            lastActionMessage = "Maccy is not installed."
+        case .notRunning:
+            lastActionMessage = "Maccy is not running. Launch it first or turn on Launch Maccy If Not Running."
+        case .launchFailed:
+            lastActionMessage = "Could not launch Maccy."
+        case .eventCreationFailed:
+            lastActionMessage = "Could not send Maccy's shortcut. Check Accessibility permission."
+        }
+        refreshMaccyState()
+        onStateChange?()
+    }
+
+    // MARK: - Maccy app management
+
+    public func launchMaccy() {
+        runMaintenance { bridge in
+            await bridge.launchMaccy() ? nil : "Could not launch Maccy."
+        }
+    }
+
+    public func quitMaccy() {
+        if !bridge.quitMaccy() {
+            lastActionMessage = "Maccy is not running."
+        }
+    }
+
+    public func restartMaccy() {
+        runMaintenance { bridge in
+            await bridge.restartMaccy() ? nil : "Could not restart Maccy."
+        }
+    }
+
+    public func openMaccyWebsite() {
+        bridge.openMaccyWebsite()
+    }
+
+    private func runMaintenance(_ work: @escaping @MainActor (MaccyBridge) async -> String?) {
+        guard maintenanceTask == nil else { return }
+        isBusyWithMaccy = true
+        lastActionMessage = nil
+        maintenanceTask = Task { [weak self] in
+            guard let self else { return }
+            let failure = await work(self.bridge)
+            guard !Task.isCancelled else { return }
+            if let failure {
+                self.lastActionMessage = failure
+            }
+            self.maintenanceTask = nil
+            self.isBusyWithMaccy = false
+            self.refreshMaccyState()
+            self.onStateChange?()
+        }
+    }
+
+    // MARK: - Maccy preferences
+
+    public func setMaccyMenuBarIconVisible(_ visible: Bool) {
+        let outcome = bridge.setShowInStatusBar(visible)
+        handlePreferenceWrite(outcome, manualHint: "Turn the menu bar icon \(visible ? "on" : "off") in Maccy's Settings.")
+    }
+
+    public func setMaccyClipboardCapturePaused(_ paused: Bool) {
+        let outcome = bridge.setIgnoreEvents(paused)
+        handlePreferenceWrite(outcome, manualHint: "Pause or resume clipboard capture from Maccy's own menu.")
+    }
+
+    private func handlePreferenceWrite(_ outcome: MaccyPreferenceWriteOutcome, manualHint: String) {
+        switch outcome {
+        case .applied:
+            lastActionMessage = nil
+        case .restartRecommended:
+            needsMaccyRestart = true
+            lastActionMessage = "Restart Maccy for this change to take effect."
+        case .manualActionRequired:
+            lastActionMessage = "The App Store version of Maccy keeps its settings private. \(manualHint)"
+        case .failed:
+            lastActionMessage = "Could not update Maccy's preferences."
+        }
+        refreshMaccyState()
+        onStateChange?()
+    }
+
+    // MARK: - Configuration helpers
+
+    public func setCustomPopupShortcut(_ shortcut: GlobalHotkey?) {
+        var updated = configuration
+        updated.customPopupShortcut = shortcut
+        configuration = updated
+    }
+
+    public func setOrviosTriggerShortcut(_ shortcut: GlobalHotkey?) {
+        var updated = configuration
+        updated.orviosTriggerShortcut = shortcut
+        configuration = updated
+    }
+
+    // MARK: - Views
+
+    public func makePopoverView(openSettings: @escaping () -> Void) -> AnyView {
+        AnyView(
+            MaccyPopoverView(utility: self, openSettings: openSettings)
+        )
+    }
+
+    public func makeSettingsView() -> AnyView {
+        AnyView(
+            MaccySettingsView(utility: self)
+        )
+    }
+
+    // MARK: - Private
+
+    private func reconcileHotkey() {
+        let shortcut = configuration.isEnabled ? configuration.orviosTriggerShortcut : nil
+        let succeeded = hotkeyManager.register(shortcut)
+        hotkeyRegistrationFailed = !succeeded && shortcut != nil
+    }
+
+    private func reconcilePermissionWatching() {
+        if configuration.isEnabled && !permissionManager.isTrusted {
+            permissionManager.startPollingIfNeeded()
+        }
+    }
+
+    /// Keeps `isRunning` and the preferences snapshot fresh from NSWorkspace launch / terminate
+    /// notifications for Maccy only — no polling.
+    private func installWorkspaceObservers() {
+        guard workspaceObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+        workspaceCenter = center
+
+        let names: [(name: Notification.Name, launched: Bool)] = [
+            (NSWorkspace.didLaunchApplicationNotification, true),
+            (NSWorkspace.didTerminateApplicationNotification, false)
+        ]
+
+        workspaceObservers = names.map { entry in
+            center.addObserver(forName: entry.name, object: nil, queue: .main) { [weak self] notification in
+                let application = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard application?.bundleIdentifier == MaccyDefaultsParser.bundleIdentifier else { return }
+                let launched = entry.launched
+                Task { @MainActor [weak self] in
+                    self?.handleMaccyProcessEvent(launched: launched)
+                }
+            }
+        }
+    }
+
+    private func removeWorkspaceObservers() {
+        if let workspaceCenter {
+            for observer in workspaceObservers {
+                workspaceCenter.removeObserver(observer)
+            }
+        }
+        workspaceObservers = []
+        workspaceCenter = nil
+    }
+
+    private func handleMaccyProcessEvent(launched: Bool) {
+        if launched {
+            needsMaccyRestart = false
+        }
+        refreshMaccyState()
+    }
+
+    private func persistConfiguration() {
+        if let data = try? JSONEncoder().encode(configuration) {
+            defaults.set(data, forKey: Self.configStorageKey)
+        }
+    }
+
+    private static func loadConfiguration(from defaults: UserDefaults, defaultEnabled: Bool) -> MaccyConfiguration {
+        guard let data = defaults.data(forKey: Self.configStorageKey),
+              let decoded = try? JSONDecoder().decode(MaccyConfiguration.self, from: data)
+        else {
+            return MaccyConfiguration(isEnabled: defaultEnabled)
+        }
+        return decoded
+    }
+}
