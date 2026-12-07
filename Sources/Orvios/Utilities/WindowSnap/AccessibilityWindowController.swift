@@ -1,0 +1,230 @@
+import AppKit
+import ApplicationServices
+import Foundation
+import OrviosCore
+
+/// Wraps macOS Accessibility (`AXUIElement`) and `NSScreen` coordinate mapping for querying
+/// and repositioning application windows across single and multi-display setups.
+@MainActor
+public final class AccessibilityWindowController {
+    private static let enhancedUIAttribute: CFString = "AXEnhancedUserInterface" as CFString
+
+    public init() {}
+
+    /// Height of the primary display in Cocoa points (used for Cocoa <-> Quartz Y-axis conversion).
+    public func primaryScreenHeight() -> Double {
+        if let primary = NSScreen.screens.first(where: { $0.frame.origin == .zero }) {
+            return Double(primary.frame.height)
+        }
+        return Double(NSScreen.main?.frame.height ?? 0)
+    }
+
+    /// Returns all active macOS screens in Quartz/AX top-left coordinates.
+    public func availableDisplays() -> [DisplaySpace] {
+        let primaryHeight = primaryScreenHeight()
+        return NSScreen.screens.enumerated().map { index, screen in
+            let number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? UInt32(index + 1)
+            let isPrimary = screen.frame.origin == .zero
+            let frame = WindowRect.fromCocoaRect(
+                x: Double(screen.frame.origin.x),
+                y: Double(screen.frame.origin.y),
+                width: Double(screen.frame.size.width),
+                height: Double(screen.frame.size.height),
+                primaryScreenHeight: primaryHeight
+            )
+            let visible = WindowRect.fromCocoaRect(
+                x: Double(screen.visibleFrame.origin.x),
+                y: Double(screen.visibleFrame.origin.y),
+                width: Double(screen.visibleFrame.size.width),
+                height: Double(screen.visibleFrame.size.height),
+                primaryScreenHeight: primaryHeight
+            )
+            return DisplaySpace(
+                id: number,
+                name: screen.localizedName,
+                frame: frame,
+                visibleFrame: visible,
+                isPrimary: isPrimary
+            )
+        }
+    }
+
+    /// Returns the focused (or main) window of `pid` if accessible.
+    public func focusedWindow(for pid: pid_t) -> AXUIElement? {
+        let appElement = AXUIElementCreateApplication(pid)
+        if let focused = copyElementAttribute(kAXFocusedWindowAttribute as CFString, from: appElement) {
+            return focused
+        }
+        if let main = copyElementAttribute(kAXMainWindowAttribute as CFString, from: appElement) {
+            return main
+        }
+        return nil
+    }
+
+    /// Locates the window containing a Quartz/AX top-left screen point.
+    public func windowUnderCursor(at quartzPoint: CGPoint) -> (window: AXUIElement, pid: pid_t, bundleID: String?)? {
+        let systemWide = AXUIElementCreateSystemWide()
+        var hitElement: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(
+            systemWide,
+            Float(quartzPoint.x),
+            Float(quartzPoint.y),
+            &hitElement
+        )
+        guard status == .success, let element = hitElement else {
+            return nil
+        }
+
+        var pid: pid_t = 0
+        AXUIElementGetPid(element, &pid)
+        guard pid != 0 else { return nil }
+
+        let window = resolveWindowElement(from: element) ?? focusedWindow(for: pid)
+        guard let window else { return nil }
+
+        let app = NSRunningApplication(processIdentifier: pid)
+        return (window: window, pid: pid, bundleID: app?.bundleIdentifier)
+    }
+
+    /// Reads the current Quartz/AX frame of a window.
+    public func frame(of window: AXUIElement) -> WindowRect? {
+        guard let origin = copyPointAttribute(kAXPositionAttribute as CFString, from: window),
+              let size = copySizeAttribute(kAXSizeAttribute as CFString, from: window)
+        else {
+            return nil
+        }
+        return WindowRect(
+            x: Double(origin.x),
+            y: Double(origin.y),
+            width: Double(size.width),
+            height: Double(size.height)
+        )
+    }
+
+    /// Applies `rect` to `window`, temporarily disabling `AXEnhancedUserInterface` so Chromium/Electron
+    /// windows resize reliably without animation fighting.
+    @discardableResult
+    public func setFrame(_ rect: WindowRect, on window: AXUIElement) -> Bool {
+        var pid: pid_t = 0
+        AXUIElementGetPid(window, &pid)
+
+        var appElement: AXUIElement?
+        var wasEnhancedUI = false
+        if pid != 0 {
+            let app = AXUIElementCreateApplication(pid)
+            appElement = app
+            if copyBoolAttribute(Self.enhancedUIAttribute, from: app) == true {
+                wasEnhancedUI = true
+                AXUIElementSetAttributeValue(app, Self.enhancedUIAttribute, kCFBooleanFalse)
+            }
+        }
+
+        defer {
+            if wasEnhancedUI, let appElement {
+                AXUIElementSetAttributeValue(appElement, Self.enhancedUIAttribute, kCFBooleanTrue)
+            }
+        }
+
+        // Setting size -> position -> size handles cross-display jumps and min/max size constraints cleanly.
+        let targetSize = CGSize(width: rect.width, height: rect.height)
+        let targetOrigin = CGPoint(x: rect.x, y: rect.y)
+
+        _ = setSizeAttribute(targetSize, on: window)
+        let posOK = setPointAttribute(targetOrigin, on: window)
+        let sizeOK = setSizeAttribute(targetSize, on: window)
+        return posOK || sizeOK
+    }
+
+    /// Sets only the origin of a window (faster during live modifier dragging).
+    @discardableResult
+    public func setOrigin(_ origin: WindowPoint, on window: AXUIElement) -> Bool {
+        setPointAttribute(CGPoint(x: origin.x, y: origin.y), on: window)
+    }
+
+    /// Stable identifier for restore-frame tracking.
+    public func windowKey(for window: AXUIElement, pid: pid_t) -> String {
+        let title = copyStringAttribute(kAXTitleAttribute as CFString, from: window) ?? ""
+        let subrole = copyStringAttribute(kAXSubroleAttribute as CFString, from: window) ?? ""
+        return "\(pid):\(subrole):\(title):\(CFHash(window))"
+    }
+
+    // MARK: - Private AX Helpers
+
+    private func resolveWindowElement(from element: AXUIElement) -> AXUIElement? {
+        if copyStringAttribute(kAXRoleAttribute as CFString, from: element) == (kAXWindowRole as String) {
+            return element
+        }
+        if let directWindow = copyElementAttribute(kAXWindowAttribute as CFString, from: element) {
+            return directWindow
+        }
+
+        var current: AXUIElement? = element
+        for _ in 0..<12 {
+            guard let node = current else { break }
+            if copyStringAttribute(kAXRoleAttribute as CFString, from: node) == (kAXWindowRole as String) {
+                return node
+            }
+            current = copyElementAttribute(kAXParentAttribute as CFString, from: node)
+        }
+        return nil
+    }
+
+    private func copyElementAttribute(_ attribute: CFString, from element: AXUIElement) -> AXUIElement? {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, attribute, &value)
+        guard status == .success, let raw = value, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return (raw as! AXUIElement)
+    }
+
+    private func copyStringAttribute(_ attribute: CFString, from element: AXUIElement) -> String? {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, attribute, &value)
+        guard status == .success else { return nil }
+        return value as? String
+    }
+
+    private func copyBoolAttribute(_ attribute: CFString, from element: AXUIElement) -> Bool? {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, attribute, &value)
+        guard status == .success else { return nil }
+        return value as? Bool
+    }
+
+    private func copyPointAttribute(_ attribute: CFString, from element: AXUIElement) -> CGPoint? {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, attribute, &value)
+        guard status == .success, let raw = value, CFGetTypeID(raw) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axValue = raw as! AXValue
+        var point = CGPoint.zero
+        guard AXValueGetValue(axValue, .cgPoint, &point) else { return nil }
+        return point
+    }
+
+    private func copySizeAttribute(_ attribute: CFString, from element: AXUIElement) -> CGSize? {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, attribute, &value)
+        guard status == .success, let raw = value, CFGetTypeID(raw) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axValue = raw as! AXValue
+        var size = CGSize.zero
+        guard AXValueGetValue(axValue, .cgSize, &size) else { return nil }
+        return size
+    }
+
+    private func setPointAttribute(_ point: CGPoint, on element: AXUIElement) -> Bool {
+        var mutablePoint = point
+        guard let axValue = AXValueCreate(.cgPoint, &mutablePoint) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXPositionAttribute as CFString, axValue) == .success
+    }
+
+    private func setSizeAttribute(_ size: CGSize, on element: AXUIElement) -> Bool {
+        var mutableSize = size
+        guard let axValue = AXValueCreate(.cgSize, &mutableSize) else { return false }
+        return AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, axValue) == .success
+    }
+}

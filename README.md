@@ -37,6 +37,36 @@ Summons a lightweight floating scratchpad with a global hotkey (`⌥⌘N` by def
 ### Maccy Clipboard
 Connects with your existing **Maccy** installation (Mac App Store or direct download) so you can open Maccy's clipboard history right from `orvios`, optionally auto-launch Maccy if stopped, click the tile or pinned icon to open Maccy directly, and consolidate your menu bar down to a single `orvios` icon.
 
+### Keep Awake
+Prevents macOS display and/or system sleep using native IOKit power assertions (`IOPMAssertionCreateWithName`) with zero idle overhead.
+
+- **One-click & timed sessions:** Keep awake indefinitely or for quick presets (`15m`, `30m`, `1h`, `3h`, or custom duration) with a live remaining countdown and `+15m` / `+1h` extensions.
+- **Display vs. System sleep:** Keep both display and system awake, or allow the display to sleep while background tasks keep running.
+- **Smart triggers:** Auto-pause when MacBook battery drops below a configurable threshold, or stay awake automatically while selected apps are running.
+- **Menu bar readout:** Shows active status or remaining timer when pinned to the menu bar.
+
+### Window Snap
+Fast keyboard and pointer window management (Rectangle + EasyMove+Resize style) across single and multi-display setups.
+
+- **Keyboard window snapping:** Customizable global shortcuts for halves, thirds, two-thirds, quarters, center, maximize, almost maximize, restore previous size, and moving windows across displays.
+- **Drag-to-edge snapping:** Optional screen-edge and corner snapping with a translucent snap destination preview overlay.
+- **Modifier move & resize anywhere:** Hold configurable modifiers (e.g. `⌃⌥` + left-drag to move, right-drag or `⇧` + left-drag to resize) anywhere inside a window without aiming for title bars or borders.
+- **Gaps & exclusions:** Configurable window gaps, screen edge margins, and per-app exclusions.
+
+### Audio & Mic Lock
+Event-driven CoreAudio quick switcher and Bluetooth microphone hijack guard (zero polling, no extra permissions).
+
+- **Quick output & input switcher:** Switch active audio output and input devices directly from the popover.
+- **Prevent Bluetooth Mic Hijack:** Automatically keeps your preferred built-in or USB microphone active when AirPods or Bluetooth headsets connect so macOS never degrades output audio to low-bitrate SCO mono.
+- **Global microphone mute & guards:** One-click or global hotkey microphone mute (with pinned menu bar status), plus optional auto-mute on system sleep or headphone disconnect.
+
+### Display Control
+Controls external monitor brightness, optional contrast, and speaker volume directly via hardware DDC/CI (`IOAVService` on Apple Silicon, `IOFramebuffer`/I2C on Intel) with smooth software dimming fallback.
+
+- **Per-display sliders:** Adjust brightness, contrast, and monitor speaker volume/mute for every connected external monitor.
+- **Native Mac media keys & OSD:** Map macOS brightness and volume keys (including `⌥⇧` fine steps) to the external display under the cursor or all external displays with a native-style translucent OSD.
+- **Software dimming fallback & sync:** Automatically falls back to safe gamma dimming for non-DDC displays and optionally mirrors brightness changes from the built-in MacBook display.
+
 ## Updating
 
 **orvios** checks the rolling `latest` GitHub Release automatically and can update itself directly from the menu bar:

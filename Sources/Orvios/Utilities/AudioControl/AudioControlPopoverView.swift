@@ -1,0 +1,260 @@
+import OrviosCore
+import SwiftUI
+
+public struct AudioControlPopoverView: View {
+    @Bindable var utility: AudioControlUtility
+    let openSettings: () -> Void
+
+    public init(utility: AudioControlUtility, openSettings: @escaping () -> Void) {
+        self.utility = utility
+        self.openSettings = openSettings
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            headerRow
+
+            Divider()
+                .opacity(0.6)
+
+            if utility.isEnabled {
+                micMuteBar
+
+                btLockRow
+
+                if let notice = utility.lastGuardNotice {
+                    Text(notice)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+
+                Divider()
+                    .opacity(0.6)
+
+                deviceSection(
+                    title: "Output",
+                    devices: utility.outputDevices,
+                    activeID: utility.defaultOutputID,
+                    isInput: false
+                ) { device in
+                    utility.selectOutput(device)
+                }
+
+                Divider()
+                    .opacity(0.6)
+
+                deviceSection(
+                    title: "Input",
+                    devices: utility.inputDevices,
+                    activeID: utility.defaultInputID,
+                    isInput: true
+                ) { device in
+                    utility.selectInput(device)
+                }
+            } else {
+                Text("Turn on Audio & Mic Lock to switch devices quickly, mute your microphone globally, and block Bluetooth mic hijacks.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+                .opacity(0.6)
+
+            footerRow
+        }
+        .padding(14)
+        .frame(width: 288)
+    }
+
+    private var headerRow: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(iconTint.opacity(0.16))
+                    .frame(width: 30, height: 30)
+                Image(systemName: utility.menuBarSymbolName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(iconTint)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(utility.descriptor.name)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(utility.statusLine)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Toggle("", isOn: $utility.isEnabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+    }
+
+    private var micMuteBar: some View {
+        Button {
+            utility.toggleMicMute(notifyHUD: false)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: utility.isMicMuted ? "mic.slash.fill" : "mic.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(utility.isMicMuted ? .red : .accentColor)
+
+                Text(utility.isMicMuted ? "Microphone Muted" : "Mute Microphone")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(utility.isMicMuted ? .red : .primary)
+
+                Spacer()
+
+                if let shortcut = utility.configuration.micMuteShortcut {
+                    Text(shortcut.displayString)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(utility.isMicMuted ? Color.red.opacity(0.14) : Color.primary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(
+                        utility.isMicMuted ? Color.red.opacity(0.45) : Color.primary.opacity(0.08),
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(utility.defaultInputID == nil)
+    }
+
+    private var btLockRow: some View {
+        Toggle(isOn: $utility.configuration.preventBluetoothMicHijack) {
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(utility.configuration.preventBluetoothMicHijack ? .green : .secondary)
+                Text("Prevent Bluetooth Mic Hijack")
+                    .font(.system(size: 11.5))
+            }
+        }
+        .toggleStyle(.switch)
+        .controlSize(.mini)
+    }
+
+    private func deviceSection(
+        title: String,
+        devices: [AudioDeviceInfo],
+        activeID: UInt32?,
+        isInput: Bool,
+        onSelect: @escaping (AudioDeviceInfo) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            if devices.isEmpty {
+                Text("No \(title.lowercased()) devices detected")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
+            } else {
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(devices) { device in
+                            deviceRow(
+                                device: device,
+                                isActive: device.id == activeID,
+                                isPreferredLock: isInput && utility.configuration.preferredInputDeviceUID == device.uid,
+                                isInput: isInput
+                            ) {
+                                onSelect(device)
+                            }
+                        }
+                    }
+                }
+                .frame(maxHeight: 116)
+            }
+        }
+    }
+
+    private func deviceRow(
+        device: AudioDeviceInfo,
+        isActive: Bool,
+        isPreferredLock: Bool,
+        isInput: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: isInput ? device.transportType.inputSymbolName : device.transportType.outputSymbolName(isHeadphone: device.isHeadphoneOutput))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(isActive ? Color.accentColor : .secondary)
+                    .frame(width: 16)
+
+                Text(device.name)
+                    .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if isPreferredLock {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .help("Preferred locked microphone")
+                }
+
+                if isActive {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isActive ? Color.accentColor.opacity(0.12) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var footerRow: some View {
+        HStack {
+            Text("Event-driven · 0% idle")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Button("Settings…") {
+                openSettings()
+            }
+            .buttonStyle(.link)
+            .font(.system(size: 11.5))
+        }
+    }
+
+    private var iconTint: Color {
+        if !utility.isEnabled {
+            return .secondary
+        }
+        if utility.isMicMuted {
+            return .red
+        }
+        return .accentColor
+    }
+}

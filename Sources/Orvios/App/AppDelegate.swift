@@ -172,6 +172,49 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+
+        if let keepAwake = registry.utilities.first(where: { $0 is KeepAwakeUtility }) as? KeepAwakeUtility {
+            keepAwake.onHotkeyToggled = { [weak bridge, weak keepAwake] enabled in
+                guard let bridge, let keepAwake else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgePolicy.hudEventForUtilityToggle(
+                        utilityID: keepAwake.id,
+                        name: keepAwake.descriptor.name,
+                        symbolName: keepAwake.menuBarSymbolName,
+                        isEnabled: enabled
+                    )
+                )
+            }
+        }
+
+        if let audio = registry.utilities.first(where: { $0 is AudioControlUtility }) as? AudioControlUtility {
+            audio.onMicMuteToggled = { [weak bridge, weak audio] isMuted in
+                guard let bridge, let audio else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: audio.id,
+                        title: isMuted ? "Microphone Muted" : "Microphone Live",
+                        subtitle: audio.activeInputDevice?.name ?? "Default Input",
+                        symbolName: isMuted ? "mic.slash.fill" : "mic.fill",
+                        accent: isMuted ? .orange : .green,
+                        duration: 2.0
+                    )
+                )
+            }
+            audio.onBluetoothHijackBlocked = { [weak bridge, weak audio] reason in
+                guard let bridge, let audio else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: audio.id,
+                        title: "Bluetooth Mic Blocked",
+                        subtitle: reason,
+                        symbolName: "lock.shield.fill",
+                        accent: .blue,
+                        duration: 2.4
+                    )
+                )
+            }
+        }
     }
 
     private func registerUtilities() {
@@ -192,6 +235,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let maccy = MaccyUtility(permissionManager: permissionManager)
         registry.register(maccy)
+
+        let keepAwake = KeepAwakeUtility()
+        registry.register(keepAwake)
+
+        let windowSnap = WindowSnapUtility(permissionManager: permissionManager)
+        registry.register(windowSnap)
+
+        let audioControl = AudioControlUtility()
+        registry.register(audioControl)
+
+        let displayControl = DisplayControlUtility(permissionManager: permissionManager)
+        registry.register(displayControl)
     }
 
     /// Prevents duplicate menu bar icons and competing `CGEventTap`s when a second copy is launched.

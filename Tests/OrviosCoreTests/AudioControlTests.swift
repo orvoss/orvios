@@ -1,0 +1,213 @@
+import XCTest
+@testable import OrviosCore
+
+final class AudioControlTests: XCTestCase {
+    private let builtInMic = AudioDeviceInfo(
+        id: 10,
+        uid: "BuiltInMicrophoneDevice",
+        name: "MacBook Pro Microphone",
+        transportType: .builtIn,
+        hasInput: true,
+        hasOutput: false,
+        isBuiltInMic: true
+    )
+
+    private let usbMic = AudioDeviceInfo(
+        id: 11,
+        uid: "USB-Shure-MV7",
+        name: "Shure MV7",
+        transportType: .usb,
+        hasInput: true,
+        hasOutput: false
+    )
+
+    private let airPodsMic = AudioDeviceInfo(
+        id: 12,
+        uid: "AA-BB-CC:input",
+        name: "AirPods Pro",
+        transportType: .bluetooth,
+        hasInput: true,
+        hasOutput: false
+    )
+
+    private let virtualMic = AudioDeviceInfo(
+        id: 13,
+        uid: "BlackHole2ch_UID",
+        name: "BlackHole 2ch",
+        transportType: .virtual,
+        hasInput: true,
+        hasOutput: true
+    )
+
+    private let builtInSpeakers = AudioDeviceInfo(
+        id: 20,
+        uid: "BuiltInSpeakerDevice",
+        name: "MacBook Pro Speakers",
+        transportType: .builtIn,
+        hasInput: false,
+        hasOutput: true,
+        isBuiltInSpeaker: true
+    )
+
+    private let wiredHeadphones = AudioDeviceInfo(
+        id: 21,
+        uid: "BuiltInHeadphoneDevice",
+        name: "External Headphones",
+        transportType: .builtIn,
+        hasInput: false,
+        hasOutput: true,
+        isBuiltInSpeaker: false,
+        isHeadphoneOutput: true
+    )
+
+    private let airPodsOutput = AudioDeviceInfo(
+        id: 22,
+        uid: "AA-BB-CC:output",
+        name: "AirPods Pro",
+        transportType: .bluetooth,
+        hasInput: false,
+        hasOutput: true,
+        isHeadphoneOutput: true
+    )
+
+    // MARK: - Transport FourCC Mapping
+
+    func testTransportTypeFourCCMapping() {
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0x626C746E), .builtIn)
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0x626C7565), .bluetooth)
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0x626C6561), .bluetoothLE)
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0x75736220), .usb)
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0x68646D69), .hdmi)
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0x64707274), .displayPort)
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0x61697270), .airPlay)
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0x76697274), .virtual)
+        XCTAssertEqual(AudioTransportType(coreAudioFourCC: 0xDEADBEEF), .unknown)
+
+        XCTAssertTrue(AudioTransportType.bluetooth.isBluetooth)
+        XCTAssertTrue(AudioTransportType.bluetoothLE.isBluetooth)
+        XCTAssertFalse(AudioTransportType.usb.isBluetooth)
+    }
+
+    // MARK: - Bluetooth Mic Hijack Prevention
+
+    func testPreventsBluetoothHijackUsingPreferredMic() {
+        let config = AudioControlConfiguration(
+            isEnabled: true,
+            preventBluetoothMicHijack: true,
+            preferredInputDeviceUID: usbMic.uid
+        )
+        let decision = AudioControlPolicy.evaluateInputOverride(
+            currentInput: airPodsMic,
+            availableInputs: [builtInMic, usbMic, airPodsMic, virtualMic],
+            config: config
+        )
+
+        guard case .switchTo(let target, _) = decision else {
+            return XCTFail("Expected switch to preferred USB mic")
+        }
+        XCTAssertEqual(target, usbMic)
+    }
+
+    func testFallsBackToBuiltInThenUSBMicWhenPreferredDisconnected() {
+        let config = AudioControlConfiguration(
+            isEnabled: true,
+            preventBluetoothMicHijack: true,
+            preferredInputDeviceUID: "Missing-Mic-UID"
+        )
+
+        let toBuiltIn = AudioControlPolicy.evaluateInputOverride(
+            currentInput: airPodsMic,
+            availableInputs: [virtualMic, usbMic, builtInMic, airPodsMic],
+            config: config
+        )
+        if case .switchTo(let target, _) = toBuiltIn {
+            XCTAssertEqual(target, builtInMic)
+        } else {
+            XCTFail("Expected fallback to built-in mic")
+        }
+
+        // Desktop Mac without built-in mic falls back to USB mic before virtual devices.
+        let toUSB = AudioControlPolicy.evaluateInputOverride(
+            currentInput: airPodsMic,
+            availableInputs: [virtualMic, usbMic, airPodsMic],
+            config: config
+        )
+        if case .switchTo(let target, _) = toUSB {
+            XCTAssertEqual(target, usbMic)
+        } else {
+            XCTFail("Expected fallback to USB mic")
+        }
+    }
+
+    func testNoOverrideWhenOnlyBluetoothMicAvailableOrDisabled() {
+        let enabledConfig = AudioControlConfiguration(isEnabled: true, preventBluetoothMicHijack: true)
+        XCTAssertEqual(
+            AudioControlPolicy.evaluateInputOverride(currentInput: airPodsMic, availableInputs: [airPodsMic], config: enabledConfig),
+            .noChange
+        )
+
+        let disabledConfig = AudioControlConfiguration(isEnabled: false, preventBluetoothMicHijack: true)
+        XCTAssertEqual(
+            AudioControlPolicy.evaluateInputOverride(currentInput: airPodsMic, availableInputs: [builtInMic, airPodsMic], config: disabledConfig),
+            .noChange
+        )
+    }
+
+    func testStrictPreferredInputEnforcementWhenEnabled() {
+        let config = AudioControlConfiguration(
+            isEnabled: true,
+            preventBluetoothMicHijack: true,
+            preferredInputDeviceUID: usbMic.uid,
+            enforcePreferredInputWhenAvailable: true
+        )
+        let decision = AudioControlPolicy.evaluateInputOverride(
+            currentInput: builtInMic,
+            availableInputs: [builtInMic, usbMic],
+            config: config
+        )
+        if case .switchTo(let target, _) = decision {
+            XCTAssertEqual(target, usbMic)
+        } else {
+            XCTFail("Expected strict enforcement to switch to USB mic")
+        }
+    }
+
+    // MARK: - Auto-Mute on Headphone Unplug
+
+    func testAutoMuteOnHeadphoneOrBluetoothDisconnectToBuiltInSpeakers() {
+        let config = AudioControlConfiguration(isEnabled: true, muteOutputOnHeadphonesUnplug: true)
+
+        XCTAssertTrue(AudioControlPolicy.shouldAutoMuteOutputOnChange(previousOutput: wiredHeadphones, newOutput: builtInSpeakers, config: config))
+        XCTAssertTrue(AudioControlPolicy.shouldAutoMuteOutputOnChange(previousOutput: airPodsOutput, newOutput: builtInSpeakers, config: config))
+
+        // Plugging IN headphones should never mute.
+        XCTAssertFalse(AudioControlPolicy.shouldAutoMuteOutputOnChange(previousOutput: builtInSpeakers, newOutput: wiredHeadphones, config: config))
+        // Switching headphones to AirPods should not mute.
+        XCTAssertFalse(AudioControlPolicy.shouldAutoMuteOutputOnChange(previousOutput: wiredHeadphones, newOutput: airPodsOutput, config: config))
+
+        let guardOff = AudioControlConfiguration(isEnabled: true, muteOutputOnHeadphonesUnplug: false)
+        XCTAssertFalse(AudioControlPolicy.shouldAutoMuteOutputOnChange(previousOutput: airPodsOutput, newOutput: builtInSpeakers, config: guardOff))
+    }
+
+    // MARK: - Sorting & Codable
+
+    func testDeviceSortingAndConfigurationCodable() throws {
+        let sorted = AudioControlPolicy.sortedDevices([virtualMic, airPodsMic, usbMic, builtInMic])
+        XCTAssertEqual(sorted.map(\.uid), [builtInMic.uid, usbMic.uid, airPodsMic.uid, virtualMic.uid])
+
+        let config = AudioControlConfiguration(
+            isEnabled: true,
+            preventBluetoothMicHijack: true,
+            preferredInputDeviceUID: usbMic.uid,
+            preferredInputDeviceName: usbMic.name,
+            enforcePreferredInputWhenAvailable: true,
+            muteOutputOnSleep: true,
+            muteOutputOnHeadphonesUnplug: true,
+            micMuteShortcut: GlobalHotkey(keyCode: 46, modifiers: [.control, .option]),
+            showStatusInMenuBarWhenPinned: false
+        )
+        let data = try JSONEncoder().encode(config)
+        let decoded = try JSONDecoder().decode(AudioControlConfiguration.self, from: data)
+        XCTAssertEqual(decoded, config)
+    }
+}

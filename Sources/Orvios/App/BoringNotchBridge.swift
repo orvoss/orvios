@@ -214,6 +214,18 @@ public final class BoringNotchBridge {
                 directActionLabel = "Open"
             }
             isBusy = maccy.isBusyWithMaccy
+        } else if let keepAwake = utility as? KeepAwakeUtility {
+            statusText = keepAwake.statusLine
+            badgeText = keepAwake.menuBarTitle
+        } else if let windowSnap = utility as? WindowSnapUtility {
+            statusText = windowSnap.statusLine
+        } else if let audioControl = utility as? AudioControlUtility {
+            statusText = audioControl.statusLine
+            badgeText = audioControl.menuBarTitle
+        } else if let displayControl = utility as? DisplayControlUtility {
+            statusText = displayControl.statusLine
+            badgeText = displayControl.menuBarTitle
+            isBusy = displayControl.isProbingDisplays
         } else if utility.prefersDirectTileAction && utility.isEnabled {
             directActionLabel = "Open"
         }

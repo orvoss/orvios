@@ -1,0 +1,345 @@
+import AppKit
+import CoreAudio
+import Foundation
+import Observation
+import OrviosCore
+import SwiftUI
+
+@MainActor
+@Observable
+public final class AudioControlUtility: OrviosUtility {
+    private static let configStorageKey = "orvios.utility.audioControl.configuration"
+
+    public let descriptor = UtilityDescriptor(
+        id: "audio-control",
+        name: "Audio & Mic Lock",
+        shortName: "Audio",
+        subtitle: "Audio quick-switch & Bluetooth mic lock",
+        symbolName: "headphones"
+    )
+
+    public let requiresAccessibilityPermission = false
+    public var onStateChange: (() -> Void)?
+    @ObservationIgnored
+    public var onMicMuteToggled: ((Bool) -> Void)?
+    @ObservationIgnored
+    public var onBluetoothHijackBlocked: ((String) -> Void)?
+
+    public var configuration: AudioControlConfiguration {
+        didSet {
+            guard configuration != oldValue else { return }
+            persistConfiguration()
+            if configuration.isEnabled != oldValue.isEnabled || configuration.micMuteShortcut != oldValue.micMuteShortcut {
+                reconcileHotkey()
+            }
+            if configuration.isEnabled && (
+                configuration.preventBluetoothMicHijack != oldValue.preventBluetoothMicHijack ||
+                configuration.preferredInputDeviceUID != oldValue.preferredInputDeviceUID ||
+                configuration.enforcePreferredInputWhenAvailable != oldValue.enforcePreferredInputWhenAvailable
+            ) {
+                manuallyAllowedBluetoothInputUID = nil
+                applyInputPolicyIfNeeded()
+            }
+            onStateChange?()
+        }
+    }
+
+    public private(set) var outputDevices: [AudioDeviceInfo] = []
+    public private(set) var inputDevices: [AudioDeviceInfo] = []
+    public private(set) var defaultOutputID: UInt32?
+    public private(set) var defaultInputID: UInt32?
+    public private(set) var isMicMuted: Bool = false
+    public private(set) var lastGuardNotice: String?
+    public private(set) var hotkeyRegistrationFailed: Bool = false
+
+    @ObservationIgnored
+    private let defaults: UserDefaults
+    @ObservationIgnored
+    private let audioController = CoreAudioController()
+    @ObservationIgnored
+    private let hotkeyManager = GlobalHotkeyManager()
+    @ObservationIgnored
+    private var lastObservedOutput: AudioDeviceInfo?
+    @ObservationIgnored
+    private var manuallyAllowedBluetoothInputUID: String?
+    @ObservationIgnored
+    private var isApplyingInputOverride: Bool = false
+    @ObservationIgnored
+    private nonisolated(unsafe) var sleepObserver: NSObjectProtocol?
+    @ObservationIgnored
+    private var isStarted: Bool = false
+
+    public var isEnabled: Bool {
+        get { configuration.isEnabled }
+        set { configuration.isEnabled = newValue }
+    }
+
+    public var healthState: UtilityHealthState {
+        configuration.isEnabled ? .active : .disabled
+    }
+
+    public var menuBarSymbolName: String {
+        if configuration.isEnabled && isMicMuted {
+            return "mic.slash.fill"
+        }
+        return descriptor.symbolName
+    }
+
+    public var menuBarTitle: String? {
+        guard configuration.isEnabled, configuration.showStatusInMenuBarWhenPinned else {
+            return nil
+        }
+        return isMicMuted ? "Muted" : nil
+    }
+
+    public var activeOutputDevice: AudioDeviceInfo? {
+        outputDevices.first { $0.id == defaultOutputID }
+    }
+
+    public var activeInputDevice: AudioDeviceInfo? {
+        inputDevices.first { $0.id == defaultInputID }
+    }
+
+    public var statusLine: String {
+        guard configuration.isEnabled else {
+            return "Audio control off"
+        }
+        if isMicMuted {
+            if let outName = activeOutputDevice?.name {
+                return "Mic muted · \(outName)"
+            }
+            return "Microphone muted"
+        }
+        if let outName = activeOutputDevice?.name {
+            return configuration.preventBluetoothMicHijack ? "\(outName) · Mic lock on" : outName
+        }
+        return configuration.preventBluetoothMicHijack ? "Bluetooth mic lock on" : "Ready"
+    }
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        self.configuration = Self.loadConfiguration(from: defaults)
+
+        self.audioController.onDevicesChanged = { [weak self] in
+            self?.handleAudioEnvironmentChange(checkOutputUnplug: true)
+        }
+        self.audioController.onDefaultOutputChanged = { [weak self] in
+            self?.handleAudioEnvironmentChange(checkOutputUnplug: true)
+        }
+        self.audioController.onDefaultInputChanged = { [weak self] in
+            self?.handleAudioEnvironmentChange(checkOutputUnplug: false)
+        }
+        self.audioController.onInputMuteStateChanged = { [weak self] in
+            self?.refreshMicMuteState(notify: true)
+        }
+
+        self.hotkeyManager.onHotKeyPressed = { [weak self] in
+            guard let self, self.configuration.isEnabled else { return }
+            self.toggleMicMute(notifyHUD: true)
+        }
+    }
+
+    deinit {
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+    }
+
+    public func start() {
+        guard !isStarted else { return }
+        isStarted = true
+        installSleepObserver()
+        audioController.start()
+        reconcileHotkey()
+        refreshDevices(checkOutputUnplug: false)
+        applyInputPolicyIfNeeded()
+        onStateChange?()
+    }
+
+    public func stop() {
+        isStarted = false
+        removeSleepObserver()
+        hotkeyManager.unregister()
+        audioController.stop()
+    }
+
+    public func refreshPermissions() {}
+
+    public func selectOutput(_ device: AudioDeviceInfo) {
+        guard audioController.setDefaultOutput(deviceID: device.id) else { return }
+        defaultOutputID = device.id
+        lastObservedOutput = device
+        onStateChange?()
+    }
+
+    public func selectInput(_ device: AudioDeviceInfo) {
+        if device.transportType.isBluetooth {
+            // Respect explicit manual selection of a Bluetooth mic until it disconnects or another BT device connects.
+            manuallyAllowedBluetoothInputUID = device.uid
+        } else {
+            manuallyAllowedBluetoothInputUID = nil
+        }
+        guard audioController.setDefaultInput(deviceID: device.id) else { return }
+        defaultInputID = device.id
+        refreshMicMuteState(notify: false)
+        onStateChange?()
+    }
+
+    public func setPreferredInput(_ device: AudioDeviceInfo?) {
+        var updated = configuration
+        updated.preferredInputDeviceUID = device?.uid
+        updated.preferredInputDeviceName = device?.name
+        configuration = updated
+    }
+
+    public func toggleMicMute(notifyHUD: Bool = false) {
+        guard let inputID = defaultInputID ?? audioController.defaultInputDeviceID() else { return }
+        let targetMute = !isMicMuted
+        let uid = inputDevices.first(where: { $0.id == inputID })?.uid
+        if audioController.setInputMuted(targetMute, deviceID: inputID, uid: uid) {
+            isMicMuted = targetMute
+            if notifyHUD {
+                onMicMuteToggled?(targetMute)
+            }
+            onStateChange?()
+        }
+    }
+
+    public func makePopoverView(openSettings: @escaping () -> Void) -> AnyView {
+        AnyView(
+            AudioControlPopoverView(utility: self, openSettings: openSettings)
+        )
+    }
+
+    public func makeSettingsView() -> AnyView {
+        AnyView(
+            AudioControlSettingsView(utility: self)
+        )
+    }
+
+    // MARK: - Private
+
+    private func handleAudioEnvironmentChange(checkOutputUnplug: Bool) {
+        refreshDevices(checkOutputUnplug: checkOutputUnplug)
+        applyInputPolicyIfNeeded()
+        onStateChange?()
+    }
+
+    private func refreshDevices(checkOutputUnplug: Bool) {
+        let all = audioController.allDevices()
+        outputDevices = AudioControlPolicy.sortedDevices(all.filter(\.hasOutput))
+        inputDevices = AudioControlPolicy.sortedDevices(all.filter(\.hasInput))
+        defaultOutputID = audioController.defaultOutputDeviceID()
+        defaultInputID = audioController.defaultInputDeviceID()
+
+        if let allowedUID = manuallyAllowedBluetoothInputUID,
+           !inputDevices.contains(where: { $0.uid == allowedUID }) {
+            manuallyAllowedBluetoothInputUID = nil
+        }
+
+        let currentOutput = activeOutputDevice
+        if checkOutputUnplug,
+           AudioControlPolicy.shouldAutoMuteOutputOnChange(
+               previousOutput: lastObservedOutput,
+               newOutput: currentOutput,
+               config: configuration
+           ),
+           let newOutID = currentOutput?.id {
+            _ = audioController.setOutputMuted(true, deviceID: newOutID)
+            lastGuardNotice = "Muted speakers after headphones unplugged"
+        }
+        lastObservedOutput = currentOutput
+
+        refreshMicMuteState(notify: false)
+    }
+
+    private func applyInputPolicyIfNeeded() {
+        guard !isApplyingInputOverride else { return }
+        guard configuration.isEnabled else { return }
+
+        let currentInput = activeInputDevice
+        if let allowedUID = manuallyAllowedBluetoothInputUID,
+           currentInput?.uid == allowedUID {
+            return
+        }
+
+        let decision = AudioControlPolicy.evaluateInputOverride(
+            currentInput: currentInput,
+            availableInputs: inputDevices,
+            config: configuration
+        )
+
+        guard case .switchTo(let target, let reason) = decision else {
+            return
+        }
+
+        isApplyingInputOverride = true
+        defer { isApplyingInputOverride = false }
+
+        if audioController.setDefaultInput(deviceID: target.id) {
+            defaultInputID = target.id
+            lastGuardNotice = reason
+            refreshMicMuteState(notify: false)
+            onBluetoothHijackBlocked?(reason)
+        }
+    }
+
+    private func refreshMicMuteState(notify: Bool) {
+        let newMuted: Bool
+        if let inputID = defaultInputID {
+            newMuted = audioController.isInputMuted(deviceID: inputID)
+        } else {
+            newMuted = false
+        }
+        if newMuted != isMicMuted {
+            isMicMuted = newMuted
+            if notify {
+                onStateChange?()
+            }
+        }
+    }
+
+    private func installSleepObserver() {
+        guard sleepObserver == nil else { return }
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.configuration.isEnabled, self.configuration.muteOutputOnSleep else { return }
+                if let outID = self.audioController.defaultOutputDeviceID() {
+                    _ = self.audioController.setOutputMuted(true, deviceID: outID)
+                }
+            }
+        }
+    }
+
+    private func removeSleepObserver() {
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
+        }
+    }
+
+    private func reconcileHotkey() {
+        let shortcut = configuration.isEnabled ? configuration.micMuteShortcut : nil
+        let succeeded = hotkeyManager.register(shortcut)
+        hotkeyRegistrationFailed = !succeeded && shortcut != nil
+    }
+
+    private func persistConfiguration() {
+        if let data = try? JSONEncoder().encode(configuration) {
+            defaults.set(data, forKey: Self.configStorageKey)
+        }
+    }
+
+    private static func loadConfiguration(from defaults: UserDefaults) -> AudioControlConfiguration {
+        guard let data = defaults.data(forKey: configStorageKey),
+              let decoded = try? JSONDecoder().decode(AudioControlConfiguration.self, from: data)
+        else {
+            return AudioControlConfiguration()
+        }
+        return decoded
+    }
+}

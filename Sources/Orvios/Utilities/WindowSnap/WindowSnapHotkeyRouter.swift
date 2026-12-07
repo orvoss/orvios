@@ -1,0 +1,137 @@
+import AppKit
+import Carbon
+import Foundation
+import OrviosCore
+
+/// Registers all configured Window Snap keyboard shortcuts with a single Carbon event handler.
+@MainActor
+public final class WindowSnapHotkeyRouter {
+    private nonisolated static let signature: OSType = 0x4F525657 // "ORVW"
+
+    public var onActionTriggered: ((WindowSnapAction) -> Void)?
+    public private(set) var failedActions: Set<WindowSnapAction> = []
+
+    private nonisolated(unsafe) var eventHandlerRef: EventHandlerRef?
+    private nonisolated(unsafe) var registeredRefs: [UInt32: EventHotKeyRef] = [:]
+    private var idToAction: [UInt32: WindowSnapAction] = [:]
+    private var nextID: UInt32 = 1
+
+    public init() {
+        installEventHandler()
+    }
+
+    deinit {
+        for (_, ref) in registeredRefs {
+            UnregisterEventHotKey(ref)
+        }
+        registeredRefs.removeAll()
+        if let eventHandlerRef {
+            RemoveEventHandler(eventHandlerRef)
+        }
+    }
+
+    public func register(shortcuts: [WindowSnapAction: GlobalHotkey]) {
+        unregisterAll()
+        var failed: Set<WindowSnapAction> = []
+
+        for action in WindowSnapAction.allCases {
+            guard let hotkey = shortcuts[action], hotkey.isValidGlobalShortcut else {
+                continue
+            }
+
+            let hotKeyID = nextID
+            nextID &+= 1
+            if nextID == 0 { nextID = 1 }
+
+            var ref: EventHotKeyRef?
+            let carbonID = EventHotKeyID(signature: Self.signature, id: hotKeyID)
+            let status = RegisterEventHotKey(
+                hotkey.keyCode,
+                Self.carbonModifiers(from: hotkey.modifiers),
+                carbonID,
+                GetApplicationEventTarget(),
+                0,
+                &ref
+            )
+
+            if status == noErr, let ref {
+                registeredRefs[hotKeyID] = ref
+                idToAction[hotKeyID] = action
+            } else {
+                failed.insert(action)
+            }
+        }
+
+        failedActions = failed
+    }
+
+    public func unregisterAll() {
+        for (_, ref) in registeredRefs {
+            UnregisterEventHotKey(ref)
+        }
+        registeredRefs.removeAll()
+        idToAction.removeAll()
+        failedActions.removeAll()
+    }
+
+    private func handleHotKeyID(_ id: UInt32) {
+        guard let action = idToAction[id] else { return }
+        onActionTriggered?(action)
+    }
+
+    private func installEventHandler() {
+        var eventType = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let userData = Unmanaged.passUnretained(self).toOpaque()
+        var handler: EventHandlerRef?
+        let status = InstallEventHandler(
+            GetApplicationEventTarget(),
+            Self.carbonCallback,
+            1,
+            &eventType,
+            userData,
+            &handler
+        )
+        if status == noErr {
+            eventHandlerRef = handler
+        }
+    }
+
+    private nonisolated static let carbonCallback: EventHandlerUPP = { _, eventRef, userData in
+        guard let eventRef, let userData else {
+            return OSStatus(eventNotHandledErr)
+        }
+
+        var hotKeyID = EventHotKeyID()
+        let status = GetEventParameter(
+            eventRef,
+            EventParamName(kEventParamDirectObject),
+            EventParamType(typeEventHotKeyID),
+            nil,
+            MemoryLayout<EventHotKeyID>.size,
+            nil,
+            &hotKeyID
+        )
+        guard status == noErr, hotKeyID.signature == WindowSnapHotkeyRouter.signature else {
+            return OSStatus(eventNotHandledErr)
+        }
+
+        let router = Unmanaged<WindowSnapHotkeyRouter>.fromOpaque(userData).takeUnretainedValue()
+        let matchedID = hotKeyID.id
+        Task { @MainActor in
+            router.handleHotKeyID(matchedID)
+        }
+        return noErr
+    }
+
+    private static func carbonModifiers(from modifiers: GlobalHotkey.Modifiers) -> UInt32 {
+        var result: UInt32 = 0
+        if modifiers.contains(.command) { result |= UInt32(cmdKey) }
+        if modifiers.contains(.option)  { result |= UInt32(optionKey) }
+        if modifiers.contains(.control) { result |= UInt32(controlKey) }
+        if modifiers.contains(.shift)   { result |= UInt32(shiftKey) }
+        return result
+    }
+}
