@@ -32,8 +32,9 @@ public struct QuickNoteStore: Equatable, Sendable {
         let trimmed = customPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return defaultURL }
 
+        // Check trailing slash before `expandingTildeInPath`, which strips trailing slashes on macOS.
+        let endsWithSlash = trimmed.hasSuffix("/")
         let expanded = (trimmed as NSString).expandingTildeInPath
-        let endsWithSlash = expanded.hasSuffix("/")
         let url: URL
         if expanded.hasPrefix("/") {
             url = URL(fileURLWithPath: expanded, isDirectory: endsWithSlash)
