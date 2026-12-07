@@ -79,26 +79,40 @@ public struct ForceClickPopoverView: View {
                 }
                 Text(
                     utility.permissionManager.didUpdateSinceLastTrust
-                        ? "macOS kept a stale Accessibility entry from the previous build. Click below to clear it and re-enable orvios."
+                        ? "macOS kept a stale Accessibility entry from a previous build. Click below (requires admin authorization) to clear it and re-enable orvios."
                         : "Allow orvios in Accessibility settings so it can turn Force Clicks into middle clicks. If it already looks enabled, use Reset Entry."
                 )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
+                if let resetError = utility.permissionManager.lastResetError {
+                    Text(resetError)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack(spacing: 6) {
-                    Button(utility.permissionManager.didUpdateSinceLastTrust ? "Reset & Grant" : "Grant Access") {
+                    let isResetting = utility.permissionManager.isResettingPermission
+                    let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
+                        ? (isResetting ? "Resetting…" : "Reset & Grant")
+                        : "Grant Access"
+
+                    Button(primaryTitle) {
                         utility.requestAccessibilityPermission()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(isResetting)
 
                     if !utility.permissionManager.didUpdateSinceLastTrust {
-                        Button("Reset Entry") {
+                        Button(isResetting ? "Resetting…" : "Reset Entry") {
                             utility.resetAndRequestAccessibilityPermission()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(isResetting)
                     }
 
                     Button("Check") {
@@ -106,6 +120,7 @@ public struct ForceClickPopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(isResetting)
                 }
             }
             .padding(10)

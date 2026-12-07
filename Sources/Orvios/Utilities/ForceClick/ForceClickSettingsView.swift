@@ -40,6 +40,11 @@ public struct ForceClickSettingsView: View {
                         Text(accessibilityStatusSubtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let resetError = utility.permissionManager.lastResetError {
+                            Text(resetError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                 } icon: {
                     Image(systemName: utility.permissionManager.isTrusted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
@@ -49,19 +54,26 @@ public struct ForceClickSettingsView: View {
                 Spacer()
 
                 if !utility.permissionManager.isTrusted {
+                    let isResetting = utility.permissionManager.isResettingPermission
+                    let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
+                        ? (isResetting ? "Resetting…" : "Reset & Grant")
+                        : "Grant Access"
+
                     HStack(spacing: 6) {
-                        Button(utility.permissionManager.didUpdateSinceLastTrust ? "Reset & Grant" : "Grant Access") {
+                        Button(primaryTitle) {
                             utility.requestAccessibilityPermission()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .disabled(isResetting)
 
                         if !utility.permissionManager.didUpdateSinceLastTrust {
-                            Button("Reset Entry") {
+                            Button(isResetting ? "Resetting…" : "Reset Entry") {
                                 utility.resetAndRequestAccessibilityPermission()
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(isResetting)
                         }
                     }
                 } else {
@@ -101,7 +113,7 @@ public struct ForceClickSettingsView: View {
             return "Granted — orvios can translate trackpad Force Clicks."
         }
         if utility.permissionManager.didUpdateSinceLastTrust {
-            return "macOS kept a stale Accessibility entry from the previous build. Click Reset & Grant to clear it and re-enable orvios."
+            return "macOS kept a stale Accessibility entry from a previous build. Click Reset & Grant (requires admin authorization) to clear it and re-enable orvios."
         }
         return "Required to detect Force Clicks and send middle clicks. If already toggled on in Settings, click Reset Entry."
     }
