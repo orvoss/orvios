@@ -17,7 +17,6 @@ public final class ForceClickEventTap {
     private static let syntheticEventTag: Int64 = OrviosSyntheticEvent.tag
     private static let gestureRawValue: UInt32 = UInt32(NSEvent.EventType.gesture.rawValue)   // 29
     private static let pressureRawValue: UInt32 = UInt32(NSEvent.EventType.pressure.rawValue) // 34
-    private static let offScreenCancelPoint = CGPoint(x: -100_000, y: -100_000)
 
     private var clickEventTap: CFMachPort?
     private var clickRunLoopSource: CFRunLoopSource?
@@ -407,10 +406,6 @@ public final class ForceClickEventTap {
     }
 
     private func apply(decision: ForceClickDecision, to event: CGEvent) -> Unmanaged<CGEvent>? {
-        if decision.cancelPendingLeftClick {
-            postSyntheticLeftMouseUpOffScreen()
-        }
-
         if let target = decision.emitMiddleClickAt {
             postMiddleClick(at: CGPoint(x: target.x, y: target.y), flags: event.flags)
             onMiddleClickEmitted?()
@@ -447,7 +442,7 @@ public final class ForceClickEventTap {
                 return nil
             }
             let rawLoc = event.location
-            let loc = (rawLoc == .zero ? lastMouseLocation : nil) ?? rawLoc
+            let loc = rawLoc == .zero ? (lastMouseLocation ?? CGEvent(source: nil)?.location ?? rawLoc) : rawLoc
             return .pressure(
                 stage: nsEvent.stage,
                 pressure: Double(nsEvent.pressure),
@@ -502,23 +497,6 @@ public final class ForceClickEventTap {
         }
 
         return nil
-    }
-
-    /// Posts a tagged synthetic `leftMouseUp` far off-screen so target applications cleanly clear
-    /// their left-button pressed state without triggering link navigation or leaving drag-select stuck.
-    private func postSyntheticLeftMouseUpOffScreen() {
-        let source = CGEventSource(stateID: .hidSystemState)
-        guard let up = CGEvent(
-            mouseEventSource: source,
-            mouseType: .leftMouseUp,
-            mouseCursorPosition: Self.offScreenCancelPoint,
-            mouseButton: .left
-        ) else {
-            return
-        }
-        up.setIntegerValueField(.mouseEventClickState, value: 1)
-        up.setIntegerValueField(.eventSourceUserData, value: Self.syntheticEventTag)
-        up.post(tap: .cgSessionEventTap)
     }
 
     private func postMiddleClick(at location: CGPoint, flags: CGEventFlags) {

@@ -13,12 +13,9 @@ public struct ForceClickStateMachine: Sendable {
         case forceClickArmed(
             origin: PointerPoint,
             triggerLocation: PointerPoint,
-            emittedMiddleClick: Bool,
-            cancelledLeftClick: Bool
+            emittedMiddleClick: Bool
         )
-        case forceClickAborted(
-            cancelledLeftClick: Bool
-        )
+        case forceClickAborted
     }
 
     public private(set) var phase: Phase = .idle
@@ -83,16 +80,11 @@ public struct ForceClickStateMachine: Sendable {
                 )
                 return .passThrough
 
-            case .forceClickArmed(let origin, _, let emittedMiddleClick, let cancelledLeftClick):
+            case .forceClickArmed(let origin, _, let emittedMiddleClick):
                 // In `.onRelease` mode (middle click not yet emitted), dragging past tolerance
                 // aborts the armed Force Click so the user can slide off a link to cancel.
                 if !emittedMiddleClick && origin.distance(to: location) > configuration.dragTolerancePoints {
-                    let cancelNow = configuration.cancelLeftClick && !cancelledLeftClick
-                    phase = .forceClickAborted(cancelledLeftClick: cancelledLeftClick || cancelNow)
-                    return ForceClickDecision(
-                        consumeOriginalEvent: configuration.cancelLeftClick,
-                        cancelPendingLeftClick: cancelNow
-                    )
+                    phase = .forceClickAborted
                 }
                 return ForceClickDecision(consumeOriginalEvent: configuration.cancelLeftClick)
 
@@ -129,17 +121,14 @@ public struct ForceClickStateMachine: Sendable {
                     }
 
                     let emitImmediately = configuration.triggerTiming == .onForceClick
-                    let cancelNow = emitImmediately && configuration.cancelLeftClick
                     phase = .forceClickArmed(
                         origin: origin,
                         triggerLocation: location,
-                        emittedMiddleClick: emitImmediately,
-                        cancelledLeftClick: cancelNow
+                        emittedMiddleClick: emitImmediately
                     )
 
                     return ForceClickDecision(
                         consumeOriginalEvent: true,
-                        cancelPendingLeftClick: cancelNow,
                         emitMiddleClickAt: emitImmediately ? location : nil,
                         performHapticFeedback: emitImmediately && configuration.extraHapticFeedback
                     )
@@ -164,29 +153,20 @@ public struct ForceClickStateMachine: Sendable {
                 phase = .idle
                 return .passThrough
 
-            case .forceClickArmed(_, let triggerLocation, let emittedMiddleClick, let cancelledLeftClick):
+            case .forceClickArmed(_, let triggerLocation, let emittedMiddleClick):
                 phase = .idle
-                let cancelNow = configuration.cancelLeftClick && !cancelledLeftClick
                 if !emittedMiddleClick {
                     return ForceClickDecision(
                         consumeOriginalEvent: configuration.cancelLeftClick,
-                        cancelPendingLeftClick: cancelNow,
                         emitMiddleClickAt: triggerLocation,
                         performHapticFeedback: configuration.extraHapticFeedback
                     )
                 }
-                return ForceClickDecision(
-                    consumeOriginalEvent: configuration.cancelLeftClick,
-                    cancelPendingLeftClick: cancelNow
-                )
+                return ForceClickDecision(consumeOriginalEvent: configuration.cancelLeftClick)
 
-            case .forceClickAborted(let cancelledLeftClick):
+            case .forceClickAborted:
                 phase = .idle
-                let cancelNow = configuration.cancelLeftClick && !cancelledLeftClick
-                return ForceClickDecision(
-                    consumeOriginalEvent: configuration.cancelLeftClick,
-                    cancelPendingLeftClick: cancelNow
-                )
+                return ForceClickDecision(consumeOriginalEvent: configuration.cancelLeftClick)
             }
         }
     }

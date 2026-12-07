@@ -24,21 +24,15 @@ public enum ForceClickInputEvent: Equatable, Sendable {
 
 public struct ForceClickDecision: Equatable, Sendable {
     public let consumeOriginalEvent: Bool
-    /// When `true`, the event tap should synthesize an off-screen `leftMouseUp`
-    /// so the target application cleanly releases its pressed state without
-    /// activating the underlying link or leaving text selection stuck.
-    public let cancelPendingLeftClick: Bool
     public let emitMiddleClickAt: PointerPoint?
     public let performHapticFeedback: Bool
 
     public init(
         consumeOriginalEvent: Bool = false,
-        cancelPendingLeftClick: Bool = false,
         emitMiddleClickAt: PointerPoint? = nil,
         performHapticFeedback: Bool = false
     ) {
         self.consumeOriginalEvent = consumeOriginalEvent
-        self.cancelPendingLeftClick = cancelPendingLeftClick
         self.emitMiddleClickAt = emitMiddleClickAt
         self.performHapticFeedback = performHapticFeedback
     }
