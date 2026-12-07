@@ -226,6 +226,24 @@ public final class BoringNotchBridge {
             statusText = displayControl.statusLine
             badgeText = displayControl.menuBarTitle
             isBusy = displayControl.isProbingDisplays
+        } else if let quickToggles = utility as? QuickSystemTogglesUtility {
+            statusText = quickToggles.statusLine
+        } else if let windowSwitcher = utility as? WindowSwitcherUtility {
+            statusText = windowSwitcher.statusLine
+            if windowSwitcher.isEnabled {
+                directActionLabel = "Switch"
+            }
+        } else if let screenCapture = utility as? ScreenCaptureToolsUtility {
+            statusText = screenCapture.statusLine
+            if screenCapture.isEnabled {
+                directActionLabel = "OCR"
+            }
+            isBusy = screenCapture.isCapturing
+        } else if let menuBarHider = utility as? MenuBarHiderUtility {
+            statusText = menuBarHider.statusLine
+            if menuBarHider.isEnabled {
+                directActionLabel = menuBarHider.revealState.isExpanded ? "Hide" : "Show"
+            }
         } else if utility.prefersDirectTileAction && utility.isEnabled {
             directActionLabel = "Open"
         }
@@ -456,6 +474,12 @@ public final class BoringNotchBridge {
                 } else {
                     quickNote.openNote()
                 }
+            } else if let windowSwitcher = utility as? WindowSwitcherUtility {
+                windowSwitcher.openSwitcherNow()
+            } else if let screenCapture = utility as? ScreenCaptureToolsUtility {
+                screenCapture.triggerRegionOCR()
+            } else if let menuBarHider = utility as? MenuBarHiderUtility {
+                menuBarHider.toggleHiddenIcons()
             } else {
                 utility.performDirectAction()
             }

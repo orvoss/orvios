@@ -215,6 +215,63 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+
+        if let quickToggles = registry.utilities.first(where: { $0 is QuickSystemTogglesUtility }) as? QuickSystemTogglesUtility {
+            quickToggles.onActionPerformed = { [weak bridge, weak quickToggles] title, subtitle, symbolName in
+                guard let bridge, let quickToggles else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: quickToggles.id,
+                        title: title,
+                        subtitle: subtitle ?? "",
+                        symbolName: symbolName,
+                        accent: .blue,
+                        duration: 1.8
+                    )
+                )
+            }
+        }
+
+        if let screenCapture = registry.utilities.first(where: { $0 is ScreenCaptureToolsUtility }) as? ScreenCaptureToolsUtility {
+            screenCapture.onClipboardCopied = { [weak bridge, weak screenCapture] title, subtitle, symbolName in
+                guard let bridge, let screenCapture else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: screenCapture.id,
+                        title: title,
+                        subtitle: subtitle ?? "",
+                        symbolName: symbolName,
+                        accent: .green,
+                        duration: 1.8
+                    )
+                )
+            }
+        }
+
+        if let menuBarHider = registry.utilities.first(where: { $0 is MenuBarHiderUtility }) as? MenuBarHiderUtility {
+            menuBarHider.onStateToggled = { [weak bridge, weak menuBarHider] state in
+                guard let bridge, let menuBarHider else { return }
+                let title: String
+                switch state {
+                case .collapsed:
+                    title = "Menu Bar Icons Hidden"
+                case .expandedHidden:
+                    title = "Hidden Icons Shown"
+                case .expandedAll:
+                    title = "All Menu Bar Icons Shown"
+                }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: menuBarHider.id,
+                        title: title,
+                        subtitle: menuBarHider.statusLine,
+                        symbolName: menuBarHider.descriptor.symbolName,
+                        accent: state.isExpanded ? .blue : .gray,
+                        duration: 1.6
+                    )
+                )
+            }
+        }
     }
 
     private func registerUtilities() {
@@ -247,6 +304,21 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let displayControl = DisplayControlUtility(permissionManager: permissionManager)
         registry.register(displayControl)
+
+        let quickSystemToggles = QuickSystemTogglesUtility(permissionManager: permissionManager)
+        registry.register(quickSystemToggles)
+
+        let windowSwitcher = WindowSwitcherUtility(permissionManager: permissionManager)
+        registry.register(windowSwitcher)
+
+        let screenCaptureTools = ScreenCaptureToolsUtility()
+        registry.register(screenCaptureTools)
+
+        let menuBarHider = MenuBarHiderUtility()
+        menuBarHider.onOpenSettingsRequested = { [weak self, weak menuBarHider] in
+            self?.settingsWindowController?.show(utilityID: menuBarHider?.id)
+        }
+        registry.register(menuBarHider)
     }
 
     /// Prevents duplicate menu bar icons and competing `CGEventTap`s when a second copy is launched.

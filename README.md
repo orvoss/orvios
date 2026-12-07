@@ -67,6 +67,33 @@ Controls external monitor brightness, optional contrast, and speaker volume dire
 - **Native Mac media keys & OSD:** Map macOS brightness and volume keys (including `⌥⇧` fine steps) to the external display under the cursor or all external displays with a native-style translucent OSD.
 - **Software dimming fallback & sync:** Automatically falls back to safe gamma dimming for non-DDC displays and optionally mirrors brightness changes from the built-in MacBook display.
 
+### Quick System Toggles
+Bundles everyday macOS tweaks and guards into one compact popover tile with zero idle overhead.
+
+- **Hold `⌘Q` to Quit:** Optionally require holding `⌘Q` for a configurable duration (`0.3`–`2.5s`) with a floating progress HUD and per-app allow/deny lists to prevent accidental quits.
+- **Finder & Appearance Switches:** One-click toggles for **Hide Desktop Icons**, **Show Hidden Files**, and **Dark Mode**.
+- **Display & Session Actions:** Instant **Sleep Display** and **Lock Screen** actions, plus customizable popover visibility in Settings.
+
+### Window Switcher
+Per-window macOS switcher (`⌥Tab` by default) for switching directly between individual windows — including multiple windows per app, minimized windows, and hidden apps.
+
+- **Keyboard-first HUD:** Cycle windows with your configured shortcut or arrow keys, and press `W` (close), `M` (minimize), `H` (hide app), or `Q` (quit app) directly from the switcher.
+- **Flexible scoping:** Filter by **All Spaces**, **Current Space**, or **Active Display**, with MRU ordering and per-app exclusions.
+- **Opt-in live previews:** Works out of the box with app icons and window titles using Accessibility permission; optionally enables ScreenCaptureKit window thumbnails when Screen Recording permission is granted.
+
+### OCR & Color Picker
+Offline screen text recognition and native color sampling directly to the clipboard.
+
+- **Region OCR:** Trigger via popover or global hotkey to drag a selection across any display and copy recognized text offline using `ScreenCaptureKit` + Apple Vision (`VNRecognizeTextRequest`), with configurable line-break cleanup and lazy Screen Recording permission.
+- **Native Color Eyedropper:** Zero-permission `NSColorSampler` with configurable output formats (`Hex`, `RGB`, `HSL`, `SwiftUI`, `CSS`), recent picked color history, and a subtle confirmation toast.
+
+### Menu Bar Hider
+Collapses third-party menu bar icons behind a draggable divider to keep your menu bar clean and avoid notch overflow.
+
+- **Collapsible & Always-Hidden sections:** `⌘`-drag icons left of the divider to hide them, toggle with click, hover, or a global hotkey, and optionally enable a third **Always-Hidden** section for rarely used icons.
+- **Auto-rehide & click-away dismissal:** Automatically re-hides expanded icons after a configurable delay (`2`–`60s`) or when clicking outside the menu bar.
+- **Optional notch floating bar:** Optionally displays a translucent preview bar below the menu bar on notched MacBooks when Screen Recording permission is granted, while leaving `orvios`'s own icons untouched.
+
 ## Updating
 
 **orvios** checks the rolling `latest` GitHub Release automatically and can update itself directly from the menu bar:
