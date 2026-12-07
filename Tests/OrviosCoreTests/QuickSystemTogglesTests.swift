@@ -238,7 +238,13 @@ final class QuickSystemTogglesTests: XCTestCase {
         )
 
         let tickMid = sm.tick(atUptime: 50.4)
-        XCTAssertEqual(tickMid, .continueHolding(bundleID: "com.microsoft.vscode", appName: "Visual Studio Code", progress: 0.5))
+        if case .continueHolding(let bundleID, let appName, let progress) = tickMid {
+            XCTAssertEqual(bundleID, "com.microsoft.vscode")
+            XCTAssertEqual(appName, "Visual Studio Code")
+            XCTAssertEqual(progress, 0.5, accuracy: 1e-9)
+        } else {
+            XCTFail("Expected .continueHolding decision, got \(String(describing: tickMid))")
+        }
 
         let tickCommit = sm.tick(atUptime: 50.85)
         XCTAssertEqual(tickCommit, .commitQuit(bundleID: "com.microsoft.vscode", appName: "Visual Studio Code"))

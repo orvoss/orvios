@@ -107,7 +107,7 @@ public enum OCRTextPostProcessor: Sendable {
         var result: [String] = []
         result.reserveCapacity(lines.count)
         for line in lines {
-            if line.contains("\n") || line.contains("\r") {
+            if line.unicodeScalars.contains(where: { $0 == "\n" || $0 == "\r" }) {
                 let normalized = line
                     .replacingOccurrences(of: "\r\n", with: "\n")
                     .replacingOccurrences(of: "\r", with: "\n")
