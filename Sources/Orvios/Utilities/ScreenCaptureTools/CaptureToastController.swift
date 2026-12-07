@@ -55,12 +55,11 @@ public final class CaptureToastController {
                 return
             }
 
-            NSAnimationContext.runAnimationGroup { context in
+            await NSAnimationContext.runAnimationGroup { context in
                 context.duration = Self.fadeOutDuration
                 toastPanel.animator().alphaValue = 0
             }
 
-            try? await Task.sleep(for: .milliseconds(Int(Self.fadeOutDuration * 1_000) + 20))
             guard !Task.isCancelled, self.panel === toastPanel else { return }
             toastPanel.orderOut(nil)
         }

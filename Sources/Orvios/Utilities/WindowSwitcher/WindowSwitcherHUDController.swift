@@ -565,7 +565,7 @@ private struct WindowSwitcherCardView: View {
 
                 Text(item.displayTitle)
                     .font(.system(size: 10.5))
-                    .foregroundStyle(isSelected ? .primary.opacity(0.9) : .secondary)
+                    .foregroundStyle(isSelected ? Color.primary.opacity(0.9) : Color.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }

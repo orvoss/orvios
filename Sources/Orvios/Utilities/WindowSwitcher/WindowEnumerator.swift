@@ -191,7 +191,7 @@ public final class WindowEnumerator {
                     isOnCurrentSpace = true
                 }
 
-                let displayID = effectiveBounds.flatMap { displayID(forQuartzRect: $0, displays: displays) }
+                let resolvedDisplayID = effectiveBounds.flatMap { self.displayID(forQuartzRect: $0, displays: displays) }
                 let id = resolvedWID.map(Self.itemID(forWindowID:)) ?? "ax:\(pid):\(axIndex):\(title)"
 
                 let item = SwitcherWindowItem(
@@ -204,7 +204,7 @@ public final class WindowEnumerator {
                     isMinimized: isMinimized,
                     isHidden: isHidden,
                     isOnCurrentSpace: isOnCurrentSpace,
-                    displayID: displayID,
+                    displayID: resolvedDisplayID,
                     zOrderIndex: zOrder,
                     lastActivatedAt: 0
                 )
