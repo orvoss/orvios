@@ -824,13 +824,17 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
 
     // MARK: - QLPreviewPanelDataSource
 
-    func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
-        quickLookURLs.count
+    nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
+        MainActor.assumeIsolated {
+            quickLookURLs.count
+        }
     }
 
-    func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
-        guard quickLookURLs.indices.contains(index) else { return nil }
-        return quickLookURLs[index] as NSURL
+    nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem! {
+        MainActor.assumeIsolated {
+            guard quickLookURLs.indices.contains(index) else { return nil }
+            return quickLookURLs[index] as NSURL
+        }
     }
 
     // MARK: - Placement

@@ -209,7 +209,11 @@ public final class DeskflowBridge {
 
     // MARK: - Headless deskflow-core Control
 
-    public func startHeadlessCore(binaryURL: URL, arguments: [String]) -> Result<Void, String> {
+    public struct LaunchError: Error, Sendable {
+        public let message: String
+    }
+
+    public func startHeadlessCore(binaryURL: URL, arguments: [String]) -> Result<Void, LaunchError> {
         managedProcessBox.terminateIfRunning()
 
         let process = Process()
@@ -233,7 +237,7 @@ public final class DeskflowBridge {
             managedProcessBox.set(process)
             return .success(())
         } catch {
-            return .failure("Could not launch deskflow-core: \(error.localizedDescription)")
+            return .failure(LaunchError(message: "Could not launch deskflow-core: \(error.localizedDescription)"))
         }
     }
 

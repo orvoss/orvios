@@ -419,8 +419,8 @@ public final class DeskflowUtility: OrviosUtility {
                         return false
                     }
                     return true
-                case .failure(let message):
-                    lastActionMessage = message
+                case .failure(let error):
+                    lastActionMessage = error.message
                     return false
                 }
             }
