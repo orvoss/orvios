@@ -18,6 +18,8 @@ public final class ForceClickUtility: OrviosUtility {
 
     public let requiresAccessibilityPermission = true
     public var onStateChange: (() -> Void)?
+    @ObservationIgnored
+    public var onHotkeyToggled: ((Bool) -> Void)?
 
     public let permissionManager: AccessibilityPermissionManager
 
@@ -78,7 +80,9 @@ public final class ForceClickUtility: OrviosUtility {
             self?.onStateChange?()
         }
         self.hotkeyManager.onHotKeyPressed = { [weak self] in
-            self?.toggle()
+            guard let self else { return }
+            self.toggle()
+            self.onHotkeyToggled?(self.isEnabled)
         }
     }
 

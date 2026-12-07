@@ -22,6 +22,10 @@ public final class SpeedtestUtility: OrviosUtility {
 
     public let requiresAccessibilityPermission = false
     public var onStateChange: (() -> Void)?
+    @ObservationIgnored
+    public var onHotkeyTriggered: ((Bool) -> Void)?
+    @ObservationIgnored
+    public var onTestCompleted: ((String, Double?) -> Void)?
 
     public var configuration: SpeedtestConfiguration {
         didSet {
@@ -110,7 +114,9 @@ public final class SpeedtestUtility: OrviosUtility {
         self.history = Self.loadHistory(from: defaults)
 
         self.hotkeyManager.onHotKeyPressed = { [weak self] in
-            self?.performDirectAction()
+            guard let self else { return }
+            self.performDirectAction()
+            self.onHotkeyTriggered?(self.isRunning)
         }
     }
 
@@ -210,6 +216,8 @@ public final class SpeedtestUtility: OrviosUtility {
         case .completed(let result):
             history.add(result)
             persistHistory()
+            let readout = configuration.unit.compactReadout(bitsPerSecond: result.downloadBitsPerSecond)
+            onTestCompleted?(readout, result.latencyMilliseconds)
             notifyStateChange()
         case .idle, .measuringLatency, .failed:
             notifyStateChange()

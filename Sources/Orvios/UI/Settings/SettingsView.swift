@@ -22,6 +22,7 @@ public struct SettingsView: View {
     @Bindable var preferences: AppPreferences
     @Bindable var launchAtLogin: LaunchAtLoginManager
     @Bindable var updateManager: AppUpdateManager
+    @Bindable var boringNotchBridge: BoringNotchBridge
     let onQuit: () -> Void
 
     public init(
@@ -30,6 +31,7 @@ public struct SettingsView: View {
         preferences: AppPreferences,
         launchAtLogin: LaunchAtLoginManager,
         updateManager: AppUpdateManager,
+        boringNotchBridge: BoringNotchBridge,
         onQuit: @escaping () -> Void
     ) {
         self.navigation = navigation
@@ -37,6 +39,7 @@ public struct SettingsView: View {
         self.preferences = preferences
         self.launchAtLogin = launchAtLogin
         self.updateManager = updateManager
+        self.boringNotchBridge = boringNotchBridge
         self.onQuit = onQuit
     }
 
@@ -80,6 +83,7 @@ public struct SettingsView: View {
                 registry: registry,
                 launchAtLogin: launchAtLogin,
                 updateManager: updateManager,
+                boringNotchBridge: boringNotchBridge,
                 onSelectUtility: { utilityID in
                     navigation.selection = .utility(utilityID)
                 },

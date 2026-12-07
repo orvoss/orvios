@@ -1,4 +1,5 @@
 import AppKit
+import OrviosCore
 
 @MainActor
 public final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -8,6 +9,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     private let updateManager = AppUpdateManager()
     private let registry = UtilityRegistry()
 
+    private var boringNotchBridge: BoringNotchBridge?
     private var statusBarController: StatusBarController?
     private var settingsWindowController: SettingsWindowController?
 
@@ -19,13 +21,33 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         installMainMenu()
         registerUtilities()
 
+        let bridge = BoringNotchBridge(
+            registry: registry,
+            updateManager: updateManager,
+            onOpenUtilityBar: { [weak self] in
+                self?.statusBarController?.showPanel(autoSelectAttentionUtility: false)
+            },
+            onOpenSettings: { [weak self] utilityID in
+                self?.settingsWindowController?.show(utilityID: utilityID)
+            }
+        )
+        boringNotchBridge = bridge
+
+        wireBridgeHUDEvents(bridge)
+
+        bridge.onBoringNotchPresenceChanged = { [weak self] running in
+            self?.statusBarController?.isBoringNotchRunning = running
+        }
+
         permissionManager.onTrustChanged = { [weak self] _ in
             self?.registry.refreshAllPermissions()
             self?.statusBarController?.updateStatusIcon()
+            self?.boringNotchBridge?.publishState()
         }
 
         registry.onStateChanged = { [weak self] in
             self?.statusBarController?.updateStatusIcon()
+            self?.boringNotchBridge?.publishState()
         }
 
         preferences.onChanged = { [weak self] in
@@ -38,6 +60,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         updateManager.onStateChanged = { [weak self] in
             self?.statusBarController?.updateStatusIcon()
+            self?.boringNotchBridge?.publishState()
         }
 
         settingsWindowController = SettingsWindowController(
@@ -45,6 +68,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             preferences: preferences,
             launchAtLogin: launchAtLogin,
             updateManager: updateManager,
+            boringNotchBridge: bridge,
             onQuit: { NSApp.terminate(nil) }
         )
 
@@ -58,9 +82,11 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onQuit: { NSApp.terminate(nil) }
         )
+        statusBarController?.isBoringNotchRunning = bridge.isBoringNotchRunning
 
         registry.startAll()
         updateManager.start(autoCheckEnabled: preferences.automaticallyCheckForUpdates)
+        bridge.start()
         statusBarController?.updateStatusIcon()
 
         // On first launch (or whenever an enabled utility needs permission), reveal the utility bar
@@ -73,10 +99,79 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationWillTerminate(_ notification: Notification) {
+        boringNotchBridge?.stop()
         updateManager.stop()
         permissionManager.stopPolling()
         registry.stopAll()
         statusBarController?.cleanup()
+    }
+
+    private func wireBridgeHUDEvents(_ bridge: BoringNotchBridge) {
+        if let forceClick = registry.utilities.first(where: { $0 is ForceClickUtility }) as? ForceClickUtility {
+            forceClick.onHotkeyToggled = { [weak bridge, weak forceClick] enabled in
+                guard let bridge, let forceClick else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgePolicy.hudEventForUtilityToggle(
+                        utilityID: forceClick.id,
+                        name: forceClick.descriptor.name,
+                        symbolName: forceClick.descriptor.symbolName,
+                        isEnabled: enabled
+                    )
+                )
+            }
+        }
+
+        if let mouseFix = registry.utilities.first(where: { $0 is MouseFixUtility }) as? MouseFixUtility {
+            mouseFix.onHotkeyToggled = { [weak bridge, weak mouseFix] enabled in
+                guard let bridge, let mouseFix else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgePolicy.hudEventForUtilityToggle(
+                        utilityID: mouseFix.id,
+                        name: mouseFix.descriptor.name,
+                        symbolName: mouseFix.descriptor.symbolName,
+                        isEnabled: enabled
+                    )
+                )
+            }
+        }
+
+        if let battery = registry.utilities.first(where: { $0 is BatteryLimitUtility }) as? BatteryLimitUtility {
+            battery.onHotkeyToggled = { [weak bridge, weak battery] enabled in
+                guard let bridge, let battery else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgePolicy.hudEventForUtilityToggle(
+                        utilityID: battery.id,
+                        name: battery.descriptor.name,
+                        symbolName: battery.descriptor.symbolName,
+                        isEnabled: enabled
+                    )
+                )
+            }
+            battery.onTopUpChanged = { [weak bridge] isTopUpActive, limitPercent in
+                bridge?.emitHUDEvent(
+                    OrviosBridgePolicy.hudEventForTopUpChange(
+                        isTopUpActive: isTopUpActive,
+                        limitPercent: limitPercent
+                    )
+                )
+            }
+        }
+
+        if let speedtest = registry.utilities.first(where: { $0 is SpeedtestUtility }) as? SpeedtestUtility {
+            speedtest.onHotkeyTriggered = { [weak bridge] isRunning in
+                bridge?.emitHUDEvent(
+                    OrviosBridgePolicy.hudEventForSpeedtestState(isRunning: isRunning)
+                )
+            }
+            speedtest.onTestCompleted = { [weak bridge] speedText, latencyMs in
+                bridge?.emitHUDEvent(
+                    OrviosBridgePolicy.hudEventForSpeedtestComplete(
+                        speedText: speedText,
+                        latencyMs: latencyMs
+                    )
+                )
+            }
+        }
     }
 
     private func registerUtilities() {

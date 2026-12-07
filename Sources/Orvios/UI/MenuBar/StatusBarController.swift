@@ -1,4 +1,5 @@
 import AppKit
+import OrviosCore
 import SwiftUI
 
 @MainActor
@@ -35,6 +36,13 @@ public final class StatusBarController: NSObject {
 
     public var isPinnedPopoverVisible: Bool {
         pinnedPopoverPanel?.isVisible == true
+    }
+
+    public var isBoringNotchRunning: Bool = false {
+        didSet {
+            guard isBoringNotchRunning != oldValue else { return }
+            updateStatusIcon()
+        }
     }
 
     public init(
@@ -85,7 +93,16 @@ public final class StatusBarController: NSObject {
     }
 
     public func updateStatusIcon() {
-        guard let button = statusItem.button else { return }
+        let shouldHideMainIcon = OrviosBridgePolicy.shouldHideMenuBarIcon(
+            hideWhenBoringNotchRunning: preferences.hideMenuBarIconWhenBoringNotchRunning,
+            isBoringNotchRunning: isBoringNotchRunning
+        )
+        statusItem.isVisible = !shouldHideMainIcon
+
+        guard let button = statusItem.button else {
+            syncPinnedStatusItems()
+            return
+        }
 
         let symbolName = isPanelVisible
             ? preferences.menuBarIcon.activeSymbolName

@@ -7,6 +7,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let preferences: AppPreferences
     private let launchAtLogin: LaunchAtLoginManager
     private let updateManager: AppUpdateManager
+    private let boringNotchBridge: BoringNotchBridge
     private let onQuit: () -> Void
     private let navigation = SettingsNavigationState()
 
@@ -17,12 +18,14 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
         preferences: AppPreferences,
         launchAtLogin: LaunchAtLoginManager,
         updateManager: AppUpdateManager,
+        boringNotchBridge: BoringNotchBridge,
         onQuit: @escaping () -> Void
     ) {
         self.registry = registry
         self.preferences = preferences
         self.launchAtLogin = launchAtLogin
         self.updateManager = updateManager
+        self.boringNotchBridge = boringNotchBridge
         self.onQuit = onQuit
         super.init()
     }
@@ -41,6 +44,7 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
                 preferences: preferences,
                 launchAtLogin: launchAtLogin,
                 updateManager: updateManager,
+                boringNotchBridge: boringNotchBridge,
                 onQuit: onQuit
             )
             let hosting = NSHostingController(rootView: rootView)

@@ -6,6 +6,7 @@ public struct GeneralSettingsView: View {
     @Bindable var registry: UtilityRegistry
     @Bindable var launchAtLogin: LaunchAtLoginManager
     @Bindable var updateManager: AppUpdateManager
+    @Bindable var boringNotchBridge: BoringNotchBridge
     let onSelectUtility: (String) -> Void
     let onQuit: () -> Void
 
@@ -14,6 +15,7 @@ public struct GeneralSettingsView: View {
         registry: UtilityRegistry,
         launchAtLogin: LaunchAtLoginManager,
         updateManager: AppUpdateManager,
+        boringNotchBridge: BoringNotchBridge,
         onSelectUtility: @escaping (String) -> Void,
         onQuit: @escaping () -> Void
     ) {
@@ -21,6 +23,7 @@ public struct GeneralSettingsView: View {
         self.registry = registry
         self.launchAtLogin = launchAtLogin
         self.updateManager = updateManager
+        self.boringNotchBridge = boringNotchBridge
         self.onSelectUtility = onSelectUtility
         self.onQuit = onQuit
     }
@@ -72,6 +75,24 @@ public struct GeneralSettingsView: View {
 
                 Toggle("Allow Pinning Utilities to Menu Bar", isOn: $preferences.allowPinningToMenuBar)
                 Text("Keep a single orvios icon by default. Enable this to pin individual utilities directly to the menu bar.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("boring.notch Integration") {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(boringNotchBridge.isBoringNotchRunning ? Color.green : Color.secondary.opacity(0.45))
+                        .frame(width: 8, height: 8)
+                    Text(boringNotchBridge.isBoringNotchRunning ? "Connected to boring.notch" : "boring.notch is not running")
+                    Spacer()
+                }
+
+                Toggle(
+                    "Hide Menu Bar Icon While boring.notch Is Running",
+                    isOn: $preferences.hideMenuBarIconWhenBoringNotchRunning
+                )
+                Text("Hides the main orvios menu bar icon when boring.notch is active, and restores it automatically if boring.notch quits.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

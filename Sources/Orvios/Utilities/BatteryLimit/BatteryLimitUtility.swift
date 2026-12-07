@@ -19,6 +19,10 @@ public final class BatteryLimitUtility: OrviosUtility {
 
     public let requiresAccessibilityPermission = false
     public var onStateChange: (() -> Void)?
+    @ObservationIgnored
+    public var onHotkeyToggled: ((Bool) -> Void)?
+    @ObservationIgnored
+    public var onTopUpChanged: ((Bool, Int) -> Void)?
 
     public var configuration: BatteryLimitConfiguration {
         didSet {
@@ -148,7 +152,9 @@ public final class BatteryLimitUtility: OrviosUtility {
         }
 
         self.hotkeyManager.onHotKeyPressed = { [weak self] in
-            self?.toggle()
+            guard let self else { return }
+            self.toggle()
+            self.onHotkeyToggled?(self.isEnabled)
         }
     }
 
@@ -220,6 +226,7 @@ public final class BatteryLimitUtility: OrviosUtility {
         stateMachine.setTopUpActive(next)
         isTopUpActive = next
         scheduleEvaluation(debounceMilliseconds: 0)
+        onTopUpChanged?(next, configuration.limitPercent)
         onStateChange?()
     }
 

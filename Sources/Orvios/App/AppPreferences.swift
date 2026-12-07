@@ -70,6 +70,7 @@ public final class AppPreferences {
         static let autoCloseAfterQuickToggle = "orvios.preferences.autoCloseAfterQuickToggle"
         static let automaticallyCheckForUpdates = "orvios.preferences.automaticallyCheckForUpdates"
         static let menuBarPinningState = "orvios.preferences.menuBarPinningState"
+        static let hideMenuBarIconWhenBoringNotchRunning = "orvios.preferences.hideMenuBarIconWhenBoringNotchRunning"
     }
 
     private let defaults: UserDefaults
@@ -135,6 +136,15 @@ public final class AppPreferences {
         pinningState.togglePinned(for: utilityID)
     }
 
+    /// Opt-in: hides the main orvios menu bar icon while boring.notch is running.
+    public var hideMenuBarIconWhenBoringNotchRunning: Bool {
+        didSet {
+            guard hideMenuBarIconWhenBoringNotchRunning != oldValue else { return }
+            defaults.set(hideMenuBarIconWhenBoringNotchRunning, forKey: Keys.hideMenuBarIconWhenBoringNotchRunning)
+            onChanged?()
+        }
+    }
+
     public var onChanged: (() -> Void)?
     public var onAutoUpdatesChanged: ((Bool) -> Void)?
 
@@ -169,5 +179,9 @@ public final class AppPreferences {
         } else {
             self.pinningState = MenuBarPinningState()
         }
+
+        self.hideMenuBarIconWhenBoringNotchRunning = defaults.bool(
+            forKey: Keys.hideMenuBarIconWhenBoringNotchRunning
+        )
     }
 }
