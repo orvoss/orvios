@@ -14,7 +14,7 @@ import OrviosCore
 ///
 /// Must be created, configured, started, and stopped on the main thread.
 public final class ForceClickEventTap {
-    private static let syntheticEventTag: Int64 = 0x4F525649 // "ORVI"
+    private static let syntheticEventTag: Int64 = OrviosSyntheticEvent.tag
     private static let gestureRawValue: UInt32 = UInt32(NSEvent.EventType.gesture.rawValue)   // 29
     private static let pressureRawValue: UInt32 = UInt32(NSEvent.EventType.pressure.rawValue) // 34
     private static let offScreenCancelPoint = CGPoint(x: -100_000, y: -100_000)

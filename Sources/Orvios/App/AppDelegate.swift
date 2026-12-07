@@ -83,6 +83,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let forceClick = ForceClickUtility(permissionManager: permissionManager)
         registry.register(forceClick)
 
+        let mouseFix = MouseFixUtility(permissionManager: permissionManager)
+        registry.register(mouseFix)
+
         let batteryLimit = BatteryLimitUtility()
         registry.register(batteryLimit)
     }

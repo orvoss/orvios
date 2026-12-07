@@ -29,6 +29,20 @@ public struct GlobalHotkey: Equatable, Hashable, Codable, Sendable {
         !modifiers.intersection([.command, .option, .control]).isEmpty
     }
 
+    /// A valid mouse-action keyboard shortcut allows any modifier combination (including Shift)
+    /// or standalone function/navigation keys.
+    public var isValidActionShortcut: Bool {
+        if !modifiers.isEmpty {
+            return true
+        }
+        switch keyCode {
+        case 36, 48, 49, 51, 53, 96, 97, 98, 99, 100, 101, 103, 109, 111, 118, 120, 122, 123, 124, 125, 126:
+            return true
+        default:
+            return false
+        }
+    }
+
     /// Human-readable macOS shortcut label (e.g. `⌃⌥F`).
     public var displayString: String {
         var parts = ""

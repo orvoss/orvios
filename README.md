@@ -15,6 +15,19 @@ Maps Force Touch **Stage 2 Force Click** on a MacBook or Magic Trackpad to a nat
 - Configurable trigger timing (**On Force Click** vs **On Release**), drag tolerance, modifier key preservation (e.g. `Shift + Force Click`), optional extra haptic feedback, and per-app exclusions.
 - Self-healing `CGEventTap` with automatic Accessibility permission detection.
 
+### Mouse Fix
+Enhances external third-party mice on macOS with smooth scrolling, trackpad-like gestures, button remapping, and pointer tuning.
+
+- **Independent Reverse Scroll:** Flips vertical (and optional horizontal) mouse wheel scrolling while leaving your MacBook Trackpad / Magic Trackpad natural scrolling untouched.
+- **Smooth Scrolling:** Display-synced (60Hz / 120Hz ProMotion) momentum scrolling with `Off`, `Regular`, `High`, and `Custom` smoothness presets, scroll speed, rapid-spin acceleration, and configurable modifier actions (`Shift` horizontal scroll, `Option` fast scroll, `Command` zoom, precision scroll).
+- **Button Remapping & Click-and-Drag Gestures:** Remap Middle Button (Button 3), Side Buttons (Buttons 4 & 5), and Extra Buttons (6 & 7) across Single Click, Double Click, Click & Hold, and 4-way Click & Drag to Mission Control, App Exposé, Show Desktop, Launchpad, Switch Spaces, Back/Forward, Smart Zoom, Look Up, or custom keyboard shortcuts.
+- **Click & Drag to Scroll:** Optionally hold a mouse button and drag to pan/scroll with smooth coasting momentum.
+- **Pointer Sensitivity & Linear Tracking:** Customize mouse sensitivity and optionally disable macOS pointer acceleration (`Linear` mode), restoring your original system defaults automatically when disabled.
+- **Per-Device & Per-App Awareness:** Automatically ignores continuous trackpad input, lists connected external mice via read-only IORegistry metadata (no Input Monitoring prompt), and supports per-app exclusions and global toggle shortcuts.
+
+### Charge Limit
+Caps MacBook battery charging at a customizable percentage (e.g. 80%) using macOS PowerUI or SMC backends with an optional one-click **Top Up to 100%** override.
+
 ## Updating
 
 **orvios** checks the rolling `latest` GitHub Release automatically and can update itself directly from the menu bar:

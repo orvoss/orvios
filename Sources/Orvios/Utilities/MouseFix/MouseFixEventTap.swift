@@ -1,0 +1,852 @@
+import AppKit
+import CoreGraphics
+import Foundation
+import OrviosCore
+
+/// Manages low-overhead Quartz `CGEventTap`s and a display-synced smooth-scroll loop for Mouse Fix.
+///
+/// Energy-efficient three-tap design:
+/// 1. `scrollTap` listens only to `.scrollWheel` — enabled only when scrolling features are active.
+/// 2. `buttonTap` listens only to `.otherMouseDown` / `.otherMouseUp` — enabled only when button
+///    remapping or drag-to-scroll is active (zero wakeups on left/right clicks or cursor movement).
+/// 3. `dragTap` listens only to `.otherMouseDragged` — dynamically enabled **only** while an
+///    intercepted mouse button is held down, and turned off immediately on release.
+/// 4. Smooth-scroll timer runs at the active display's refresh rate (60Hz / 120Hz ProMotion) ONLY
+///    while `SmoothScrollEngine.isAnimating` is true, cancelling itself immediately at rest.
+///
+/// Must be created, configured, started, and stopped on the main thread.
+public final class MouseFixEventTap {
+    private var scrollTap: CFMachPort?
+    private var scrollRunLoopSource: CFRunLoopSource?
+
+    private var buttonTap: CFMachPort?
+    private var buttonRunLoopSource: CFRunLoopSource?
+
+    private var dragTap: CFMachPort?
+    private var dragRunLoopSource: CFRunLoopSource?
+
+    private var isScrollTapEnabled = false
+    private var isButtonTapEnabled = false
+    private var isDragTapEnabled = false
+
+    private var scrollEngine = SmoothScrollEngine()
+    private var buttonMachine = MouseButtonGestureStateMachine()
+    private let dispatcher = MouseActionDispatcher()
+
+    private var animationTimer: DispatchSourceTimer?
+    private var lastAnimationTickUptime: TimeInterval = 0
+    private var holdTimerWorkItem: DispatchWorkItem?
+    private var doubleClickTimerWorkItem: DispatchWorkItem?
+
+    private var frontmostBundleIdentifier: String?
+    private var activeButtonBundleIdentifier: String?
+    private var activeButtonFlags: CGEventFlags = []
+    private var activeScrollBundleIdentifier: String?
+    private var lastScrollBundleLookupUptime: TimeInterval = 0
+    private var workspaceObservers: [NSObjectProtocol] = []
+
+    public var configuration: MouseFixConfiguration {
+        didSet {
+            guard configuration != oldValue else { return }
+            if !configuration.isEnabled {
+                resetAllState()
+            }
+            if isRunning {
+                reconcileTapEnableStates()
+            }
+        }
+    }
+
+    public var onSmoothedScrollStarted: (() -> Void)?
+    public var onActionTriggered: ((MouseAction) -> Void)?
+    public var onTapRunningChanged: ((Bool) -> Void)?
+
+    public private(set) var isRunning: Bool = false {
+        didSet {
+            if oldValue != isRunning {
+                onTapRunningChanged?(isRunning)
+            }
+        }
+    }
+
+    public init(configuration: MouseFixConfiguration) {
+        self.configuration = configuration
+        self.frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        installWorkspaceObservers()
+    }
+
+    deinit {
+        stop()
+        for observer in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    @discardableResult
+    public func start() -> Bool {
+        assert(Thread.isMainThread, "MouseFixEventTap.start() must be called on the main thread.")
+        if isRunning {
+            reconcileTapEnableStates()
+            return true
+        }
+
+        frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        resetAllState()
+
+        let scrollMask: CGEventMask = (1 << UInt64(CGEventType.scrollWheel.rawValue))
+        let buttonMask: CGEventMask =
+            (1 << UInt64(CGEventType.otherMouseDown.rawValue)) |
+            (1 << UInt64(CGEventType.otherMouseUp.rawValue))
+        let dragMask: CGEventMask = (1 << UInt64(CGEventType.otherMouseDragged.rawValue))
+
+        let userInfo = Unmanaged.passUnretained(self).toOpaque()
+
+        guard let sTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: scrollMask,
+            callback: Self.scrollTapCallback,
+            userInfo: userInfo
+        ), let sSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, sTap, 0) else {
+            isRunning = false
+            return false
+        }
+
+        guard let bTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: buttonMask,
+            callback: Self.buttonTapCallback,
+            userInfo: userInfo
+        ), let bSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, bTap, 0) else {
+            CFMachPortInvalidate(sTap)
+            isRunning = false
+            return false
+        }
+
+        guard let dTap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: dragMask,
+            callback: Self.dragTapCallback,
+            userInfo: userInfo
+        ), let dSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, dTap, 0) else {
+            CFMachPortInvalidate(bTap)
+            CFMachPortInvalidate(sTap)
+            isRunning = false
+            return false
+        }
+
+        scrollTap = sTap
+        scrollRunLoopSource = sSource
+        buttonTap = bTap
+        buttonRunLoopSource = bSource
+        dragTap = dTap
+        dragRunLoopSource = dSource
+
+        let mainRunLoop = CFRunLoopGetMain()
+        CFRunLoopAddSource(mainRunLoop, sSource, .commonModes)
+        CFRunLoopAddSource(mainRunLoop, bSource, .commonModes)
+        CFRunLoopAddSource(mainRunLoop, dSource, .commonModes)
+
+        isScrollTapEnabled = false
+        isButtonTapEnabled = false
+        isDragTapEnabled = false
+        CGEvent.tapEnable(tap: sTap, enable: false)
+        CGEvent.tapEnable(tap: bTap, enable: false)
+        CGEvent.tapEnable(tap: dTap, enable: false)
+
+        isRunning = true
+        reconcileTapEnableStates()
+        return true
+    }
+
+    public func stop() {
+        let mainRunLoop = CFRunLoopGetMain()
+
+        let sTap = scrollTap
+        let sSource = scrollRunLoopSource
+        let bTap = buttonTap
+        let bSource = buttonRunLoopSource
+        let dTap = dragTap
+        let dSource = dragRunLoopSource
+
+        scrollTap = nil
+        scrollRunLoopSource = nil
+        buttonTap = nil
+        buttonRunLoopSource = nil
+        dragTap = nil
+        dragRunLoopSource = nil
+
+        isScrollTapEnabled = false
+        isButtonTapEnabled = false
+        isDragTapEnabled = false
+
+        resetAllState()
+
+        if let dTap {
+            CGEvent.tapEnable(tap: dTap, enable: false)
+            CFMachPortInvalidate(dTap)
+        }
+        if let dSource {
+            CFRunLoopRemoveSource(mainRunLoop, dSource, .commonModes)
+        }
+
+        if let bTap {
+            CGEvent.tapEnable(tap: bTap, enable: false)
+            CFMachPortInvalidate(bTap)
+        }
+        if let bSource {
+            CFRunLoopRemoveSource(mainRunLoop, bSource, .commonModes)
+        }
+
+        if let sTap {
+            CGEvent.tapEnable(tap: sTap, enable: false)
+            CFMachPortInvalidate(sTap)
+        }
+        if let sSource {
+            CFRunLoopRemoveSource(mainRunLoop, sSource, .commonModes)
+        }
+
+        isRunning = false
+    }
+
+    // MARK: - State & Tap Lifecycle
+
+    private func resetAllState() {
+        stopAnimationTimer()
+        cancelHoldTimer()
+        cancelDoubleClickTimer()
+        scrollEngine.reset()
+        buttonMachine.reset()
+        activeButtonBundleIdentifier = nil
+        activeButtonFlags = []
+        activeScrollBundleIdentifier = nil
+        lastScrollBundleLookupUptime = 0
+        setDragTapEnabled(false)
+    }
+
+    private func reconcileTapEnableStates() {
+        setScrollTapEnabled(configuration.needsScrollTap)
+        setButtonTapEnabled(configuration.needsButtonTap)
+        setDragTapEnabled(configuration.needsButtonTap && buttonMachine.needsActiveDragMonitoring)
+    }
+
+    private func setScrollTapEnabled(_ enabled: Bool) {
+        guard enabled != isScrollTapEnabled else { return }
+        isScrollTapEnabled = enabled
+        if let scrollTap {
+            CGEvent.tapEnable(tap: scrollTap, enable: enabled)
+        }
+        if !enabled {
+            stopAnimationTimer()
+            scrollEngine.reset()
+        }
+    }
+
+    private func setButtonTapEnabled(_ enabled: Bool) {
+        guard enabled != isButtonTapEnabled else { return }
+        isButtonTapEnabled = enabled
+        if let buttonTap {
+            CGEvent.tapEnable(tap: buttonTap, enable: enabled)
+        }
+        if !enabled {
+            cancelHoldTimer()
+            cancelDoubleClickTimer()
+            buttonMachine.reset()
+            setDragTapEnabled(false)
+        }
+    }
+
+    private func setDragTapEnabled(_ enabled: Bool) {
+        guard enabled != isDragTapEnabled else { return }
+        isDragTapEnabled = enabled
+        if let dragTap {
+            CGEvent.tapEnable(tap: dragTap, enable: enabled)
+        }
+    }
+
+    private func installWorkspaceObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+
+        let activateObserver = center.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            self?.frontmostBundleIdentifier = app?.bundleIdentifier
+            self?.activeScrollBundleIdentifier = nil
+        }
+
+        let wakeObserver = center.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.recoverAfterSystemResume()
+        }
+
+        let sessionObserver = center.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.recoverAfterSystemResume()
+        }
+
+        workspaceObservers = [activateObserver, wakeObserver, sessionObserver]
+    }
+
+    private func recoverAfterSystemResume() {
+        resetAllState()
+        frontmostBundleIdentifier = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+
+        guard isRunning else { return }
+        guard let sTap = scrollTap, let bTap = buttonTap, let dTap = dragTap else {
+            stop()
+            _ = start()
+            return
+        }
+
+        isDragTapEnabled = false
+        CGEvent.tapEnable(tap: dTap, enable: false)
+
+        let wantScroll = configuration.needsScrollTap
+        isScrollTapEnabled = wantScroll
+        CGEvent.tapEnable(tap: sTap, enable: wantScroll)
+
+        let wantButton = configuration.needsButtonTap
+        isButtonTapEnabled = wantButton
+        CGEvent.tapEnable(tap: bTap, enable: wantButton)
+
+        if (wantScroll && !CGEvent.tapIsEnabled(tap: sTap))
+            || (wantButton && !CGEvent.tapIsEnabled(tap: bTap)) {
+            stop()
+            _ = start()
+        }
+    }
+
+    // MARK: - Tap Callbacks
+
+    private static let scrollTapCallback: CGEventTapCallBack = { proxy, type, event, userInfo in
+        guard let userInfo else { return Unmanaged.passUnretained(event) }
+        let instance = Unmanaged<MouseFixEventTap>.fromOpaque(userInfo).takeUnretainedValue()
+        return instance.handleScrollEvent(proxy: proxy, type: type, event: event)
+    }
+
+    private static let buttonTapCallback: CGEventTapCallBack = { proxy, type, event, userInfo in
+        guard let userInfo else { return Unmanaged.passUnretained(event) }
+        let instance = Unmanaged<MouseFixEventTap>.fromOpaque(userInfo).takeUnretainedValue()
+        return instance.handleButtonEvent(proxy: proxy, type: type, event: event)
+    }
+
+    private static let dragTapCallback: CGEventTapCallBack = { proxy, type, event, userInfo in
+        guard let userInfo else { return Unmanaged.passUnretained(event) }
+        let instance = Unmanaged<MouseFixEventTap>.fromOpaque(userInfo).takeUnretainedValue()
+        return instance.handleDragEvent(proxy: proxy, type: type, event: event)
+    }
+
+    // MARK: - Scroll Handling
+
+    private func handleScrollEvent(
+        proxy: CGEventTapProxy,
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByUserInput {
+            if !isScrollTapEnabled { return Unmanaged.passUnretained(event) }
+            if isRunning, let scrollTap {
+                CGEvent.tapEnable(tap: scrollTap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .tapDisabledByTimeout {
+            stopAnimationTimer()
+            scrollEngine.reset()
+            if isRunning, isScrollTapEnabled, let scrollTap {
+                CGEvent.tapEnable(tap: scrollTap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Ignore synthetic events generated by orvios (including our own smooth-scroll frames).
+        if event.getIntegerValueField(.eventSourceUserData) == OrviosSyntheticEvent.tag {
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard isScrollTapEnabled, configuration.needsScrollTap, type == .scrollWheel else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let isContinuous = event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0
+        let scrollPhase = event.getIntegerValueField(.scrollWheelEventScrollPhase)
+        let momentumPhase = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
+
+        // Fast bypass for trackpad / Magic Mouse when discrete-only is enabled (zero window lookups).
+        if configuration.onlyAffectDiscreteMice && (isContinuous || scrollPhase != 0 || momentumPhase != 0) {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let lineDeltaY = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis1))
+        let lineDeltaX = Double(event.getIntegerValueField(.scrollWheelEventDeltaAxis2))
+        let deltaY = lineDeltaY != 0 ? lineDeltaY : Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)) / 10.0
+        let deltaX = lineDeltaX != 0 ? lineDeltaX : Double(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)) / 10.0
+
+        let targetBundle = resolveScrollTargetBundle(at: event.location)
+        let wasAnimating = scrollEngine.isAnimating
+
+        let input = ScrollWheelInput(
+            deltaY: deltaY,
+            deltaX: deltaX,
+            isContinuous: isContinuous,
+            scrollPhase: scrollPhase,
+            momentumPhase: momentumPhase,
+            modifiers: Self.mouseModifierFlags(from: event.flags),
+            timestamp: ProcessInfo.processInfo.systemUptime
+        )
+
+        let decision = scrollEngine.ingest(
+            input,
+            configuration: configuration,
+            frontmostBundleIdentifier: targetBundle
+        )
+
+        switch decision {
+        case .passThrough:
+            return Unmanaged.passUnretained(event)
+
+        case .emitImmediate(let outY, let outX, let stripShift):
+            postLineScroll(deltaY: outY, deltaX: outX, flags: event.flags, stripShift: stripShift)
+            if !wasAnimating {
+                onSmoothedScrollStarted?()
+            }
+            return nil
+
+        case .animateSmoothly:
+            if !wasAnimating {
+                onSmoothedScrollStarted?()
+            }
+            startAnimationTimerIfNeeded()
+            return nil
+
+        case .emitZoom(let steps):
+            dispatcher.postZoom(steps: steps)
+            return nil
+        }
+    }
+
+    private func startAnimationTimerIfNeeded() {
+        guard animationTimer == nil else { return }
+
+        let refreshRate = max(60, min(240, NSScreen.main?.maximumFramesPerSecond ?? 60))
+        let intervalNanoseconds = UInt64(1_000_000_000 / refreshRate)
+        lastAnimationTickUptime = ProcessInfo.processInfo.systemUptime
+
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timer.schedule(
+            deadline: .now(),
+            repeating: .nanoseconds(Int(intervalNanoseconds)),
+            leeway: .milliseconds(1)
+        )
+        timer.setEventHandler { [weak self] in
+            self?.stepSmoothScrollAnimation()
+        }
+        animationTimer = timer
+        timer.resume()
+    }
+
+    private func stopAnimationTimer() {
+        if let timer = animationTimer {
+            timer.cancel()
+            animationTimer = nil
+        }
+    }
+
+    private func stepSmoothScrollAnimation() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = now - lastAnimationTickUptime
+        lastAnimationTickUptime = now
+
+        guard let frame = scrollEngine.advance(dt: dt, configuration: configuration) else {
+            stopAnimationTimer()
+            return
+        }
+
+        postSmoothScrollFrame(frame)
+
+        if !scrollEngine.isAnimating {
+            stopAnimationTimer()
+        }
+    }
+
+    private func postSmoothScrollFrame(_ frame: SmoothScrollFrame) {
+        // Avoid spamming empty zero-delta `.changed` frames; always deliver `.began` and `.ended`.
+        if frame.phase == .changed && frame.pixelDeltaY == 0 && frame.pixelDeltaX == 0 {
+            return
+        }
+
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let event = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: frame.pixelDeltaY,
+            wheel2: frame.pixelDeltaX,
+            wheel3: 0
+        ) else {
+            return
+        }
+
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        switch frame.phase {
+        case .none:
+            break
+        case .began:
+            event.setIntegerValueField(.scrollWheelEventScrollPhase, value: 1)
+        case .changed:
+            event.setIntegerValueField(.scrollWheelEventScrollPhase, value: 2)
+        case .ended:
+            event.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4)
+        }
+
+        if frame.stripShiftModifier {
+            event.flags = event.flags.subtracting(.maskShift)
+        }
+        event.setIntegerValueField(.eventSourceUserData, value: OrviosSyntheticEvent.tag)
+        event.post(tap: .cgSessionEventTap)
+    }
+
+    private func postLineScroll(deltaY: Int32, deltaX: Int32, flags: CGEventFlags, stripShift: Bool) {
+        let source = CGEventSource(stateID: .hidSystemState)
+        guard let event = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .line,
+            wheelCount: 2,
+            wheel1: deltaY,
+            wheel2: deltaX,
+            wheel3: 0
+        ) else {
+            return
+        }
+
+        var outFlags = flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand])
+        if stripShift {
+            outFlags.remove(.maskShift)
+        }
+        event.flags = outFlags
+        event.setIntegerValueField(.eventSourceUserData, value: OrviosSyntheticEvent.tag)
+        event.post(tap: .cgSessionEventTap)
+    }
+
+    // MARK: - Button & Gesture Handling
+
+    private func handleButtonEvent(
+        proxy: CGEventTapProxy,
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByUserInput {
+            if !isButtonTapEnabled { return Unmanaged.passUnretained(event) }
+            if isRunning, let buttonTap {
+                CGEvent.tapEnable(tap: buttonTap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .tapDisabledByTimeout {
+            cancelHoldTimer()
+            cancelDoubleClickTimer()
+            buttonMachine.reset()
+            setDragTapEnabled(false)
+            if isRunning, isButtonTapEnabled, let buttonTap {
+                CGEvent.tapEnable(tap: buttonTap, enable: true)
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        // Ignore synthetic events from Force Click or Mouse Fix itself.
+        if event.getIntegerValueField(.eventSourceUserData) == OrviosSyntheticEvent.tag {
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard isButtonTapEnabled, configuration.needsButtonTap else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let rawButton = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+        guard let button = MouseButton(rawValue: rawButton) else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let loc = event.location
+        let point = PointerPoint(x: Double(loc.x), y: Double(loc.y))
+        let timestamp = ProcessInfo.processInfo.systemUptime
+
+        switch type {
+        case .otherMouseDown:
+            activeButtonFlags = event.flags
+            let targetBundle: String?
+            if configuration.excludedBundleIdentifiers.isEmpty {
+                targetBundle = nil
+            } else {
+                targetBundle = Self.bundleIdentifierUnderCursor(at: loc)
+                    ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                    ?? frontmostBundleIdentifier
+            }
+            activeButtonBundleIdentifier = targetBundle
+
+            let decision = buttonMachine.process(
+                event: .buttonDown(button: button, location: point, timestamp: timestamp),
+                configuration: configuration,
+                frontmostBundleIdentifier: targetBundle
+            )
+            setDragTapEnabled(buttonMachine.needsActiveDragMonitoring)
+            return apply(buttonDecision: decision, originalEvent: event)
+
+        case .otherMouseUp:
+            let targetBundle = activeButtonBundleIdentifier
+            let decision = buttonMachine.process(
+                event: .buttonUp(button: button, location: point, timestamp: timestamp),
+                configuration: configuration,
+                frontmostBundleIdentifier: targetBundle
+            )
+            setDragTapEnabled(buttonMachine.needsActiveDragMonitoring)
+            if buttonMachine.phase == .idle {
+                activeButtonBundleIdentifier = nil
+            }
+            return apply(buttonDecision: decision, originalEvent: event)
+
+        default:
+            return Unmanaged.passUnretained(event)
+        }
+    }
+
+    private func handleDragEvent(
+        proxy: CGEventTapProxy,
+        type: CGEventType,
+        event: CGEvent
+    ) -> Unmanaged<CGEvent>? {
+        if type == .tapDisabledByUserInput {
+            if !isDragTapEnabled { return Unmanaged.passUnretained(event) }
+            return Unmanaged.passUnretained(event)
+        }
+        if type == .tapDisabledByTimeout {
+            setDragTapEnabled(false)
+            return Unmanaged.passUnretained(event)
+        }
+
+        if event.getIntegerValueField(.eventSourceUserData) == OrviosSyntheticEvent.tag {
+            return Unmanaged.passUnretained(event)
+        }
+
+        guard isDragTapEnabled, buttonMachine.needsActiveDragMonitoring else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let rawButton = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+        guard let button = MouseButton(rawValue: rawButton) else {
+            return Unmanaged.passUnretained(event)
+        }
+
+        let loc = event.location
+        let point = PointerPoint(x: Double(loc.x), y: Double(loc.y))
+        let timestamp = ProcessInfo.processInfo.systemUptime
+
+        let decision = buttonMachine.process(
+            event: .buttonDragged(button: button, location: point, timestamp: timestamp),
+            configuration: configuration,
+            frontmostBundleIdentifier: activeButtonBundleIdentifier
+        )
+        setDragTapEnabled(buttonMachine.needsActiveDragMonitoring)
+        return apply(buttonDecision: decision, originalEvent: event)
+    }
+
+    private func apply(
+        buttonDecision decision: MouseButtonDecision,
+        originalEvent event: CGEvent?
+    ) -> Unmanaged<CGEvent>? {
+        if decision.cancelHoldTimer {
+            cancelHoldTimer()
+        }
+        if decision.cancelDoubleClickTimer {
+            cancelDoubleClickTimer()
+        }
+
+        if let holdSchedule = decision.scheduleHoldTimer {
+            scheduleHoldTimer(
+                button: holdSchedule.button,
+                token: holdSchedule.token,
+                delayMs: holdSchedule.delayMs
+            )
+        }
+
+        if let dblSchedule = decision.scheduleDoubleClickTimer {
+            scheduleDoubleClickTimer(
+                button: dblSchedule.button,
+                token: dblSchedule.token,
+                delayMs: dblSchedule.delayMs
+            )
+        }
+
+        if let dragDelta = decision.dragScrollDelta {
+            let frame = scrollEngine.ingestDragScroll(
+                deltaX: dragDelta.deltaX,
+                deltaY: dragDelta.deltaY,
+                dt: dragDelta.dt,
+                configuration: configuration
+            )
+            postSmoothScrollFrame(frame)
+        }
+
+        if decision.endDragScroll {
+            scrollEngine.endDragScroll(configuration: configuration)
+            if scrollEngine.isAnimating {
+                startAnimationTimerIfNeeded()
+            }
+        }
+
+        if let action = decision.performAction {
+            let point = event?.location ?? NSEvent.mouseLocationInQuartzCoordinates
+            let flags = event?.flags ?? activeButtonFlags
+            dispatcher.perform(action, at: point, flags: flags)
+            onActionTriggered?(action)
+        }
+
+        if let replay = decision.replayButtonClick {
+            let point = CGPoint(x: replay.location.x, y: replay.location.y)
+            dispatcher.replayOtherMouseClick(button: replay.button, at: point, flags: activeButtonFlags)
+        }
+
+        guard let event else { return nil }
+        return decision.consumeOriginalEvent ? nil : Unmanaged.passUnretained(event)
+    }
+
+    // MARK: - Single-Shot Timers
+
+    private func scheduleHoldTimer(button: MouseButton, token: UInt64, delayMs: Double) {
+        cancelHoldTimer()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.holdTimerWorkItem = nil
+            let decision = self.buttonMachine.process(
+                event: .holdTimerFired(button: button, token: token),
+                configuration: self.configuration,
+                frontmostBundleIdentifier: self.activeButtonBundleIdentifier
+            )
+            self.setDragTapEnabled(self.buttonMachine.needsActiveDragMonitoring)
+            _ = self.apply(buttonDecision: decision, originalEvent: nil)
+        }
+        holdTimerWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delayMs.rounded())), execute: work)
+    }
+
+    private func cancelHoldTimer() {
+        holdTimerWorkItem?.cancel()
+        holdTimerWorkItem = nil
+    }
+
+    private func scheduleDoubleClickTimer(button: MouseButton, token: UInt64, delayMs: Double) {
+        cancelDoubleClickTimer()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.doubleClickTimerWorkItem = nil
+            let decision = self.buttonMachine.process(
+                event: .doubleClickTimerFired(button: button, token: token),
+                configuration: self.configuration,
+                frontmostBundleIdentifier: self.activeButtonBundleIdentifier
+            )
+            self.setDragTapEnabled(self.buttonMachine.needsActiveDragMonitoring)
+            _ = self.apply(buttonDecision: decision, originalEvent: nil)
+        }
+        doubleClickTimerWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delayMs.rounded())), execute: work)
+    }
+
+    private func cancelDoubleClickTimer() {
+        doubleClickTimerWorkItem?.cancel()
+        doubleClickTimerWorkItem = nil
+    }
+
+    // MARK: - Helpers
+
+    private func resolveScrollTargetBundle(at point: CGPoint) -> String? {
+        guard !configuration.excludedBundleIdentifiers.isEmpty else {
+            return nil
+        }
+
+        // Throttle WindowServer window-list IPC during rapid wheel spins (cache for 350ms).
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = activeScrollBundleIdentifier, now - lastScrollBundleLookupUptime < 0.35 {
+            return cached
+        }
+
+        lastScrollBundleLookupUptime = now
+        let resolved = Self.bundleIdentifierUnderCursor(at: point)
+            ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            ?? frontmostBundleIdentifier
+        activeScrollBundleIdentifier = resolved
+        return resolved
+    }
+
+    private static func mouseModifierFlags(from flags: CGEventFlags) -> MouseModifierFlags {
+        var result: MouseModifierFlags = []
+        if flags.contains(.maskShift)     { result.insert(.shift) }
+        if flags.contains(.maskControl)   { result.insert(.control) }
+        if flags.contains(.maskAlternate) { result.insert(.option) }
+        if flags.contains(.maskCommand)   { result.insert(.command) }
+        return result
+    }
+
+    private static func bundleIdentifierUnderCursor(at point: CGPoint) -> String? {
+        guard let infoList = CGWindowListCopyWindowInfo(
+            [.optionOnScreenOnly, .excludeDesktopElements],
+            kCGNullWindowID
+        ) as? [[String: Any]] else {
+            return nil
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+
+        for windowInfo in infoList {
+            guard let pidNumber = windowInfo[kCGWindowOwnerPID as String] as? NSNumber else {
+                continue
+            }
+            let pid = pid_t(pidNumber.int32Value)
+            if pid == ownPID { continue }
+
+            if let alpha = windowInfo[kCGWindowAlpha as String] as? Double, alpha <= 0 {
+                continue
+            }
+            if let layer = windowInfo[kCGWindowLayer as String] as? Int, layer < 0 {
+                continue
+            }
+
+            guard let boundsDict = windowInfo[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
+                  !bounds.isEmpty,
+                  bounds.contains(point)
+            else {
+                continue
+            }
+
+            if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
+                return bundleID
+            }
+        }
+
+        return nil
+    }
+}
+
+private extension NSEvent {
+    /// Current cursor location converted from AppKit bottom-left coordinates into Quartz top-left coordinates.
+    static var mouseLocationInQuartzCoordinates: CGPoint {
+        let loc = NSEvent.mouseLocation
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        return CGPoint(x: loc.x, y: primaryHeight - loc.y)
+    }
+}
