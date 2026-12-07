@@ -1,0 +1,348 @@
+import OrviosCore
+import SwiftUI
+
+public struct FotMobSettingsView: View {
+    @Bindable var utility: FotMobUtility
+
+    @State private var searchQuery: String = ""
+    @State private var directTeamInput: String = ""
+    @State private var directInputError: String?
+
+    public init(utility: FotMobUtility) {
+        self.utility = utility
+    }
+
+    public var body: some View {
+        Form {
+            headerSection
+            selectedTeamSection
+            findTeamSection
+            menuBarSection
+            refreshSection
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(headerTint.opacity(0.16))
+                        .frame(width: 38, height: 38)
+                    if let crestURL = utility.selectedTeamCrestURL, utility.isEnabled {
+                        FotMobCrestImage(url: crestURL, size: 24, fallbackTint: headerTint)
+                    } else {
+                        Image(systemName: utility.descriptor.symbolName)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(headerTint)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(utility.descriptor.name)
+                        .font(.headline)
+                    Text(utility.statusLine)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Toggle("Enabled", isOn: $utility.isEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+            .padding(.vertical, 2)
+
+            Text("Follow your favourite football club's live score, latest result, and next fixture directly from the menu bar.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: - Selected Team
+
+    private var selectedTeamSection: some View {
+        Section("Selected Team") {
+            if let teamID = utility.configuration.selectedTeamID {
+                HStack(spacing: 10) {
+                    FotMobCrestImage(
+                        url: utility.selectedTeamCrestURL,
+                        size: 26,
+                        fallbackTint: .accentColor
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(utility.selectedTeamDisplayName ?? "Team #\(teamID)")
+                            .font(.subheadline.weight(.semibold))
+                        Text("FotMob ID: \(teamID)")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button("Refresh") {
+                        utility.refreshNow()
+                    }
+                    .controlSize(.small)
+                    .disabled(!utility.isEnabled || utility.isLoading)
+
+                    Button("Open in FotMob") {
+                        utility.openTeamPage()
+                    }
+                    .controlSize(.small)
+
+                    Button("Clear", role: .destructive) {
+                        utility.clearSelectedTeam()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.vertical, 2)
+
+                if let error = utility.lastErrorMessage {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } else {
+                Text("No team selected yet. Search below, paste a FotMob team URL or ID, or pick a club from Popular Teams.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - Find Team
+
+    private var findTeamSection: some View {
+        Section("Choose a Team") {
+            // 1. Search FotMob by name
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Search by Team Name")
+                    .font(.subheadline.weight(.medium))
+
+                HStack(spacing: 8) {
+                    TextField("e.g. Liverpool, Arsenal, Real Madrid", text: $searchQuery)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit {
+                            utility.searchTeams(query: searchQuery)
+                        }
+
+                    Button("Search") {
+                        utility.searchTeams(query: searchQuery)
+                    }
+                    .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || utility.isSearching)
+                }
+
+                if utility.isSearching {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Searching FotMob…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let searchError = utility.searchErrorMessage {
+                    Text(searchError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                if !utility.searchResults.isEmpty {
+                    VStack(spacing: 4) {
+                        ForEach(utility.searchResults.prefix(8)) { result in
+                            teamOptionRow(result)
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+
+            // 2. Direct team ID or FotMob URL
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Direct Team ID or FotMob URL")
+                    .font(.subheadline.weight(.medium))
+
+                HStack(spacing: 8) {
+                    TextField(
+                        "8650 or https://www.fotmob.com/teams/8650/overview/liverpool",
+                        text: $directTeamInput
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12, design: .monospaced))
+                    .onSubmit {
+                        applyDirectTeamInput()
+                    }
+
+                    Button("Use Team") {
+                        applyDirectTeamInput()
+                    }
+                    .disabled(directTeamInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if let directInputError {
+                    Text(directInputError)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("Paste any FotMob team page URL or numeric team ID.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // 3. Popular clubs quick-pick fallback
+            DisclosureGroup("Popular Teams") {
+                VStack(spacing: 4) {
+                    ForEach(FotMobTeamSearchResult.popularTeams) { club in
+                        teamOptionRow(club)
+                    }
+                }
+                .padding(.top, 4)
+            }
+        }
+        .disabled(!utility.isEnabled)
+    }
+
+    private func teamOptionRow(_ team: FotMobTeamSearchResult) -> some View {
+        let isSelected = utility.configuration.selectedTeamID == team.id
+        return HStack(spacing: 9) {
+            FotMobCrestImage(url: team.crestURL, size: 18, fallbackTint: .secondary)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(team.name)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .regular))
+                if let subtitle = team.subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+
+            if isSelected {
+                Label("Selected", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+            } else {
+                Button("Select") {
+                    utility.selectTeam(team)
+                    directInputError = nil
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(isSelected ? Color.green.opacity(0.09) : Color.primary.opacity(0.04))
+        )
+    }
+
+    // MARK: - Menu Bar
+
+    private var menuBarSection: some View {
+        Section("Menu Bar") {
+            Picker("Pinned Display", selection: $utility.configuration.menuBarStyle) {
+                ForEach(FotMobMenuBarStyle.allCases) { style in
+                    Text(style.displayName).tag(style)
+                }
+            }
+
+            Text(utility.configuration.menuBarStyle.summaryText)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .disabled(!utility.isEnabled)
+    }
+
+    // MARK: - Refresh Schedule
+
+    private var refreshSection: some View {
+        Section("Refresh Schedule") {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Live Match Refresh")
+                    Spacer()
+                    Text("\(utility.configuration.liveRefreshSeconds)s")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+
+                Slider(
+                    value: liveRefreshBinding,
+                    in: Double(FotMobConfiguration.minLiveRefreshSeconds)...Double(FotMobConfiguration.maxLiveRefreshSeconds),
+                    step: 5
+                )
+            }
+
+            Picker("Between Matches", selection: $utility.configuration.idleRefreshMinutes) {
+                ForEach(idleRefreshOptions, id: \.self) { minutes in
+                    Text(formatMinutesOption(minutes)).tag(minutes)
+                }
+            }
+
+            Text("Automatically adapts polling: fast during live matches, every 60s around kickoff, every 15m on match day, and paused while your Mac sleeps.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .disabled(!utility.isEnabled)
+    }
+
+    // MARK: - Helpers
+
+    private var liveRefreshBinding: Binding<Double> {
+        Binding(
+            get: { Double(utility.configuration.liveRefreshSeconds) },
+            set: { utility.configuration.liveRefreshSeconds = Int($0.rounded()) }
+        )
+    }
+
+    private var idleRefreshOptions: [Int] {
+        var options = FotMobConfiguration.presetIdleRefreshMinutes
+        let current = utility.configuration.idleRefreshMinutes
+        if !options.contains(current) {
+            options.append(current)
+            options.sort()
+        }
+        return options
+    }
+
+    private func formatMinutesOption(_ minutes: Int) -> String {
+        if minutes >= 60 && minutes % 60 == 0 {
+            let hours = minutes / 60
+            return hours == 1 ? "Every 1 hour" : "Every \(hours) hours"
+        }
+        return "Every \(minutes) min"
+    }
+
+    private func applyDirectTeamInput() {
+        if utility.selectTeam(fromInput: directTeamInput) {
+            directInputError = nil
+            directTeamInput = ""
+        } else {
+            directInputError = "Enter a positive numeric team ID or a valid FotMob team URL."
+        }
+    }
+
+    private var headerTint: Color {
+        switch utility.healthState {
+        case .active:
+            return utility.snapshot?.isLive == true ? .green : .accentColor
+        case .needsPermission, .error:
+            return .orange
+        case .disabled:
+            return .secondary
+        }
+    }
+}

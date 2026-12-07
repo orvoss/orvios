@@ -52,6 +52,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         preferences.onChanged = { [weak self] in
             self?.statusBarController?.updateStatusIcon()
+            self?.syncTelemetryPinningState()
         }
 
         preferences.onAutoUpdatesChanged = { [weak self] enabled in
@@ -272,6 +273,74 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+
+        if let keyRemaps = registry.utilities.first(where: { $0 is KeyRemapsUtility }) as? KeyRemapsUtility {
+            keyRemaps.onHotkeyToggled = { [weak bridge, weak keyRemaps] enabled in
+                guard let bridge, let keyRemaps else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgePolicy.hudEventForUtilityToggle(
+                        utilityID: keyRemaps.id,
+                        name: keyRemaps.descriptor.name,
+                        symbolName: keyRemaps.descriptor.symbolName,
+                        isEnabled: enabled
+                    )
+                )
+            }
+        }
+
+        if let fileShelf = registry.utilities.first(where: { $0 is FileShelfUtility }) as? FileShelfUtility {
+            fileShelf.onShelfVisibilityChanged = { [weak bridge, weak fileShelf] isVisible in
+                guard let bridge, let fileShelf else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: fileShelf.id,
+                        title: isVisible ? "File Shelf Shown" : "File Shelf Hidden",
+                        subtitle: fileShelf.statusLine,
+                        symbolName: fileShelf.menuBarSymbolName,
+                        accent: isVisible ? .blue : .gray,
+                        duration: 1.5
+                    )
+                )
+            }
+        }
+
+        if let keyboardLock = registry.utilities.first(where: { $0 is KeyboardLockUtility }) as? KeyboardLockUtility {
+            keyboardLock.onLockStateChanged = { [weak bridge, weak keyboardLock] isLocked, detail in
+                guard let bridge, let keyboardLock else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: keyboardLock.id,
+                        title: isLocked ? "Keyboard Locked" : "Keyboard Unlocked",
+                        subtitle: detail ?? keyboardLock.statusLine,
+                        symbolName: isLocked ? "lock.fill" : "lock.open.fill",
+                        accent: isLocked ? .orange : .green,
+                        duration: 2.2
+                    )
+                )
+            }
+        }
+
+        if let deskflow = registry.utilities.first(where: { $0 is DeskflowUtility }) as? DeskflowUtility {
+            deskflow.onSharingToggled = { [weak bridge, weak deskflow] isActive, detail in
+                guard let bridge, let deskflow else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: deskflow.id,
+                        title: isActive ? "Deskflow Active" : "Deskflow Stopped",
+                        subtitle: detail,
+                        symbolName: deskflow.menuBarSymbolName,
+                        accent: isActive ? .green : .gray,
+                        duration: 1.8
+                    )
+                )
+            }
+        }
+    }
+
+    private func syncTelemetryPinningState() {
+        if let telemetry = registry.utilities.first(where: { $0 is SystemTelemetryUtility }) as? SystemTelemetryUtility {
+            telemetry.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(telemetry.id))
+        }
     }
 
     private func registerUtilities() {
@@ -319,6 +388,28 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.settingsWindowController?.show(utilityID: menuBarHider?.id)
         }
         registry.register(menuBarHider)
+
+        let systemTelemetry = SystemTelemetryUtility()
+        systemTelemetry.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(systemTelemetry.id))
+        registry.register(systemTelemetry)
+
+        let keyRemaps = KeyRemapsUtility(permissionManager: permissionManager)
+        registry.register(keyRemaps)
+
+        let fileShelf = FileShelfUtility()
+        registry.register(fileShelf)
+
+        let keyboardLock = KeyboardLockUtility(permissionManager: permissionManager)
+        registry.register(keyboardLock)
+
+        let fotMob = FotMobUtility()
+        registry.register(fotMob)
+
+        let deskflow = DeskflowUtility()
+        deskflow.onOpenMenuBarHiderSettings = { [weak self, weak menuBarHider] in
+            self?.settingsWindowController?.show(utilityID: menuBarHider?.id ?? "menu-bar-hider")
+        }
+        registry.register(deskflow)
     }
 
     /// Prevents duplicate menu bar icons and competing `CGEventTap`s when a second copy is launched.

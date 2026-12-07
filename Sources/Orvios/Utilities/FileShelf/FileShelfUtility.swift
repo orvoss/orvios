@@ -1,0 +1,637 @@
+import AppKit
+import Foundation
+import Observation
+import OrviosCore
+import SwiftUI
+
+@MainActor
+private final class PromiseBatchTracker {
+    let groupID = UUID()
+    var itemIDs: Set<UUID> = []
+}
+
+@MainActor
+@Observable
+public final class FileShelfUtility: OrviosUtility {
+    private static let configStorageKey = "orvios.utility.fileShelf.configuration"
+    private static let expirationCheckInterval: TimeInterval = 30.0
+
+    public let descriptor = UtilityDescriptor(
+        id: "file-shelf",
+        name: "File Shelf",
+        shortName: "File Shelf",
+        subtitle: "Floating drag-and-drop staging space",
+        symbolName: "tray.and.arrow.down.fill"
+    )
+
+    public let requiresAccessibilityPermission = false
+    public var onStateChange: (() -> Void)?
+
+    @ObservationIgnored
+    public var onShelfVisibilityChanged: ((Bool) -> Void)?
+
+    public var configuration: FileShelfConfiguration {
+        didSet {
+            guard configuration != oldValue else { return }
+            persistConfiguration()
+            handleConfigurationChange(from: oldValue, to: configuration)
+        }
+    }
+
+    public private(set) var isShelfVisible: Bool = false
+    public private(set) var items: [ShelfItem] = []
+    public private(set) var displayEntries: [ShelfDisplayEntry] = []
+    public private(set) var hotkeyRegistrationFailed: Bool = false
+
+    @ObservationIgnored
+    private let defaults: UserDefaults
+    @ObservationIgnored
+    private let persistenceURL: URL
+    @ObservationIgnored
+    private let hotkeyManager = GlobalHotkeyManager()
+    @ObservationIgnored
+    private let stagingManager: FileShelfStagingManager
+    @ObservationIgnored
+    private let dragMonitor: DragTriggerMonitor
+    @ObservationIgnored
+    private let windowController: FileShelfWindowController
+    @ObservationIgnored
+    private var store = FileShelfStore()
+    @ObservationIgnored
+    private var isStarted: Bool = false
+    @ObservationIgnored
+    private nonisolated(unsafe) var expirationTimer: Timer?
+
+    public var isEnabled: Bool {
+        get { configuration.isEnabled }
+        set { configuration.isEnabled = newValue }
+    }
+
+    public var prefersDirectTileAction: Bool {
+        configuration.isEnabled && configuration.openShelfOnTileClick
+    }
+
+    public var stagedItemCount: Int {
+        items.count
+    }
+
+    public var healthState: UtilityHealthState {
+        guard configuration.isEnabled else { return .disabled }
+        if hotkeyRegistrationFailed {
+            return .error("Shortcut unavailable")
+        }
+        return .active
+    }
+
+    public var statusLine: String {
+        guard configuration.isEnabled else {
+            return "File Shelf is off"
+        }
+        if stagedItemCount > 0 {
+            let itemWord = stagedItemCount == 1 ? "item" : "items"
+            if isShelfVisible {
+                return "\(stagedItemCount) \(itemWord) staged · Shelf open"
+            }
+            return "\(stagedItemCount) \(itemWord) staged"
+        }
+        if isShelfVisible {
+            return "Shelf open · Drop files to stage"
+        }
+        if let shortcut = configuration.toggleShortcut {
+            return "Ready · \(shortcut.displayString) or drag to reveal"
+        }
+        return "Ready · Drag to reveal"
+    }
+
+    public var menuBarTitle: String? {
+        guard configuration.isEnabled, stagedItemCount > 0 else { return nil }
+        return "\(stagedItemCount)"
+    }
+
+    public init(
+        defaults: UserDefaults = .standard,
+        persistenceURL: URL = FileShelfStore.defaultPersistenceURL(),
+        stagingDirectoryURL: URL = FileShelfStore.defaultStagingDirectoryURL()
+    ) {
+        let loaded = Self.loadConfiguration(from: defaults)
+        self.defaults = defaults
+        self.persistenceURL = persistenceURL
+        self.configuration = loaded
+        self.stagingManager = FileShelfStagingManager(stagingDirectoryURL: stagingDirectoryURL)
+        self.dragMonitor = DragTriggerMonitor(configuration: loaded)
+        self.windowController = FileShelfWindowController(
+            configuration: loaded,
+            stagingManager: stagingManager
+        )
+
+        wireCallbacks()
+    }
+
+    deinit {
+        expirationTimer?.invalidate()
+    }
+
+    // MARK: - OrviosUtility
+
+    public func start() {
+        guard !isStarted else { return }
+        isStarted = true
+
+        loadPersistedItemsIfEnabled()
+        reconcileHotkey()
+        reconcileDragMonitor()
+        reconcileExpirationTimer()
+        onStateChange?()
+    }
+
+    public func stop() {
+        isStarted = false
+        stopExpirationTimer()
+        dragMonitor.stop()
+        hotkeyManager.unregister()
+
+        if !configuration.persistAcrossRestarts {
+            let plan = store.clearAll()
+            stagingManager.deleteManagedTemporaryFiles(plan.managedTemporaryURLsToDelete)
+            syncStoreSnapshot(autoHideIfBecameEmpty: false)
+        } else {
+            persistItemsToDisk()
+        }
+
+        windowController.tearDown()
+        if isShelfVisible {
+            isShelfVisible = false
+            onShelfVisibilityChanged?(false)
+        }
+    }
+
+    public func refreshPermissions() {
+        // File Shelf does not require Accessibility or Screen Recording permissions.
+        pruneUnavailableAndExpiredItems()
+    }
+
+    public func performDirectAction() {
+        NotificationCenter.default.post(name: .orviosRequestDismissPopover, object: nil)
+        toggleShelf()
+    }
+
+    public func makePopoverView(openSettings: @escaping () -> Void) -> AnyView {
+        AnyView(
+            FileShelfPopoverView(utility: self, openSettings: openSettings)
+        )
+    }
+
+    public func makeSettingsView() -> AnyView {
+        AnyView(
+            FileShelfSettingsView(utility: self)
+        )
+    }
+
+    // MARK: - Shelf Visibility & Actions
+
+    public func showShelf() {
+        guard configuration.isEnabled else { return }
+        pruneUnavailableAndExpiredItems()
+        windowController.update(entries: displayEntries, allItems: items)
+        windowController.show(nearCursor: nil)
+    }
+
+    public func hideShelf() {
+        windowController.hide()
+    }
+
+    public func toggleShelf() {
+        guard configuration.isEnabled else { return }
+        if isShelfVisible {
+            hideShelf()
+        } else {
+            showShelf()
+        }
+    }
+
+    public func clearAll() {
+        let hadItems = !store.isEmpty
+        let plan = store.clearAll()
+        stagingManager.deleteManagedTemporaryFiles(plan.managedTemporaryURLsToDelete)
+        persistItemsToDisk()
+        syncStoreSnapshot(autoHideIfBecameEmpty: hadItems)
+    }
+
+    public func setToggleShortcut(_ shortcut: GlobalHotkey?) {
+        var updated = configuration
+        updated.toggleShortcut = shortcut
+        configuration = updated
+    }
+
+    public func removeItem(id: UUID) {
+        removeItems(ids: [id])
+    }
+
+    public func removeStack(groupID: UUID) {
+        let hadItems = !store.isEmpty
+        let plan = store.removeStack(groupID: groupID)
+        stagingManager.deleteManagedTemporaryFiles(plan.managedTemporaryURLsToDelete)
+        persistItemsToDisk()
+        syncStoreSnapshot(autoHideIfBecameEmpty: hadItems)
+    }
+
+    public func groupAllItems() {
+        guard store.groupAllItems() != nil else { return }
+        persistItemsToDisk()
+        syncStoreSnapshot(autoHideIfBecameEmpty: false)
+    }
+
+    public func ungroupStack(groupID: UUID) {
+        guard store.ungroupStack(groupID: groupID) > 0 else { return }
+        persistItemsToDisk()
+        syncStoreSnapshot(autoHideIfBecameEmpty: false)
+    }
+
+    public func ungroupAllStacks() {
+        guard store.ungroupAllStacks() > 0 else { return }
+        persistItemsToDisk()
+        syncStoreSnapshot(autoHideIfBecameEmpty: false)
+    }
+
+    public func copyItem(id: UUID) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        _ = windowController.copyFilesToPasteboard([item.fileURL])
+    }
+
+    public func copyAllItems() {
+        let urls = items.map(\.fileURL)
+        guard !urls.isEmpty else { return }
+        _ = windowController.copyFilesToPasteboard(urls)
+    }
+
+    public func revealItemInFinder(id: UUID) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        windowController.revealFilesInFinder([item.fileURL])
+    }
+
+    public func quickLookItem(id: UUID) {
+        guard let item = items.first(where: { $0.id == id }) else { return }
+        windowController.previewFiles([item.fileURL])
+    }
+
+    public func addFilesViaOpenPanel() {
+        guard configuration.isEnabled else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Stage Files on File Shelf"
+        panel.prompt = "Stage"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+
+        NotificationCenter.default.post(name: .orviosRequestDismissPopover, object: nil)
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+
+        _ = stageLocalFileURLs(panel.urls)
+        showShelf()
+    }
+
+    // MARK: - Private Wiring
+
+    private func wireCallbacks() {
+        hotkeyManager.onHotKeyPressed = { [weak self] in
+            self?.toggleShelf()
+        }
+
+        dragMonitor.onRevealTriggered = { [weak self] cursor in
+            guard let self, self.configuration.isEnabled else { return }
+            self.pruneUnavailableAndExpiredItems()
+            self.windowController.update(entries: self.displayEntries, allItems: self.items)
+            self.windowController.show(nearCursor: cursor)
+        }
+
+        windowController.onDropPayload = { [weak self] payload in
+            self?.handleDropPayload(payload) ?? false
+        }
+
+        windowController.onDragSessionActiveChanged = { [weak self] isActive in
+            self?.dragMonitor.isInternalDragActive = isActive
+        }
+
+        windowController.onDragOutCompleted = { [weak self] itemIDs in
+            self?.handleDragOutCompleted(itemIDs: itemIDs)
+        }
+
+        windowController.onRemoveItems = { [weak self] ids in
+            self?.removeItems(ids: ids)
+        }
+
+        windowController.onGroupAll = { [weak self] in
+            self?.groupAllItems()
+        }
+
+        windowController.onUngroupStack = { [weak self] groupID in
+            self?.ungroupStack(groupID: groupID)
+        }
+
+        windowController.onUngroupAll = { [weak self] in
+            self?.ungroupAllStacks()
+        }
+
+        windowController.onClearAll = { [weak self] in
+            self?.clearAll()
+        }
+
+        windowController.onVisibilityChanged = { [weak self] visible in
+            guard let self else { return }
+            if self.isShelfVisible != visible {
+                self.isShelfVisible = visible
+                self.onShelfVisibilityChanged?(visible)
+                self.onStateChange?()
+            }
+        }
+    }
+
+    private func handleDropPayload(_ payload: ShelfDropPayload) -> Bool {
+        guard configuration.isEnabled else { return false }
+        let expireMinutes = configuration.autoExpireMinutes
+
+        switch payload {
+        case .fileURLs(let urls):
+            return stageLocalFileURLs(urls)
+
+        case .filePromises(let receivers):
+            guard !receivers.isEmpty else { return false }
+            let shouldGroupBatch = configuration.groupMultiFileDrops
+            let tracker = PromiseBatchTracker()
+            for receiver in receivers {
+                stagingManager.receivePromisedFiles(
+                    from: receiver,
+                    autoExpireMinutes: expireMinutes
+                ) { [weak self] item in
+                    guard let self else { return }
+                    let added = self.store.addItems([item], groupAsStack: false)
+                    for addedItem in added {
+                        tracker.itemIDs.insert(addedItem.id)
+                    }
+                    if shouldGroupBatch && tracker.itemIDs.count >= 2 {
+                        _ = self.store.groupItems(ids: tracker.itemIDs, groupID: tracker.groupID)
+                    }
+                    self.persistItemsToDisk()
+                    self.syncStoreSnapshot(autoHideIfBecameEmpty: false)
+                }
+            }
+            return true
+
+        case .imageData(let data, let ext, let suggestedName):
+            guard let item = stagingManager.materializeImageData(
+                data,
+                fileExtension: ext,
+                suggestedName: suggestedName,
+                autoExpireMinutes: expireMinutes
+            ) else { return false }
+            _ = store.addItem(item)
+            persistItemsToDisk()
+            syncStoreSnapshot(autoHideIfBecameEmpty: false)
+            return true
+
+        case .webURL(let webURL, let title):
+            guard let item = stagingManager.materializeWebURL(
+                webURL,
+                title: title,
+                autoExpireMinutes: expireMinutes
+            ) else { return false }
+            _ = store.addItem(item)
+            persistItemsToDisk()
+            syncStoreSnapshot(autoHideIfBecameEmpty: false)
+            return true
+
+        case .textSnippet(let text):
+            guard let item = stagingManager.materializeTextSnippet(
+                text,
+                autoExpireMinutes: expireMinutes
+            ) else { return false }
+            _ = store.addItem(item)
+            persistItemsToDisk()
+            syncStoreSnapshot(autoHideIfBecameEmpty: false)
+            return true
+        }
+    }
+
+    @discardableResult
+    private func stageLocalFileURLs(_ urls: [URL]) -> Bool {
+        let expireMinutes = configuration.autoExpireMinutes
+        let now = Date()
+        let newItems = urls.compactMap {
+            stagingManager.makeLocalShelfItem(for: $0, autoExpireMinutes: expireMinutes, now: now)
+        }
+        guard !newItems.isEmpty else { return false }
+        let added = store.addItems(newItems, groupAsStack: configuration.groupMultiFileDrops)
+        guard !added.isEmpty else { return false }
+        persistItemsToDisk()
+        syncStoreSnapshot(autoHideIfBecameEmpty: false)
+        return true
+    }
+
+    private func handleDragOutCompleted(itemIDs: Set<UUID>) {
+        let hadItems = !store.isEmpty
+        let plan = store.recordDragOutCompleted(
+            itemIDs: itemIDs,
+            removeAfterDragOut: configuration.removeAfterDragOut
+        )
+        guard !plan.isEmpty else { return }
+
+        // Delay deleting managed temporary files briefly so receiving apps (e.g. Mail, Finder copy)
+        // finish reading the file path after `draggingSession(_:endedAt:operation:)` returns.
+        let urlsToDelete = plan.managedTemporaryURLsToDelete
+        if !urlsToDelete.isEmpty {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                self?.stagingManager.deleteManagedTemporaryFiles(urlsToDelete)
+            }
+        }
+
+        persistItemsToDisk()
+        syncStoreSnapshot(autoHideIfBecameEmpty: hadItems)
+    }
+
+    private func removeItems(ids: Set<UUID>) {
+        let hadItems = !store.isEmpty
+        let plan = store.removeItems(ids: ids)
+        guard !plan.isEmpty else { return }
+        stagingManager.deleteManagedTemporaryFiles(plan.managedTemporaryURLsToDelete)
+        persistItemsToDisk()
+        syncStoreSnapshot(autoHideIfBecameEmpty: hadItems)
+    }
+
+    private func pruneUnavailableAndExpiredItems() {
+        let hadItems = !store.isEmpty
+        let expiredPlan = store.pruneExpired(now: Date())
+        let missingPlan = store.pruneMissingFiles { url in
+            FileManager.default.fileExists(atPath: url.path)
+        }
+
+        let urlsToDelete = expiredPlan.managedTemporaryURLsToDelete + missingPlan.managedTemporaryURLsToDelete
+        if !urlsToDelete.isEmpty {
+            stagingManager.deleteManagedTemporaryFiles(urlsToDelete)
+        }
+
+        if !expiredPlan.isEmpty || !missingPlan.isEmpty {
+            persistItemsToDisk()
+            syncStoreSnapshot(autoHideIfBecameEmpty: hadItems)
+        }
+    }
+
+    private func syncStoreSnapshot(autoHideIfBecameEmpty: Bool) {
+        items = store.items
+        displayEntries = store.displayEntries
+        windowController.update(entries: displayEntries, allItems: items)
+        reconcileExpirationTimer()
+
+        if autoHideIfBecameEmpty && store.isEmpty && configuration.autoHideWhenEmpty {
+            windowController.hide()
+        }
+
+        onStateChange?()
+    }
+
+    // MARK: - Configuration & Timers
+
+    private func handleConfigurationChange(
+        from oldValue: FileShelfConfiguration,
+        to newValue: FileShelfConfiguration
+    ) {
+        windowController.apply(configuration: newValue)
+        dragMonitor.updateConfiguration(newValue)
+
+        if newValue.isEnabled != oldValue.isEnabled
+            || newValue.toggleShortcut != oldValue.toggleShortcut
+        {
+            reconcileHotkey()
+        }
+
+        if !newValue.isEnabled {
+            dragMonitor.stop()
+            stopExpirationTimer()
+            windowController.hide()
+            onStateChange?()
+            return
+        }
+
+        if newValue.autoExpireMinutes != oldValue.autoExpireMinutes {
+            store.applyExpirationPolicy(autoExpireMinutes: newValue.autoExpireMinutes)
+            persistItemsToDisk()
+            pruneUnavailableAndExpiredItems()
+        }
+
+        if newValue.persistAcrossRestarts != oldValue.persistAcrossRestarts {
+            if newValue.persistAcrossRestarts {
+                persistItemsToDisk()
+            } else {
+                try? FileManager.default.removeItem(at: persistenceURL)
+            }
+        }
+
+        if isStarted {
+            reconcileDragMonitor()
+            reconcileExpirationTimer()
+        }
+
+        onStateChange?()
+    }
+
+    private func reconcileHotkey() {
+        let shortcut = (isStarted && configuration.isEnabled) ? configuration.toggleShortcut : nil
+        let succeeded = hotkeyManager.register(shortcut)
+        hotkeyRegistrationFailed = !succeeded && shortcut != nil
+    }
+
+    private func reconcileDragMonitor() {
+        guard isStarted, configuration.isEnabled, configuration.hasAnyDragTriggerEnabled else {
+            dragMonitor.stop()
+            return
+        }
+        dragMonitor.start()
+    }
+
+    private func reconcileExpirationTimer() {
+        let needsTimer = isStarted
+            && configuration.isEnabled
+            && items.contains(where: { $0.expiresAt != nil })
+        if needsTimer {
+            if expirationTimer == nil {
+                let timer = Timer(
+                    timeInterval: Self.expirationCheckInterval,
+                    repeats: true
+                ) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.pruneUnavailableAndExpiredItems()
+                    }
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                expirationTimer = timer
+            }
+        } else {
+            stopExpirationTimer()
+        }
+    }
+
+    private func stopExpirationTimer() {
+        expirationTimer?.invalidate()
+        expirationTimer = nil
+    }
+
+    // MARK: - Persistence
+
+    private func loadPersistedItemsIfEnabled() {
+        guard configuration.persistAcrossRestarts else {
+            stagingManager.cleanOrphanedStagingFiles(keeping: [])
+            return
+        }
+
+        if let data = try? Data(contentsOf: persistenceURL),
+           let decoded = try? FileShelfStore.decodeJSON(data)
+        {
+            store = decoded
+            let expiredPlan = store.pruneExpired(now: Date())
+            let missingPlan = store.pruneMissingFiles { url in
+                FileManager.default.fileExists(atPath: url.path)
+            }
+            stagingManager.deleteManagedTemporaryFiles(
+                expiredPlan.managedTemporaryURLsToDelete + missingPlan.managedTemporaryURLsToDelete
+            )
+        }
+
+        let activeManagedURLs = Set(
+            store.items
+                .filter(\.isManagedTemporaryFile)
+                .map(\.fileURL)
+        )
+        stagingManager.cleanOrphanedStagingFiles(keeping: activeManagedURLs)
+        persistItemsToDisk()
+        items = store.items
+        displayEntries = store.displayEntries
+        windowController.update(entries: displayEntries, allItems: items)
+    }
+
+    private func persistItemsToDisk() {
+        guard configuration.persistAcrossRestarts else { return }
+        let directory = persistenceURL.deletingLastPathComponent()
+        if !FileManager.default.fileExists(atPath: directory.path) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        if let data = try? store.encodeJSON() {
+            try? data.write(to: persistenceURL, options: .atomic)
+        }
+    }
+
+    private func persistConfiguration() {
+        if let data = try? JSONEncoder().encode(configuration) {
+            defaults.set(data, forKey: Self.configStorageKey)
+        }
+    }
+
+    private static func loadConfiguration(from defaults: UserDefaults) -> FileShelfConfiguration {
+        guard let data = defaults.data(forKey: Self.configStorageKey),
+              let decoded = try? JSONDecoder().decode(FileShelfConfiguration.self, from: data)
+        else {
+            return FileShelfConfiguration()
+        }
+        return decoded
+    }
+}

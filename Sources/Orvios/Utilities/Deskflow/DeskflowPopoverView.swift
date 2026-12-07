@@ -1,0 +1,427 @@
+import OrviosCore
+import SwiftUI
+
+public struct DeskflowPopoverView: View {
+    @Bindable var utility: DeskflowUtility
+    let openSettings: () -> Void
+
+    public init(utility: DeskflowUtility, openSettings: @escaping () -> Void) {
+        self.utility = utility
+        self.openSettings = openSettings
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerRow
+
+            if !utility.isInstalled {
+                notInstalledBanner
+            } else {
+                statusCard
+
+                quickActionsSection
+
+                pairingRow
+
+                if let message = utility.lastActionMessage {
+                    Text(message)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                menuBarTipCard
+            }
+
+            Divider()
+                .opacity(0.6)
+
+            footerRow
+        }
+        .padding(14)
+        .frame(width: 288)
+        .onAppear {
+            utility.refreshStatus()
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerRow: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(iconTint.opacity(0.16))
+                    .frame(width: 30, height: 30)
+                Image(systemName: utility.descriptor.symbolName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(iconTint)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(utility.descriptor.name)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(utility.statusLine)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Toggle("", isOn: $utility.isEnabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+    }
+
+    // MARK: - Not Installed
+
+    private var notInstalledBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down.app.fill")
+                    .foregroundStyle(.blue)
+                    .font(.system(size: 12))
+                Text("Deskflow Not Installed")
+                    .font(.system(size: 11.5, weight: .semibold))
+            }
+
+            Text("Install Deskflow to share your keyboard and mouse across machines, then recheck.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                Button("Download Deskflow…") {
+                    utility.openDownloadPage()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("Recheck") {
+                    utility.refreshStatus()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.blue.opacity(0.10))
+        )
+    }
+
+    // MARK: - Status Card
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(utility.isSharingActive ? Color.green : Color.secondary.opacity(0.45))
+                    .frame(width: 7, height: 7)
+
+                Text(utility.snapshot.runState.displayName)
+                    .font(.system(size: 12, weight: .semibold))
+
+                Spacer(minLength: 4)
+
+                Text(utility.effectiveRole.displayName)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(roleBadgeTint)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule()
+                            .fill(roleBadgeTint.opacity(0.14))
+                    )
+            }
+
+            HStack(spacing: 10) {
+                Label("Port \(utility.snapshot.settings.port)", systemImage: "network")
+                    .font(.system(size: 10.5))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+
+                Label(
+                    utility.snapshot.settings.tlsStatusLabel,
+                    systemImage: utility.snapshot.settings.tlsEnabled == false ? "lock.open" : "lock.fill"
+                )
+                .font(.system(size: 10.5))
+                .foregroundStyle(utility.snapshot.settings.tlsEnabled == false ? Color.orange : Color.secondary)
+
+                Spacer(minLength: 0)
+            }
+
+            roleDetailsView
+
+            if utility.snapshot.preferencesAccess == .permissionDenied {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text("macOS restricted reading Deskflow's local preferences. Set overrides in Settings if needed.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(utility.isSharingActive ? Color.green.opacity(0.09) : Color.primary.opacity(0.05))
+        )
+    }
+
+    @ViewBuilder
+    private var roleDetailsView: some View {
+        switch utility.effectiveRole {
+        case .client:
+            HStack(spacing: 5) {
+                Text("Server:")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(utility.effectiveServerAddress ?? "Not configured")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(utility.effectiveServerAddress != nil ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+        case .server:
+            let layout = utility.snapshot.settings.layout
+            if !layout.screens.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Screens: \(layout.screens.joined(separator: ", "))")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+
+                    if !layout.links.isEmpty {
+                        ForEach(Array(layout.links.prefix(3)), id: \.self) { link in
+                            Text(link.summary)
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        if layout.links.count > 3 {
+                            Text("+\(layout.links.count - 3) more links")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            } else {
+                Text("No screen layout detected in Deskflow.conf yet.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+        case .unconfigured:
+            Text("Open Deskflow to configure Server or Client mode, or set an override in Settings.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: - Quick Controls
+
+    private var quickActionsSection: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    utility.toggleSharing()
+                } label: {
+                    Label(primaryActionTitle, systemImage: utility.isSharingActive ? "stop.fill" : "play.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(utility.isSharingActive ? Color.orange : Color.accentColor)
+                .controlSize(.regular)
+                .disabled(!utility.isEnabled || utility.isBusy)
+
+                Button {
+                    utility.restartSharing()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .disabled(!utility.isEnabled || utility.isBusy || !utility.isSharingActive)
+                .help("Restart Deskflow")
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    utility.openDeskflow()
+                } label: {
+                    Label("Open Deskflow", systemImage: "macwindow")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    utility.copyPairingAddress()
+                } label: {
+                    Label(
+                        utility.copiedPairingFeedback != nil ? "Copied" : "Copy IP / Host",
+                        systemImage: utility.copiedPairingFeedback != nil ? "checkmark" : "doc.on.doc"
+                    )
+                    .font(.system(size: 11.5, weight: .medium))
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(utility.snapshot.networkInfo.preferredPairingTarget == nil)
+            }
+        }
+    }
+
+    // MARK: - Pairing Info
+
+    private var pairingRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "desktopcomputer")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+            if let feedback = utility.copiedPairingFeedback {
+                Text(feedback)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+            } else {
+                Text(utility.snapshot.networkInfo.pairingSummary)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(Color.primary.opacity(0.04))
+        )
+    }
+
+    // MARK: - Clean Menu Bar Tip
+
+    private var menuBarTipCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "menubar.arrow.up.rectangle")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.blue)
+                Text("Keep Your Menu Bar Clean")
+                    .font(.system(size: 11, weight: .semibold))
+            }
+
+            Text("Hide Deskflow's own menu bar icon with Menu Bar Hider, or switch to Headless deskflow-core mode in Settings to avoid its icon completely.")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button("Configure Menu Bar Hider") {
+                if utility.onOpenMenuBarHiderSettings != nil {
+                    utility.openMenuBarHiderSettings()
+                } else {
+                    openSettings()
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+    }
+
+    // MARK: - Footer
+
+    private var footerRow: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if utility.hotkeyRegistrationFailed {
+                Text("Toggle shortcut is already in use by another app.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                if let shortcut = utility.configuration.toggleShortcut {
+                    Text(shortcut.displayString)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.primary.opacity(0.06))
+                        )
+                } else {
+                    Text(utility.configuration.launchMode == .headlessCore ? "Headless mode" : "App mode")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button("More Settings…") {
+                    openSettings()
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11.5, weight: .medium))
+            }
+        }
+    }
+
+    // MARK: - Styling Helpers
+
+    private var primaryActionTitle: String {
+        if utility.isBusy {
+            return utility.isSharingActive ? "Stopping…" : "Starting…"
+        }
+        return utility.isSharingActive ? "Stop Sharing" : "Start Sharing"
+    }
+
+    private var iconTint: Color {
+        switch utility.healthState {
+        case .active:
+            return utility.isSharingActive ? .green : .accentColor
+        case .needsPermission, .error:
+            return .orange
+        case .disabled:
+            return .secondary
+        }
+    }
+
+    private var roleBadgeTint: Color {
+        switch utility.effectiveRole {
+        case .server:
+            return .blue
+        case .client:
+            return .purple
+        case .unconfigured:
+            return .secondary
+        }
+    }
+}

@@ -244,6 +244,38 @@ public final class BoringNotchBridge {
             if menuBarHider.isEnabled {
                 directActionLabel = menuBarHider.revealState.isExpanded ? "Hide" : "Show"
             }
+        } else if let telemetry = utility as? SystemTelemetryUtility {
+            statusText = telemetry.statusLine
+            badgeText = telemetry.menuBarTitle
+        } else if let keyRemaps = utility as? KeyRemapsUtility {
+            statusText = keyRemaps.statusLine
+            badgeText = keyRemaps.menuBarTitle
+        } else if let fileShelf = utility as? FileShelfUtility {
+            statusText = fileShelf.statusLine
+            badgeText = fileShelf.menuBarTitle
+            if fileShelf.isEnabled {
+                directActionLabel = fileShelf.isShelfVisible ? "Hide" : "Show"
+            }
+        } else if let keyboardLock = utility as? KeyboardLockUtility {
+            statusText = keyboardLock.statusLine
+            badgeText = keyboardLock.menuBarTitle
+            if keyboardLock.isEnabled {
+                directActionLabel = keyboardLock.isLocked ? "Unlock" : "Lock"
+            }
+        } else if let fotMob = utility as? FotMobUtility {
+            statusText = fotMob.statusLine
+            badgeText = fotMob.menuBarTitle
+            isBusy = fotMob.isLoading
+            if fotMob.isEnabled && fotMob.configuration.selectedTeamID != nil {
+                directActionLabel = "Refresh"
+            }
+        } else if let deskflow = utility as? DeskflowUtility {
+            statusText = deskflow.statusLine
+            badgeText = deskflow.menuBarTitle
+            isBusy = deskflow.isBusy
+            if deskflow.isEnabled {
+                directActionLabel = deskflow.isSharingActive ? "Stop" : "Start"
+            }
         } else if utility.prefersDirectTileAction && utility.isEnabled {
             directActionLabel = "Open"
         }
@@ -480,6 +512,8 @@ public final class BoringNotchBridge {
                 screenCapture.triggerRegionOCR()
             } else if let menuBarHider = utility as? MenuBarHiderUtility {
                 menuBarHider.toggleHiddenIcons()
+            } else if let fotMob = utility as? FotMobUtility {
+                fotMob.refreshNow()
             } else {
                 utility.performDirectAction()
             }

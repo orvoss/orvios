@@ -94,6 +94,45 @@ Collapses third-party menu bar icons behind a draggable divider to keep your men
 - **Auto-rehide & click-away dismissal:** Automatically re-hides expanded icons after a configurable delay (`2`–`60s`) or when clicking outside the menu bar.
 - **Optional notch floating bar:** Optionally displays a translucent preview bar below the menu bar on notched MacBooks when Screen Recording permission is granted, while leaving `orvios`'s own icons untouched.
 
+### Power & Telemetry
+Displays live hardware and battery metrics inside an `orvios` popover tile and optionally in the menu bar when pinned.
+
+- **Battery & power telemetry:** Live charge/discharge wattage, AC adapter wattage, battery temperature (`°C`/`°F`), cycle count, health percentage, and time remaining alongside **Charge Limit**.
+- **System metrics:** Live CPU load, memory usage and macOS memory pressure level, and network upload/download throughput with rolling sparklines.
+- **Low-energy sampling:** Automatically pauses high-frequency polling whenever the popover is closed and the utility is not pinned to the menu bar.
+
+### Key Remaps
+Lightweight macOS key remappings (Karabiner-lite) without a DriverKit system extension or background daemon.
+
+- **One-click presets:** Caps Lock → Escape or Control, Caps Lock → Hyper Key (`⌃⌥⇧⌘`) with optional tap-for-Escape / hold-for-Hyper, Fn/Globe ↔ Control swap, and Right Command / Right Option quick remaps.
+- **Custom HID mappings & keyboard targeting:** Map any standard HID usage key to another and scope remaps to all keyboards, built-in only, or external keyboards only.
+- **Clean restore:** Snapshots and automatically restores original macOS `UserKeyMapping` tables whenever disabled, reset, or quit.
+
+### File Shelf
+A lightweight floating staging space for holding files, folders, images, URLs, and text snippets across windows, apps, and macOS Spaces.
+
+- **Zero-friction triggers:** Reveal automatically on drag (screen-edge hover, shake-to-reveal, or modifier-hold), via global hotkey (`⌥⌘F` by default), or from the menu bar strip.
+- **Native drag-and-drop & Quick Actions:** Accepts local file references without duplicating files, materializes promised files and snippets into managed temporary storage, and supports dragging out individual items or stacks, Quick Look preview, copy, Share Sheet, and Reveal in Finder.
+- **Smart lifecycle:** Configurable auto-remove after drag-out, auto-hide when empty, expiration timers, persistence across restarts, and automatic temporary-file cleanup.
+
+### Keyboard Clean Lock
+Temporarily blocks all keyboard and media/function key input so you can clean your keyboard without triggering stray shortcuts.
+
+- **Complete key suppression:** Self-healing `CGEventTap` swallows `keyDown`, `keyUp`, `flagsChanged`, and media/brightness/volume (`NX_SYSDEFINED`) keys while keeping the mouse active.
+- **Floating HUD & failsafes:** Displays an unmistakable floating **Unlock Keyboard** HUD with optional auto-unlock countdown timer and automatic unlock on sleep, screen lock, or quit, plus optional built-in keyboard targeting.
+
+### FotMob
+Tracks a chosen football/soccer team's live match or latest completed result alongside their next scheduled fixture.
+
+- **Team search & live scores:** Search teams by name or paste a FotMob team ID/URL, view live score and match clock or last completed result with W/D/L badge, and see the next fixture in your local timezone with a live countdown.
+- **Adaptive refresh & offline cache:** Polls every 30–60s during live matches, backs off between fixtures, caches the latest snapshot across restarts, opens matches/teams directly on FotMob, and supports compact pinned menu bar scores.
+
+### Deskflow
+Monitors and controls an existing **Deskflow** installation (keyboard & mouse sharing) directly from `orvios`.
+
+- **Role & status readout:** Detects `/Applications/Deskflow.app` and `deskflow-core`, parses `org.deskflow.deskflow.plist` and `Deskflow.conf` to display Server/Client role, screen layout or server address, port, and TLS status.
+- **Quick controls & clean menu bar:** One-click Start / Stop / Restart (GUI app or headless `deskflow-core` mode), copy local hostname/IP for pairing, global toggle shortcut, `BoringNotchBridge` HUD events, and direct integration with **Menu Bar Hider**.
+
 ## Updating
 
 **orvios** checks the rolling `latest` GitHub Release automatically and can update itself directly from the menu bar:
