@@ -79,19 +79,27 @@ public struct ForceClickPopoverView: View {
                 }
                 Text(
                     utility.permissionManager.didUpdateSinceLastTrust
-                        ? "After updating an ad-hoc build, toggle orvios off and back on in Accessibility settings to restore access."
-                        : "Allow orvios in Accessibility settings so it can turn Force Clicks into middle clicks."
+                        ? "macOS kept a stale Accessibility entry from the previous build. Click below to clear it and re-enable orvios."
+                        : "Allow orvios in Accessibility settings so it can turn Force Clicks into middle clicks. If it already looks enabled, use Reset Entry."
                 )
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(spacing: 8) {
-                    Button("Grant Access") {
+                HStack(spacing: 6) {
+                    Button(utility.permissionManager.didUpdateSinceLastTrust ? "Reset & Grant" : "Grant Access") {
                         utility.requestAccessibilityPermission()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+
+                    if !utility.permissionManager.didUpdateSinceLastTrust {
+                        Button("Reset Entry") {
+                            utility.resetAndRequestAccessibilityPermission()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
 
                     Button("Check") {
                         utility.refreshPermissions()

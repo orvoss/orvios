@@ -42,6 +42,7 @@ public final class BatteryLimitUtility: OrviosUtility {
     public private(set) var helperNeedsUpdate: Bool = false
     public private(set) var isBusyWithHelper: Bool = false
     public private(set) var activeStrategy: String?
+    public private(set) var enforcesHardwareTarget: Bool = false
     public private(set) var isFirmwareBlocked: Bool = false
     public private(set) var lastErrorMessage: String?
     public private(set) var hotkeyRegistrationFailed: Bool = false
@@ -66,6 +67,18 @@ public final class BatteryLimitUtility: OrviosUtility {
     public var isEnabled: Bool {
         get { configuration.isEnabled }
         set { configuration.isEnabled = newValue }
+    }
+
+    public var isUsingNativePowerUI: Bool {
+        activeStrategy == "PowerUI"
+    }
+
+    public var backendDisplayName: String? {
+        guard let activeStrategy else { return nil }
+        if activeStrategy == "PowerUI" {
+            return "macOS PowerUI"
+        }
+        return activeStrategy
     }
 
     public var healthState: UtilityHealthState {
@@ -320,6 +333,8 @@ public final class BatteryLimitUtility: OrviosUtility {
                 let result = try await self.helper.probeHardware()
                 guard !Task.isCancelled else { return }
                 self.activeStrategy = result.strategy
+                self.enforcesHardwareTarget = result.enforcesHardwareTarget
+                    ?? (result.strategy == "PowerUI" || result.strategy == "BCLM")
                 self.isFirmwareBlocked = false
                 self.lastErrorMessage = nil
             } catch BatteryHelperError.commandFailed(let message, let code) {
@@ -343,12 +358,15 @@ public final class BatteryLimitUtility: OrviosUtility {
                 let status = try await self.helper.readStatus()
                 guard !Task.isCancelled else { return }
                 self.activeStrategy = status.strategy
+                self.enforcesHardwareTarget = status.enforcesHardwareTarget
+                    ?? (status.strategy == "PowerUI" || status.strategy == "BCLM")
                 self.hasSyncedHardwareStatus = true
                 self.isFirmwareBlocked = false
                 self.lastErrorMessage = nil
+                let isInhibited = status.inhibited ?? false
                 self.stateMachine.syncHardwareState(
-                    isInhibited: status.inhibited ?? false,
-                    appliedLimitPercent: (status.inhibited ?? false) ? self.configuration.limitPercent : nil
+                    isInhibited: isInhibited,
+                    appliedLimitPercent: isInhibited ? (status.activeLimitPercent ?? self.configuration.limitPercent) : nil
                 )
                 self.isHardwareInhibited = self.stateMachine.isHardwareInhibited
             } catch BatteryHelperError.commandFailed(let message, let code) {
@@ -383,7 +401,12 @@ public final class BatteryLimitUtility: OrviosUtility {
 
     private func evaluateAndApplyHardwareAction() async {
         // Compute desired phase and hardware action.
-        let action = stateMachine.evaluate(snapshot: snapshot, configuration: configuration)
+        let mode: ChargeEnforcementMode = enforcesHardwareTarget ? .hardwareTarget : .softwareInhibit
+        let action = stateMachine.evaluate(
+            snapshot: snapshot,
+            configuration: configuration,
+            enforcementMode: mode
+        )
         phase = stateMachine.phase
         isTopUpActive = stateMachine.isTopUpActive
         isHardwareInhibited = stateMachine.isHardwareInhibited
@@ -414,12 +437,17 @@ public final class BatteryLimitUtility: OrviosUtility {
 
             guard !Task.isCancelled else { return }
             activeStrategy = result.strategy ?? activeStrategy
+            if let enforces = result.enforcesHardwareTarget {
+                enforcesHardwareTarget = enforces
+            } else if let strategy = result.strategy {
+                enforcesHardwareTarget = (strategy == "PowerUI" || strategy == "BCLM")
+            }
             isFirmwareBlocked = false
             lastErrorMessage = nil
             if let actualInhibited = result.inhibited {
                 stateMachine.syncHardwareState(
                     isInhibited: actualInhibited,
-                    appliedLimitPercent: actualInhibited ? configuration.limitPercent : nil
+                    appliedLimitPercent: actualInhibited ? (result.activeLimitPercent ?? configuration.limitPercent) : nil
                 )
                 isHardwareInhibited = actualInhibited
             }

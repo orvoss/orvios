@@ -175,11 +175,11 @@ public struct BatteryLimitSettingsView: View {
                         }
                     }
 
-                    if let strategy = utility.activeStrategy {
+                    if let backend = utility.backendDisplayName {
                         HStack {
-                            Text("SMC Charge Key")
+                            Text("Charge Control Backend")
                             Spacer()
-                            Text(strategy)
+                            Text(backend)
                                 .font(.system(.body, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }

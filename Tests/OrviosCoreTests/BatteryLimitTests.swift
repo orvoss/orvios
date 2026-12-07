@@ -197,5 +197,58 @@ final class BatteryLimitTests: XCTestCase {
         // payload bytes at offset 48
         XCTAssertEqual(writePacket.payloadBytes(count: 4), [0x01, 0x00, 0x00, 0x00])
         XCTAssertEqual(Array(writePacket.buffer[48..<52]), [0x01, 0x00, 0x00, 0x00])
+
+        guard let typedPacket = SMCPacket.makeWriteRequest(
+            key: "CHTE",
+            bytes: [0x01, 0x00, 0x00, 0x00],
+            dataType: SMCPacket.fourCC("ui32") ?? 0
+        ) else {
+            return XCTFail("Expected valid typed write packet")
+        }
+        XCTAssertEqual(typedPacket.dataType, SMCPacket.fourCC("ui32"))
+    }
+
+    func testHardwareTargetModeProgramsLimitContinuouslyAndUpdatesOnChange() {
+        var machine = BatteryLimitStateMachine()
+        var config = BatteryLimitConfiguration(isEnabled: true, limitPercent: 80)
+
+        // Even while on battery at 100%, hardware-target mode (e.g. PowerUI) programs the 80% target.
+        let initial = machine.evaluate(
+            snapshot: BatterySnapshot(hasBattery: true, levelPercent: 100, isPluggedIn: false, isCharging: false),
+            configuration: config,
+            enforcementMode: .hardwareTarget
+        )
+        XCTAssertEqual(initial, .inhibitCharging(limitPercent: 80))
+        XCTAssertEqual(machine.phase, .onBattery)
+        XCTAssertTrue(machine.isHardwareInhibited)
+
+        // Plugged in below target: still keeps the 80% ceiling programmed without re-writing.
+        let belowTarget = machine.evaluate(
+            snapshot: BatterySnapshot(hasBattery: true, levelPercent: 65, isPluggedIn: true, isCharging: true),
+            configuration: config,
+            enforcementMode: .hardwareTarget
+        )
+        XCTAssertEqual(belowTarget, .noChange)
+        XCTAssertEqual(machine.phase, .chargingToLimit)
+
+        // Lowering limit to 70% pushes the new target immediately.
+        config.limitPercent = 70
+        let lowered = machine.evaluate(
+            snapshot: BatterySnapshot(hasBattery: true, levelPercent: 65, isPluggedIn: true, isCharging: true),
+            configuration: config,
+            enforcementMode: .hardwareTarget
+        )
+        XCTAssertEqual(lowered, .inhibitCharging(limitPercent: 70))
+
+        // Top Up releases the native limit; disabling also releases cleanly.
+        machine.setTopUpActive(true)
+        let topUp = machine.evaluate(
+            snapshot: BatterySnapshot(hasBattery: true, levelPercent: 65, isPluggedIn: true, isCharging: true),
+            configuration: config,
+            enforcementMode: .hardwareTarget
+        )
+        XCTAssertEqual(topUp, .allowCharging)
+        XCTAssertEqual(machine.phase, .topUpOverride)
+        XCTAssertFalse(machine.isHardwareInhibited)
     }
 }

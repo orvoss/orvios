@@ -34,6 +34,16 @@ public enum ChargeHardwareAction: Equatable, Sendable {
     case allowCharging
 }
 
+/// How the active backend enforces charge limits.
+public enum ChargeEnforcementMode: Equatable, Sendable {
+    /// Binary charge-inhibit switch (`CHTE`, `CH0B`/`CH0C`): toggled on only once battery reaches `limitPercent`
+    /// and released with software hysteresis at `resumeThresholdPercent`.
+    case softwareInhibit
+    /// Firmware/OS target ceiling (`PowerUI`, `BCLM`): keeps the target percentage programmed continuously
+    /// while enabled so macOS/firmware enforces the limit even below the target and across sleep.
+    case hardwareTarget
+}
+
 /// High-level state of the Charge Limit controller for UI presentation.
 public enum BatteryLimitPhase: Equatable, Sendable {
     case unavailable
@@ -70,7 +80,8 @@ public struct BatteryLimitStateMachine: Sendable {
 
     public mutating func evaluate(
         snapshot: BatterySnapshot,
-        configuration: BatteryLimitConfiguration
+        configuration: BatteryLimitConfiguration,
+        enforcementMode: ChargeEnforcementMode = .softwareInhibit
     ) -> ChargeHardwareAction {
         guard snapshot.hasBattery else {
             isTopUpActive = false
@@ -113,6 +124,23 @@ public struct BatteryLimitStateMachine: Sendable {
                 isHardwareInhibited = false
                 lastAppliedLimitPercent = nil
                 return .allowCharging
+            }
+            return .noChange
+        }
+
+        if enforcementMode == .hardwareTarget {
+            if !snapshot.isPluggedIn {
+                phase = .onBattery
+            } else if snapshot.levelPercent >= limit {
+                phase = .holdingAtLimit
+            } else {
+                phase = .chargingToLimit
+            }
+
+            if !isHardwareInhibited || lastAppliedLimitPercent != limit {
+                isHardwareInhibited = true
+                lastAppliedLimitPercent = limit
+                return .inhibitCharging(limitPercent: limit)
             }
             return .noChange
         }

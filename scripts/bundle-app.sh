@@ -60,17 +60,22 @@ swift "${ROOT_DIR}/scripts/generate-icon.swift" "${APP_BUNDLE}/Contents/Resource
 if [[ -n "${ORVIOS_CODESIGN_IDENTITY:-}" ]]; then
   echo "==> Signing ${APP_BUNDLE} with identity '${ORVIOS_CODESIGN_IDENTITY}'..."
   SIGN_ARGS=(--force --sign "${ORVIOS_CODESIGN_IDENTITY}")
+  if [[ -n "${ORVIOS_CODESIGN_KEYCHAIN:-}" ]]; then
+    SIGN_ARGS+=(--keychain "${ORVIOS_CODESIGN_KEYCHAIN}")
+  fi
   if [[ "${ORVIOS_CODESIGN_IDENTITY}" == "Developer ID Application:"* || "${ORVIOS_CODESIGN_HARDENED:-0}" == "1" ]]; then
     SIGN_ARGS+=(--options runtime --timestamp)
   fi
   codesign "${SIGN_ARGS[@]}" "${APP_BUNDLE}/Contents/Helpers/orvios-smc"
-  codesign "${SIGN_ARGS[@]}" --deep "$APP_BUNDLE"
+  codesign "${SIGN_ARGS[@]}" "$APP_BUNDLE"
 else
   echo "==> Ad-hoc signing ${APP_BUNDLE}..."
   codesign --force --sign - "${APP_BUNDLE}/Contents/Helpers/orvios-smc"
-  codesign --force --deep --sign - "$APP_BUNDLE"
+  codesign --force --sign - "$APP_BUNDLE"
 fi
 codesign --verify --deep --strict "$APP_BUNDLE"
+echo "==> Designated requirement:"
+codesign -d -r- "$APP_BUNDLE" 2>&1 || true
 
 echo "==> Verifying binary architectures..."
 lipo -info "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"

@@ -118,7 +118,7 @@ public struct BatteryLimitPopoverView: View {
                     Text(utility.helperNeedsUpdate ? "Update Battery Helper" : "One-Time Setup Required")
                         .font(.system(size: 11.5, weight: .semibold))
                 }
-                Text("Install the small root-owned SMC helper so orvios can pause charging at \(utility.configuration.limitPercent)% without asking for your password again.")
+                Text("Install the small root-owned battery helper so orvios can enforce your \(utility.configuration.limitPercent)% limit without asking for your password again.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -291,7 +291,7 @@ public struct BatteryLimitPopoverView: View {
 
     private var footerRow: some View {
         HStack {
-            Text("Resumes at \(utility.configuration.resumeThresholdPercent)%")
+            Text(utility.enforcesHardwareTarget ? "Firmware-enforced limit" : "Resumes at \(utility.configuration.resumeThresholdPercent)%")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 

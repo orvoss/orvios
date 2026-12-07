@@ -114,6 +114,11 @@ public final class ForceClickUtility: OrviosUtility {
         reconcileTapLifecycle()
     }
 
+    public func resetAndRequestAccessibilityPermission() {
+        permissionManager.resetAndRequestPermission()
+        reconcileTapLifecycle()
+    }
+
     public func addExcludedBundle(_ bundleIdentifier: String) {
         var updated = configuration
         updated.addExcludedBundle(bundleIdentifier)

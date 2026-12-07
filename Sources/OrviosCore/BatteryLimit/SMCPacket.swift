@@ -131,13 +131,14 @@ public struct SMCPacket: Equatable, Sendable {
         return packet
     }
 
-    public static func makeWriteRequest(key: String, bytes: [UInt8]) -> SMCPacket? {
+    public static func makeWriteRequest(key: String, bytes: [UInt8], dataType: UInt32 = 0) -> SMCPacket? {
         guard let code = fourCC(key), !bytes.isEmpty, bytes.count <= Self.maxPayloadLength else {
             return nil
         }
         var packet = SMCPacket()
         packet.key = code
         packet.dataSize = UInt32(bytes.count)
+        packet.dataType = dataType
         packet.data8 = Selector.writeKey.rawValue
         packet.setPayloadBytes(bytes)
         return packet

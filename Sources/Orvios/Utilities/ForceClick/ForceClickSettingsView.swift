@@ -49,11 +49,21 @@ public struct ForceClickSettingsView: View {
                 Spacer()
 
                 if !utility.permissionManager.isTrusted {
-                    Button("Grant Access") {
-                        utility.requestAccessibilityPermission()
+                    HStack(spacing: 6) {
+                        Button(utility.permissionManager.didUpdateSinceLastTrust ? "Reset & Grant" : "Grant Access") {
+                            utility.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        if !utility.permissionManager.didUpdateSinceLastTrust {
+                            Button("Reset Entry") {
+                                utility.resetAndRequestAccessibilityPermission()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 } else {
                     Text("Granted")
                         .font(.caption)
@@ -91,9 +101,9 @@ public struct ForceClickSettingsView: View {
             return "Granted — orvios can translate trackpad Force Clicks."
         }
         if utility.permissionManager.didUpdateSinceLastTrust {
-            return "After updating an ad-hoc build, toggle orvios off and back on in Accessibility settings."
+            return "macOS kept a stale Accessibility entry from the previous build. Click Reset & Grant to clear it and re-enable orvios."
         }
-        return "Required to detect Force Clicks and send middle clicks."
+        return "Required to detect Force Clicks and send middle clicks. If already toggled on in Settings, click Reset Entry."
     }
 
     private var behaviorSection: some View {

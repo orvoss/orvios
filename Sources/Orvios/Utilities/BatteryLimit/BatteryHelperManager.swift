@@ -7,6 +7,8 @@ public struct SMCHelperResult: Decodable, Sendable {
     public let helperVersion: Int?
     public let strategy: String?
     public let inhibited: Bool?
+    public let activeLimitPercent: Int?
+    public let enforcesHardwareTarget: Bool?
     public let error: String?
     public let errorCode: String?
 }
@@ -40,7 +42,7 @@ public enum BatteryHelperError: LocalizedError, Sendable {
 /// alongside a narrow `visudo`-validated `/etc/sudoers.d/orvios-smc` rule that permits only the
 /// whitelisted battery charge-control flags without repeated password prompts.
 public final class BatteryHelperManager: Sendable {
-    public static let expectedHelperVersion = 1
+    public static let expectedHelperVersion = 2
     public static let installedHelperPath = "/usr/local/libexec/orvios-smc"
     public static let sudoersPath = "/etc/sudoers.d/orvios-smc"
 

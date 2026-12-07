@@ -71,6 +71,28 @@ public final class AccessibilityPermissionManager {
     }
 
     public func requestPermissionPrompt() {
+        if didUpdateSinceLastTrust {
+            resetAndRequestPermission()
+            return
+        }
+
+        let trusted = Self.checkSystemTrust(prompt: true)
+        if trusted != isTrusted {
+            isTrusted = trusted
+            onTrustChanged?(trusted)
+        }
+        if !trusted {
+            openAccessibilitySettings()
+            startPollingIfNeeded(resetBackoff: true)
+        }
+    }
+
+    /// Clears any stale macOS TCC Accessibility entry for this bundle (common after ad-hoc updates
+    /// where System Settings still displays the toggle as enabled for an old binary signature),
+    /// then re-prompts macOS so the current build can be granted cleanly.
+    public func resetAndRequestPermission() {
+        Self.resetAccessibilityTCEntry()
+
         let trusted = Self.checkSystemTrust(prompt: true)
         if trusted != isTrusted {
             isTrusted = trusted
@@ -180,6 +202,26 @@ public final class AccessibilityPermissionManager {
         let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         let options = [promptKey: prompt] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
+    }
+
+    /// Runs `tccutil reset Accessibility <bundleID>` (no sudo needed) to remove a stale TCC record
+    /// whose code signature no longer matches the running app bundle.
+    private static func resetAccessibilityTCEntry() {
+        guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else {
+            return
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        process.arguments = ["reset", "Accessibility", bundleID]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            // Best-effort reset; continue to system prompt regardless.
+        }
     }
 
     /// Reads the macOS Trackpad "Force Click and haptic feedback" preference if present.
