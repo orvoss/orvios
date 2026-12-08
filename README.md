@@ -132,6 +132,7 @@ Monitors and controls an existing **Deskflow** installation (keyboard & mouse sh
 
 - **Role & status readout:** Detects `/Applications/Deskflow.app` and `deskflow-core`, parses `org.deskflow.deskflow.plist` and `Deskflow.conf` to display Server/Client role, screen layout or server address, port, and TLS status.
 - **Quick controls & clean menu bar:** One-click Start / Stop / Restart (GUI app or headless `deskflow-core` mode), copy local hostname/IP for pairing, global toggle shortcut, `BoringNotchBridge` HUD events, and direct integration with **Menu Bar Hider**.
+- **Trusted Wi-Fi auto-connect:** Event-driven (`CoreWLAN` + `NWPathMonitor` + wake notifications, zero polling) auto-start when joining configured Wi-Fi SSIDs (e.g., home network) and automatic quit after a configurable grace period off those networks (default 5 minutes), while respecting manual Start/Stop overrides.
 
 ## Updating
 

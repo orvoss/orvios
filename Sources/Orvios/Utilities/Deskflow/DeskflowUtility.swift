@@ -44,6 +44,13 @@ public final class DeskflowUtility: OrviosUtility {
                 bridge.terminateManagedCoreSynchronously()
                 refreshStatus()
             }
+            if configuration.isEnabled != oldValue.isEnabled
+                || configuration.autoConnectEnabled != oldValue.autoConnectEnabled
+                || configuration.trustedWiFiSSIDs != oldValue.trustedWiFiSSIDs
+                || configuration.disconnectGracePeriodMinutes != oldValue.disconnectGracePeriodMinutes {
+                reconcileAutoConnectMonitoring()
+                evaluateAutoConnect()
+            }
             onStateChange?()
         }
     }
@@ -53,6 +60,9 @@ public final class DeskflowUtility: OrviosUtility {
     public private(set) var hotkeyRegistrationFailed: Bool = false
     public private(set) var lastActionMessage: String?
     public private(set) var copiedPairingFeedback: String?
+    public private(set) var autoConnectStatus: DeskflowAutoConnectStatus = .disabled
+    public private(set) var currentWiFiObservation: DeskflowWiFiObservation = .permissionRequired
+    public private(set) var locationAuthorization: DeskflowLocationAuthorization = .notDetermined
 
     @ObservationIgnored
     private let defaults: UserDefaults
@@ -61,7 +71,15 @@ public final class DeskflowUtility: OrviosUtility {
     @ObservationIgnored
     private let hotkeyManager = GlobalHotkeyManager()
     @ObservationIgnored
+    private let networkMonitor = DeskflowNetworkMonitor()
+    @ObservationIgnored
+    private var autoConnectStateMachine = DeskflowAutoConnectStateMachine()
+    @ObservationIgnored
     private var isStarted: Bool = false
+    @ObservationIgnored
+    private var hasCompletedInitialSnapshot: Bool = false
+    @ObservationIgnored
+    private var pendingAutoConnectReevaluation: Bool = false
 
     @ObservationIgnored
     private var refreshTask: Task<Void, Never>?
@@ -69,6 +87,10 @@ public final class DeskflowUtility: OrviosUtility {
     private var actionTask: Task<Void, Never>?
     @ObservationIgnored
     private var copyFeedbackTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var autoQuitDeadlineTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var scheduledQuitDeadline: Date?
     @ObservationIgnored
     private nonisolated(unsafe) var workspaceCenter: NotificationCenter?
     @ObservationIgnored
@@ -102,6 +124,18 @@ public final class DeskflowUtility: OrviosUtility {
             detected: snapshot.settings.screenName,
             fallback: snapshot.networkInfo.hostName
         )
+    }
+
+    public var currentWiFiSSID: String? {
+        currentWiFiObservation.ssid
+    }
+
+    public var isAutoConnectActive: Bool {
+        configuration.isEnabled && configuration.autoConnectEnabled
+    }
+
+    public func autoConnectStatusSummary(at date: Date = Date()) -> String {
+        DeskflowAutoConnectStateMachine.formatStatusSummary(status: autoConnectStatus, now: date)
     }
 
     public var healthState: UtilityHealthState {
@@ -150,9 +184,17 @@ public final class DeskflowUtility: OrviosUtility {
             }
             self.refreshStatus()
         }
+
+        self.networkMonitor.onObservationChanged = { [weak self] observation, authorization in
+            guard let self else { return }
+            self.currentWiFiObservation = observation
+            self.locationAuthorization = authorization
+            self.evaluateAutoConnect()
+        }
     }
 
     deinit {
+        autoQuitDeadlineTask?.cancel()
         if let workspaceCenter {
             for observer in workspaceObservers {
                 workspaceCenter.removeObserver(observer)
@@ -165,13 +207,18 @@ public final class DeskflowUtility: OrviosUtility {
         isStarted = true
         installWorkspaceObservers()
         reconcileHotkey()
+        reconcileAutoConnectMonitoring()
         refreshStatus()
     }
 
     public func stop() {
         isStarted = false
+        hasCompletedInitialSnapshot = false
+        pendingAutoConnectReevaluation = false
         removeWorkspaceObservers()
         hotkeyManager.unregister()
+        networkMonitor.stopMonitoring()
+        cancelAutoQuitDeadline()
 
         refreshTask?.cancel()
         refreshTask = nil
@@ -182,11 +229,15 @@ public final class DeskflowUtility: OrviosUtility {
 
         bridge.terminateManagedCoreSynchronously()
         isBusy = false
+        autoConnectStatus = .disabled
         onStateChange?()
     }
 
     public func refreshPermissions() {
         refreshStatus()
+        if configuration.autoConnectEnabled {
+            networkMonitor.refreshNow()
+        }
     }
 
     /// Refreshes installation, live app / `deskflow-core` process state, local settings, and
@@ -197,8 +248,15 @@ public final class DeskflowUtility: OrviosUtility {
             guard let self else { return }
             let latest = await self.bridge.refreshSnapshot()
             guard !Task.isCancelled else { return }
-            if latest != self.snapshot {
+            let changed = latest != self.snapshot
+            let wasInitial = !self.hasCompletedInitialSnapshot
+            self.hasCompletedInitialSnapshot = true
+            if changed {
                 self.snapshot = latest
+            }
+            if wasInitial || changed {
+                self.reconcileAutoConnectMonitoring()
+                self.evaluateAutoConnect()
                 self.onStateChange?()
             }
             self.refreshTask = nil
@@ -226,10 +284,17 @@ public final class DeskflowUtility: OrviosUtility {
             return
         }
 
+        autoConnectStateMachine.recordManualStart(
+            observation: currentWiFiObservation,
+            config: configuration
+        )
+        cancelAutoQuitDeadline()
+
         runAction { utility in
             let started = await utility.performStart()
             let updated = await utility.bridge.refreshSnapshot()
             utility.snapshot = updated
+            utility.evaluateAutoConnect(allowActions: false)
             if started {
                 utility.onSharingToggled?(true, utility.statusLine)
             }
@@ -239,6 +304,12 @@ public final class DeskflowUtility: OrviosUtility {
     public func stopSharing() {
         guard !isBusy else { return }
 
+        autoConnectStateMachine.recordManualStop(
+            observation: currentWiFiObservation,
+            config: configuration
+        )
+        cancelAutoQuitDeadline()
+
         runAction { utility in
             let wasRunning = utility.snapshot.isSharingActive
                 || utility.bridge.isAppRunning
@@ -246,6 +317,7 @@ public final class DeskflowUtility: OrviosUtility {
             await utility.performStop()
             let updated = await utility.bridge.refreshSnapshot()
             utility.snapshot = updated
+            utility.evaluateAutoConnect(allowActions: false)
             if wasRunning && !updated.isSharingActive {
                 utility.onSharingToggled?(false, utility.statusLine)
             }
@@ -263,11 +335,18 @@ public final class DeskflowUtility: OrviosUtility {
             return
         }
 
+        autoConnectStateMachine.recordManualStart(
+            observation: currentWiFiObservation,
+            config: configuration
+        )
+        cancelAutoQuitDeadline()
+
         runAction { utility in
             await utility.performStop()
             let started = await utility.performStart()
             let updated = await utility.bridge.refreshSnapshot()
             utility.snapshot = updated
+            utility.evaluateAutoConnect(allowActions: false)
             if started {
                 utility.onSharingToggled?(true, utility.statusLine)
             }
@@ -340,6 +419,37 @@ public final class DeskflowUtility: OrviosUtility {
         configuration = updated
     }
 
+    public func addTrustedWiFiSSID(_ ssid: String) {
+        var updated = configuration
+        updated.addTrustedWiFiSSID(ssid)
+        configuration = updated
+    }
+
+    public func removeTrustedWiFiSSID(_ ssid: String) {
+        var updated = configuration
+        updated.removeTrustedWiFiSSID(ssid)
+        configuration = updated
+    }
+
+    public func addCurrentWiFiNetwork() {
+        guard let ssid = currentWiFiSSID else { return }
+        addTrustedWiFiSSID(ssid)
+    }
+
+    public func requestLocationPermissionForAutoConnect() {
+        networkMonitor.requestLocationPermission()
+    }
+
+    public func openLocationSettings() {
+        networkMonitor.openLocationSettings()
+    }
+
+    public func refreshNetworkState() {
+        networkMonitor.refreshNow()
+        locationAuthorization = networkMonitor.locationAuthorization
+        currentWiFiObservation = networkMonitor.currentObservation
+    }
+
     // MARK: - Views
 
     public func makePopoverView(openSettings: @escaping () -> Void) -> AnyView {
@@ -369,7 +479,140 @@ public final class DeskflowUtility: OrviosUtility {
             self.isBusy = false
             self.actionTask = nil
             self.onStateChange?()
+            if self.pendingAutoConnectReevaluation {
+                self.pendingAutoConnectReevaluation = false
+                self.evaluateAutoConnect()
+            }
         }
+    }
+
+    // MARK: - Auto-Connect Coordination
+
+    private func reconcileAutoConnectMonitoring() {
+        guard isStarted, configuration.isEnabled, configuration.autoConnectEnabled, snapshot.isInstalled else {
+            networkMonitor.stopMonitoring()
+            cancelAutoQuitDeadline()
+            return
+        }
+        if !networkMonitor.isMonitoring {
+            networkMonitor.startMonitoring()
+        }
+        locationAuthorization = networkMonitor.locationAuthorization
+        currentWiFiObservation = networkMonitor.currentObservation
+    }
+
+    private func evaluateAutoConnect(allowActions: Bool = true) {
+        if !configuration.isEnabled || !configuration.autoConnectEnabled {
+            let evaluation = autoConnectStateMachine.evaluate(
+                now: Date(),
+                observation: currentWiFiObservation,
+                isSharingActive: snapshot.isSharingActive,
+                config: configuration
+            )
+            let statusChanged = evaluation.status != autoConnectStatus
+            autoConnectStatus = evaluation.status
+            cancelAutoQuitDeadline()
+            if statusChanged {
+                onStateChange?()
+            }
+            return
+        }
+
+        if allowActions {
+            guard hasCompletedInitialSnapshot else { return }
+            if isBusy {
+                pendingAutoConnectReevaluation = true
+                return
+            }
+        }
+
+        let evaluation = autoConnectStateMachine.evaluate(
+            now: Date(),
+            observation: currentWiFiObservation,
+            isSharingActive: snapshot.isSharingActive,
+            config: configuration
+        )
+
+        let statusChanged = evaluation.status != autoConnectStatus
+        autoConnectStatus = evaluation.status
+        reconcileAutoQuitDeadline(evaluation.nextDeadline)
+
+        if statusChanged {
+            onStateChange?()
+        }
+
+        guard allowActions, snapshot.isInstalled else {
+            return
+        }
+
+        switch evaluation.action {
+        case .none:
+            break
+        case .startSharing(let reasonSSID):
+            performAutoStart(reasonSSID: reasonSSID)
+        case .stopSharing:
+            performAutoStop()
+        }
+    }
+
+    private func performAutoStart(reasonSSID: String) {
+        runAction { utility in
+            let started = await utility.performStart()
+            let updated = await utility.bridge.refreshSnapshot()
+            utility.snapshot = updated
+            utility.evaluateAutoConnect(allowActions: false)
+            if started {
+                utility.onSharingToggled?(true, "Connected on \(reasonSSID)")
+            }
+        }
+    }
+
+    private func performAutoStop() {
+        runAction { utility in
+            let wasRunning = utility.snapshot.isSharingActive
+                || utility.bridge.isAppRunning
+                || utility.bridge.isManagedCoreRunning
+            await utility.performStop()
+            let updated = await utility.bridge.refreshSnapshot()
+            utility.snapshot = updated
+            utility.evaluateAutoConnect(allowActions: false)
+            if wasRunning && !updated.isSharingActive {
+                utility.onSharingToggled?(false, "Stopped (off trusted Wi-Fi)")
+            }
+        }
+    }
+
+    private func reconcileAutoQuitDeadline(_ deadline: Date?) {
+        guard let deadline else {
+            cancelAutoQuitDeadline()
+            return
+        }
+        if scheduledQuitDeadline == deadline, autoQuitDeadlineTask != nil {
+            return
+        }
+        cancelAutoQuitDeadline()
+        scheduledQuitDeadline = deadline
+
+        autoQuitDeadlineTask = Task { @MainActor [weak self] in
+            let delay = max(0.25, deadline.timeIntervalSinceNow)
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.scheduledQuitDeadline = nil
+            self.autoQuitDeadlineTask = nil
+
+            // Re-probe Wi-Fi right at the deadline so a missed OS event can never cause a false quit.
+            let freshObservation = await self.networkMonitor.probeCurrentObservation()
+            guard !Task.isCancelled else { return }
+            self.currentWiFiObservation = freshObservation
+            self.locationAuthorization = self.networkMonitor.locationAuthorization
+            self.evaluateAutoConnect()
+        }
+    }
+
+    private func cancelAutoQuitDeadline() {
+        autoQuitDeadlineTask?.cancel()
+        autoQuitDeadlineTask = nil
+        scheduledQuitDeadline = nil
     }
 
     private func performStart() async -> Bool {

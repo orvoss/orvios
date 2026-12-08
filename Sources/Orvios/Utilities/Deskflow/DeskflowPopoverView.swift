@@ -158,6 +158,10 @@ public struct DeskflowPopoverView: View {
 
             roleDetailsView
 
+            if utility.isAutoConnectActive {
+                autoConnectStatusRow
+            }
+
             if utility.snapshot.preferencesAccess == .permissionDenied {
                 HStack(alignment: .top, spacing: 5) {
                     Image(systemName: "lock.shield.fill")
@@ -230,6 +234,43 @@ public struct DeskflowPopoverView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    @ViewBuilder
+    private var autoConnectStatusRow: some View {
+        HStack(spacing: 5) {
+            Image(systemName: autoConnectSymbolName)
+                .font(.system(size: 10.5))
+                .foregroundStyle(autoConnectTint)
+
+            if utility.autoConnectStatus.isPendingQuit {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    Text(utility.autoConnectStatusSummary(at: context.date))
+                        .font(.system(size: 10.5))
+                        .monospacedDigit()
+                        .foregroundStyle(autoConnectTint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+            } else {
+                Text(utility.autoConnectStatusSummary())
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(autoConnectTint)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+
+            Spacer(minLength: 4)
+
+            if utility.autoConnectStatus == .needsLocationPermission {
+                Button("Allow") {
+                    utility.requestLocationPermissionForAutoConnect()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+        .padding(.top, 2)
     }
 
     // MARK: - Quick Controls
@@ -421,6 +462,32 @@ public struct DeskflowPopoverView: View {
         case .client:
             return .purple
         case .unconfigured:
+            return .secondary
+        }
+    }
+
+    private var autoConnectSymbolName: String {
+        switch utility.autoConnectStatus {
+        case .connectedTrusted:
+            return "wifi"
+        case .needsLocationPermission:
+            return "location.slash.fill"
+        case .pendingQuit:
+            return "timer"
+        case .suppressedManualStop, .runningManualOverride:
+            return "hand.raised.fill"
+        case .disabled, .noTrustedNetworks, .idleOffNetwork:
+            return "wifi.slash"
+        }
+    }
+
+    private var autoConnectTint: Color {
+        switch utility.autoConnectStatus {
+        case .connectedTrusted:
+            return .green
+        case .needsLocationPermission, .pendingQuit:
+            return .orange
+        case .disabled, .noTrustedNetworks, .suppressedManualStop, .idleOffNetwork, .runningManualOverride:
             return .secondary
         }
     }

@@ -566,7 +566,10 @@ final class DeskflowTests: XCTestCase {
             preferredRoleOverride: .client,
             customScreenName: "MacMini",
             customServerAddress: "10.0.0.5",
-            customServerConfigPath: "/Users/alex/Deskflow.conf"
+            customServerConfigPath: "/Users/alex/Deskflow.conf",
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["ThinAir", "ThinAir-5G"],
+            disconnectGracePeriodMinutes: 5
         )
 
         let encoded = try JSONEncoder().encode(original)
@@ -575,5 +578,342 @@ final class DeskflowTests: XCTestCase {
 
         let partial = try JSONDecoder().decode(DeskflowConfiguration.self, from: Data("{}".utf8))
         XCTAssertEqual(partial, DeskflowConfiguration())
+        XCTAssertFalse(partial.autoConnectEnabled)
+        XCTAssertEqual(partial.trustedWiFiSSIDs, [])
+        XCTAssertEqual(partial.disconnectGracePeriodMinutes, 5)
+    }
+
+    // MARK: - Network Auto-Connect Configuration & State Machine
+
+    func testTrustedSSIDNormalizationMatchingAndGracePeriodClamping() {
+        var config = DeskflowConfiguration(
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["  ThinAir ", "thinair", "", "Office-5G"],
+            disconnectGracePeriodMinutes: 0
+        )
+
+        XCTAssertEqual(config.trustedWiFiSSIDs, ["ThinAir", "Office-5G"])
+        XCTAssertEqual(config.disconnectGracePeriodMinutes, DeskflowConfiguration.minDisconnectGracePeriodMinutes)
+        XCTAssertTrue(config.matchesTrustedWiFiSSID("ThinAir"))
+        XCTAssertTrue(config.matchesTrustedWiFiSSID("  thinair  "))
+        XCTAssertFalse(config.matchesTrustedWiFiSSID("CafeWiFi"))
+        XCTAssertFalse(config.matchesTrustedWiFiSSID(nil))
+
+        config.addTrustedWiFiSSID("thinair")
+        XCTAssertEqual(config.trustedWiFiSSIDs, ["ThinAir", "Office-5G"])
+
+        config.addTrustedWiFiSSID("StudioWiFi")
+        XCTAssertEqual(config.trustedWiFiSSIDs, ["ThinAir", "Office-5G", "StudioWiFi"])
+
+        config.removeTrustedWiFiSSID("office-5g")
+        XCTAssertEqual(config.trustedWiFiSSIDs, ["ThinAir", "StudioWiFi"])
+
+        let highClamped = DeskflowConfiguration(disconnectGracePeriodMinutes: 999)
+        XCTAssertEqual(highClamped.disconnectGracePeriodMinutes, DeskflowConfiguration.maxDisconnectGracePeriodMinutes)
+    }
+
+    func testAutoConnectStartsOnTrustedNetworkAndQuitsAfterFiveMinuteGracePeriod() {
+        var sm = DeskflowAutoConnectStateMachine()
+        let config = DeskflowConfiguration(
+            isEnabled: true,
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["ThinAir"],
+            disconnectGracePeriodMinutes: 5
+        )
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Idle away from home — stays stopped.
+        let away = sm.evaluate(
+            now: t0,
+            observation: .connected(ssid: "CafeWiFi"),
+            isSharingActive: false,
+            config: config
+        )
+        XCTAssertEqual(away.status, .idleOffNetwork(currentSSID: "CafeWiFi"))
+        XCTAssertEqual(away.action, .none)
+        XCTAssertNil(away.nextDeadline)
+
+        // Arrives home on ThinAir -> starts Deskflow once.
+        let arrived = sm.evaluate(
+            now: t0.addingTimeInterval(10),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: false,
+            config: config
+        )
+        XCTAssertEqual(arrived.status, .connectedTrusted(ssid: "ThinAir"))
+        XCTAssertEqual(arrived.action, .startSharing(reasonSSID: "ThinAir"))
+        XCTAssertNil(arrived.nextDeadline)
+
+        // While Deskflow is starting (or already triggered), do not double-trigger.
+        let stillStarting = sm.evaluate(
+            now: t0.addingTimeInterval(11),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: false,
+            config: config
+        )
+        XCTAssertEqual(stillStarting.action, .none)
+
+        // Now Deskflow is running on ThinAir.
+        let running = sm.evaluate(
+            now: t0.addingTimeInterval(12),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(running.status, .connectedTrusted(ssid: "ThinAir"))
+        XCTAssertEqual(running.action, .none)
+
+        // Leaves ThinAir at t0 + 100 -> enters 5-minute grace period (300s).
+        let leaveTime = t0.addingTimeInterval(100)
+        let left = sm.evaluate(
+            now: leaveTime,
+            observation: .disconnected,
+            isSharingActive: true,
+            config: config
+        )
+        let expectedDeadline = leaveTime.addingTimeInterval(300)
+        XCTAssertEqual(
+            left.status,
+            .pendingQuit(currentSSID: nil, quitAt: expectedDeadline, remainingSeconds: 300)
+        )
+        XCTAssertEqual(left.action, .none)
+        XCTAssertEqual(left.nextDeadline, expectedDeadline)
+
+        // Still off ThinAir at 4m 59s -> still waiting, no quit yet.
+        let almost = sm.evaluate(
+            now: leaveTime.addingTimeInterval(299),
+            observation: .connected(ssid: "CafeWiFi"),
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(
+            almost.status,
+            .pendingQuit(currentSSID: "CafeWiFi", quitAt: expectedDeadline, remainingSeconds: 1)
+        )
+        XCTAssertEqual(almost.action, .none)
+        XCTAssertEqual(almost.nextDeadline, expectedDeadline)
+
+        // Reaches 5m 00s off ThinAir -> quits Deskflow.
+        let expired = sm.evaluate(
+            now: expectedDeadline,
+            observation: .connected(ssid: "CafeWiFi"),
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(expired.status, .idleOffNetwork(currentSSID: "CafeWiFi"))
+        XCTAssertEqual(expired.action, .stopSharing)
+        XCTAssertNil(expired.nextDeadline)
+    }
+
+    func testAutoConnectReconnectingBeforeGracePeriodCancelsQuit() {
+        var sm = DeskflowAutoConnectStateMachine()
+        let config = DeskflowConfiguration(
+            isEnabled: true,
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["ThinAir"],
+            disconnectGracePeriodMinutes: 5
+        )
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        _ = sm.evaluate(now: t0, observation: .connected(ssid: "ThinAir"), isSharingActive: true, config: config)
+
+        let dropped = sm.evaluate(
+            now: t0.addingTimeInterval(60),
+            observation: .disconnected,
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertTrue(dropped.status.isPendingQuit)
+        XCTAssertNotNil(dropped.nextDeadline)
+
+        // Brief Wi-Fi drop recovers after 2 minutes -> grace timer is cancelled, Deskflow stays running.
+        let recovered = sm.evaluate(
+            now: t0.addingTimeInterval(180),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(recovered.status, .connectedTrusted(ssid: "ThinAir"))
+        XCTAssertEqual(recovered.action, .none)
+        XCTAssertNil(recovered.nextDeadline)
+        XCTAssertNil(sm.pendingQuitDeadline)
+    }
+
+    func testAutoConnectNeverQuitsWhenLocationPermissionIsMissing() {
+        var sm = DeskflowAutoConnectStateMachine()
+        let config = DeskflowConfiguration(
+            isEnabled: true,
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["ThinAir"],
+            disconnectGracePeriodMinutes: 5
+        )
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // Even if a grace timer was running, revoking Location permission must never cause a blind quit.
+        _ = sm.evaluate(now: t0, observation: .disconnected, isSharingActive: true, config: config)
+        XCTAssertNotNil(sm.pendingQuitDeadline)
+
+        let redacted = sm.evaluate(
+            now: t0.addingTimeInterval(600),
+            observation: .permissionRequired,
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(redacted.status, .needsLocationPermission)
+        XCTAssertEqual(redacted.action, .none)
+        XCTAssertNil(redacted.nextDeadline)
+        XCTAssertNil(sm.pendingQuitDeadline)
+    }
+
+    func testAutoConnectRespectsManualStopAndExternalQuitUntilLeavingTrustedNetwork() {
+        var sm = DeskflowAutoConnectStateMachine()
+        let config = DeskflowConfiguration(
+            isEnabled: true,
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["ThinAir"],
+            disconnectGracePeriodMinutes: 5
+        )
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        _ = sm.evaluate(now: t0, observation: .connected(ssid: "ThinAir"), isSharingActive: true, config: config)
+
+        // User manually clicks Stop while on ThinAir -> should NOT auto-relaunch.
+        sm.recordManualStop(observation: .connected(ssid: "ThinAir"), config: config)
+        let suppressed = sm.evaluate(
+            now: t0.addingTimeInterval(5),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: false,
+            config: config
+        )
+        XCTAssertEqual(suppressed.status, .suppressedManualStop(ssid: "ThinAir"))
+        XCTAssertEqual(suppressed.action, .none)
+
+        // Leaving ThinAir clears suppression so returning later auto-starts again.
+        _ = sm.evaluate(
+            now: t0.addingTimeInterval(60),
+            observation: .disconnected,
+            isSharingActive: false,
+            config: config
+        )
+        let rejoined = sm.evaluate(
+            now: t0.addingTimeInterval(120),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: false,
+            config: config
+        )
+        XCTAssertEqual(rejoined.action, .startSharing(reasonSSID: "ThinAir"))
+
+        // Deskflow runs, then user quits Deskflow.app directly (Cmd+Q) while staying on ThinAir.
+        _ = sm.evaluate(
+            now: t0.addingTimeInterval(125),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: true,
+            config: config
+        )
+        let externalQuit = sm.evaluate(
+            now: t0.addingTimeInterval(150),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: false,
+            config: config
+        )
+        XCTAssertEqual(externalQuit.status, .suppressedManualStop(ssid: "ThinAir"))
+        XCTAssertEqual(externalQuit.action, .none)
+    }
+
+    func testAutoConnectRespectsManualStartAwayFromTrustedNetwork() {
+        var sm = DeskflowAutoConnectStateMachine()
+        let config = DeskflowConfiguration(
+            isEnabled: true,
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["ThinAir"],
+            disconnectGracePeriodMinutes: 5
+        )
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        sm.recordManualStart(observation: .connected(ssid: "HotelWiFi"), config: config)
+        let manual = sm.evaluate(
+            now: t0,
+            observation: .connected(ssid: "HotelWiFi"),
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(manual.status, .runningManualOverride(currentSSID: "HotelWiFi"))
+        XCTAssertEqual(manual.action, .none)
+        XCTAssertNil(manual.nextDeadline)
+
+        // Even 10 minutes later, a manually started session off-network is not auto-quit.
+        let later = sm.evaluate(
+            now: t0.addingTimeInterval(600),
+            observation: .connected(ssid: "HotelWiFi"),
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(later.status, .runningManualOverride(currentSSID: "HotelWiFi"))
+        XCTAssertEqual(later.action, .none)
+
+        // Joining ThinAir clears manual override so leaving ThinAir later resumes normal auto-quit.
+        _ = sm.evaluate(
+            now: t0.addingTimeInterval(700),
+            observation: .connected(ssid: "ThinAir"),
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertFalse(sm.manualStartOverride)
+
+        let leftHome = sm.evaluate(
+            now: t0.addingTimeInterval(800),
+            observation: .disconnected,
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertTrue(leftHome.status.isPendingQuit)
+    }
+
+    func testAutoConnectSleepWakeAndGracePeriodShorteningAndFormatting() {
+        var sm = DeskflowAutoConnectStateMachine()
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        var config = DeskflowConfiguration(
+            isEnabled: true,
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["ThinAir"],
+            disconnectGracePeriodMinutes: 10
+        )
+
+        let startedGrace = sm.evaluate(
+            now: t0,
+            observation: .disconnected,
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(startedGrace.nextDeadline, t0.addingTimeInterval(600))
+
+        // Shortening grace period to 2 minutes caps the existing deadline.
+        config.disconnectGracePeriodMinutes = 2
+        let shortened = sm.evaluate(
+            now: t0.addingTimeInterval(30),
+            observation: .disconnected,
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(shortened.nextDeadline, t0.addingTimeInterval(150))
+
+        // Waking from sleep well past the wall-clock deadline quits immediately.
+        let wokeLate = sm.evaluate(
+            now: t0.addingTimeInterval(900),
+            observation: .disconnected,
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(wokeLate.action, .stopSharing)
+
+        XCTAssertEqual(DeskflowAutoConnectStateMachine.formatCountdown(seconds: 272), "4:32")
+        XCTAssertEqual(DeskflowAutoConnectStateMachine.formatCountdown(seconds: 42), "42s")
+        XCTAssertEqual(
+            DeskflowAutoConnectStateMachine.formatStatusSummary(
+                status: .pendingQuit(currentSSID: "CafeWiFi", quitAt: t0.addingTimeInterval(125), remainingSeconds: 125),
+                now: t0
+            ),
+            "On CafeWiFi · Quitting in 2:05"
+        )
     }
 }

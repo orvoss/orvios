@@ -4,6 +4,7 @@ import SwiftUI
 
 public struct DeskflowSettingsView: View {
     @Bindable var utility: DeskflowUtility
+    @State private var newTrustedSSID: String = ""
 
     public init(utility: DeskflowUtility) {
         self.utility = utility
@@ -14,6 +15,7 @@ public struct DeskflowSettingsView: View {
             enableSection
             statusSection
             controlsSection
+            autoConnectSection
             overridesSection
             pairingSection
             menuBarSection
@@ -21,6 +23,7 @@ public struct DeskflowSettingsView: View {
         .formStyle(.grouped)
         .onAppear {
             utility.refreshStatus()
+            utility.refreshNetworkState()
         }
     }
 
@@ -178,6 +181,7 @@ public struct DeskflowSettingsView: View {
                 Spacer()
                 Button("Refresh") {
                     utility.refreshStatus()
+                    utility.refreshNetworkState()
                 }
                 .controlSize(.small)
             }
@@ -237,6 +241,154 @@ public struct DeskflowSettingsView: View {
             }
         } header: {
             Text("Controls & Menu Bar")
+        }
+        .disabled(!utility.isEnabled)
+    }
+
+    // MARK: - Network Auto-Connect
+
+    private var autoConnectSection: some View {
+        Section {
+            Toggle("Auto-Start on Trusted Wi-Fi", isOn: $utility.configuration.autoConnectEnabled)
+
+            if utility.configuration.autoConnectEnabled {
+                if !utility.locationAuthorization.isAuthorized {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "location.slash.fill")
+                                .foregroundStyle(.orange)
+                            Text("macOS 14+ requires Location Services permission to read Wi-Fi network names (SSIDs). orvios never tracks or stores your location.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        HStack(spacing: 8) {
+                            if utility.locationAuthorization == .notDetermined {
+                                Button("Allow Location Access") {
+                                    utility.requestLocationPermissionForAutoConnect()
+                                }
+                                .controlSize(.small)
+                            }
+
+                            Button("Open Location Settings…") {
+                                utility.openLocationSettings()
+                            }
+                            .controlSize(.small)
+
+                            Button("Recheck") {
+                                utility.refreshNetworkState()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
+
+                HStack {
+                    LabeledContent("Current Wi-Fi") {
+                        if let ssid = utility.currentWiFiSSID {
+                            Text(ssid)
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        } else if !utility.locationAuthorization.isAuthorized {
+                            Text("Permission required")
+                                .foregroundStyle(.orange)
+                        } else {
+                            Text("Not connected")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let ssid = utility.currentWiFiSSID,
+                       !utility.configuration.matchesTrustedWiFiSSID(ssid) {
+                        Button("Add Current") {
+                            utility.addCurrentWiFiNetwork()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                LabeledContent("Automation Status") {
+                    if utility.autoConnectStatus.isPendingQuit {
+                        TimelineView(.periodic(from: .now, by: 1)) { context in
+                            Text(utility.autoConnectStatusSummary(at: context.date))
+                                .monospacedDigit()
+                                .foregroundStyle(.orange)
+                        }
+                    } else {
+                        Text(utility.autoConnectStatusSummary())
+                            .foregroundStyle(autoConnectStatusColor)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Trusted Wi-Fi Networks")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if utility.configuration.trustedWiFiSSIDs.isEmpty {
+                        Text("No trusted networks added yet. Add a Wi-Fi name such as ThinAir below.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(utility.configuration.trustedWiFiSSIDs, id: \.self) { ssid in
+                            HStack {
+                                Image(systemName: "wifi")
+                                    .font(.caption)
+                                    .foregroundStyle(
+                                        utility.currentWiFiSSID?.caseInsensitiveCompare(ssid) == .orderedSame
+                                            ? Color.green
+                                            : Color.secondary
+                                    )
+                                Text(ssid)
+                                    .font(.system(.body, design: .monospaced))
+                                Spacer()
+                                Button {
+                                    utility.removeTrustedWiFiSSID(ssid)
+                                } label: {
+                                    Image(systemName: "minus.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove \(ssid)")
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        TextField(
+                            "Wi-Fi network name (e.g. ThinAir)",
+                            text: $newTrustedSSID
+                        )
+                        .onSubmit {
+                            commitNewTrustedSSID()
+                        }
+
+                        Button("Add") {
+                            commitNewTrustedSSID()
+                        }
+                        .controlSize(.small)
+                        .disabled(newTrustedSSID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                Stepper(
+                    value: $utility.configuration.disconnectGracePeriodMinutes,
+                    in: DeskflowConfiguration.minDisconnectGracePeriodMinutes...DeskflowConfiguration.maxDisconnectGracePeriodMinutes
+                ) {
+                    LabeledContent("Quit After Off Network") {
+                        Text("\(utility.configuration.disconnectGracePeriodMinutes) min")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } header: {
+            Text("Network Auto-Connect")
+        } footer: {
+            Text("Event-driven via CoreWLAN and macOS network notifications with zero background polling. Turn off Deskflow's own Launch at Login option so it only starts on trusted networks (and keep Start Core on Launch enabled if using Deskflow App mode).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
         .disabled(!utility.isEnabled)
     }
@@ -347,6 +499,24 @@ public struct DeskflowSettingsView: View {
     }
 
     // MARK: - Helpers
+
+    private var autoConnectStatusColor: Color {
+        switch utility.autoConnectStatus {
+        case .connectedTrusted:
+            return .green
+        case .needsLocationPermission, .pendingQuit:
+            return .orange
+        case .disabled, .noTrustedNetworks, .suppressedManualStop, .idleOffNetwork, .runningManualOverride:
+            return .secondary
+        }
+    }
+
+    private func commitNewTrustedSSID() {
+        let trimmed = newTrustedSSID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        utility.addTrustedWiFiSSID(trimmed)
+        newTrustedSSID = ""
+    }
 
     private var roleOverrideBinding: Binding<DeskflowRole> {
         Binding(

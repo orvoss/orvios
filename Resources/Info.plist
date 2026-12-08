@@ -32,6 +32,12 @@
     <true/>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 orvoss. All rights reserved.</string>
+    <key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+    <string>orvios uses Location Services only to read the current Wi-Fi network name (SSID) so Deskflow can automatically start on your trusted networks. Your location is never tracked or stored.</string>
+    <key>NSLocationUsageDescription</key>
+    <string>orvios uses Location Services only to read the current Wi-Fi network name (SSID) so Deskflow can automatically start on your trusted networks. Your location is never tracked or stored.</string>
+    <key>NSLocationWhenInUseUsageDescription</key>
+    <string>orvios uses Location Services only to read the current Wi-Fi network name (SSID) so Deskflow can automatically start on your trusted networks. Your location is never tracked or stored.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
 </dict>
