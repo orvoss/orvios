@@ -222,14 +222,18 @@ public struct FileShelfPopoverView: View {
 
     private var triggerHintText: String {
         var triggers: [String] = []
-        if utility.configuration.revealOnEdgeHoverDuringDrag {
-            triggers.append("drag to the \(utility.configuration.preferredEdge.displayName.lowercased())")
-        }
         if utility.configuration.revealOnShakeDuringDrag {
             triggers.append("shake pointer while dragging")
         }
         if utility.configuration.revealOnModifierDuringDrag {
             triggers.append("hold \(utility.configuration.dragRevealModifier.displayName) while dragging")
+        }
+        if utility.configuration.revealOnEdgeHoverDuringDrag {
+            if utility.configuration.preferredEdge == .nearCursor {
+                triggers.append("drag to a screen edge")
+            } else {
+                triggers.append("drag to the \(utility.configuration.preferredEdge.displayName.lowercased())")
+            }
         }
         if triggers.isEmpty {
             return "Open the floating shelf from the menu bar or global shortcut to drop items."

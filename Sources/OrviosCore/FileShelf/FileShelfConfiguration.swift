@@ -2,21 +2,21 @@ import Foundation
 
 /// Screen edge (or cursor-relative position) where the floating File Shelf appears.
 public enum ShelfEdge: String, Codable, CaseIterable, Identifiable, Sendable {
+    case nearCursor
     case left
     case right
     case top
     case bottom
-    case nearCursor
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
+        case .nearCursor: return "Near Cursor"
         case .left: return "Left Edge"
         case .right: return "Right Edge"
         case .top: return "Top Edge"
         case .bottom: return "Bottom Edge"
-        case .nearCursor: return "Near Cursor"
         }
     }
 
@@ -47,35 +47,62 @@ public enum ShelfSizePreset: String, Codable, CaseIterable, Identifiable, Sendab
         }
     }
 
+    /// Default floating shelf card width (compact Dropover-style squircle for vertical/cursor mode,
+    /// sleek horizontal strip for top/bottom edge mode).
     public func panelWidth(for edge: ShelfEdge) -> Double {
         if edge.isHorizontal {
             switch self {
-            case .compact: return 420
-            case .standard: return 540
-            case .large: return 680
+            case .compact: return 360
+            case .standard: return 460
+            case .large: return 580
             }
         } else {
             switch self {
-            case .compact: return 244
-            case .standard: return 296
-            case .large: return 356
+            case .compact: return 172
+            case .standard: return 200
+            case .large: return 236
             }
         }
     }
 
+    /// Default floating shelf card height.
     public func panelHeight(for edge: ShelfEdge) -> Double {
         if edge.isHorizontal {
             switch self {
-            case .compact: return 190
-            case .standard: return 224
-            case .large: return 268
+            case .compact: return 152
+            case .standard: return 168
+            case .large: return 192
             }
         } else {
             switch self {
-            case .compact: return 320
-            case .standard: return 410
-            case .large: return 510
+            case .compact: return 184
+            case .standard: return 214
+            case .large: return 252
             }
+        }
+    }
+
+    /// Expanded list panel width when inspecting individual items in a multi-item shelf.
+    public func expandedPanelWidth(for edge: ShelfEdge) -> Double {
+        if edge.isHorizontal {
+            return panelWidth(for: edge)
+        }
+        switch self {
+        case .compact: return 244
+        case .standard: return 276
+        case .large: return 320
+        }
+    }
+
+    /// Expanded list panel height when inspecting individual items in a multi-item shelf.
+    public func expandedPanelHeight(for edge: ShelfEdge) -> Double {
+        if edge.isHorizontal {
+            return panelHeight(for: edge)
+        }
+        switch self {
+        case .compact: return 300
+        case .standard: return 356
+        case .large: return 432
         }
     }
 }
@@ -125,6 +152,9 @@ public enum ShelfDisplayFollowMode: String, Codable, CaseIterable, Identifiable,
 
 /// Persistent user configuration for the File Shelf utility.
 public struct FileShelfConfiguration: Codable, Equatable, Sendable {
+    /// Schema version used to migrate legacy v1 edge-docked defaults to cursor-relative floating shelves.
+    public static let currentConfigVersion = 2
+
     /// Default global toggle shortcut: ⌥⌘F (`F` is virtual key code 3).
     public static let defaultToggleShortcut = GlobalHotkey(keyCode: 3, modifiers: [.option, .command])
 
@@ -191,12 +221,12 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
     public init(
         isEnabled: Bool = true,
         toggleShortcut: GlobalHotkey? = FileShelfConfiguration.defaultToggleShortcut,
-        revealOnEdgeHoverDuringDrag: Bool = true,
+        revealOnEdgeHoverDuringDrag: Bool = false,
         revealOnShakeDuringDrag: Bool = true,
         revealOnModifierDuringDrag: Bool = false,
         dragRevealModifier: ShelfDragModifier = .option,
         edgeHoverThresholdPoints: Double = FileShelfConfiguration.defaultEdgeHoverThresholdPoints,
-        preferredEdge: ShelfEdge = .right,
+        preferredEdge: ShelfEdge = .nearCursor,
         sizePreset: ShelfSizePreset = .standard,
         displayFollowMode: ShelfDisplayFollowMode = .followCursor,
         removeAfterDragOut: Bool = true,
@@ -227,6 +257,7 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
     // MARK: - Codable
 
     private enum CodingKeys: String, CodingKey {
+        case configVersion
         case isEnabled
         case toggleShortcut
         case revealOnEdgeHoverDuringDrag
@@ -247,6 +278,8 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedVersion = try container.decodeIfPresent(Int.self, forKey: .configVersion) ?? 1
+
         self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
 
         if container.contains(.toggleShortcut) {
@@ -255,7 +288,7 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
             self.toggleShortcut = Self.defaultToggleShortcut
         }
 
-        self.revealOnEdgeHoverDuringDrag = try container.decodeIfPresent(Bool.self, forKey: .revealOnEdgeHoverDuringDrag) ?? true
+        let decodedEdgeHover = try container.decodeIfPresent(Bool.self, forKey: .revealOnEdgeHoverDuringDrag) ?? false
         self.revealOnShakeDuringDrag = try container.decodeIfPresent(Bool.self, forKey: .revealOnShakeDuringDrag) ?? true
         self.revealOnModifierDuringDrag = try container.decodeIfPresent(Bool.self, forKey: .revealOnModifierDuringDrag) ?? false
         self.dragRevealModifier = (try? container.decodeIfPresent(ShelfDragModifier.self, forKey: .dragRevealModifier)) ?? .option
@@ -264,7 +297,18 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
             ?? Self.defaultEdgeHoverThresholdPoints
         self.edgeHoverThresholdPoints = Self.clampEdgeHoverThreshold(decodedThreshold)
 
-        self.preferredEdge = (try? container.decodeIfPresent(ShelfEdge.self, forKey: .preferredEdge)) ?? .right
+        let decodedEdge = (try? container.decodeIfPresent(ShelfEdge.self, forKey: .preferredEdge)) ?? .nearCursor
+        if decodedVersion < Self.currentConfigVersion {
+            // Migrate legacy v1 edge-docked defaults (.right + edge hover) to floating near-cursor mode.
+            self.preferredEdge = decodedEdge == .right ? .nearCursor : decodedEdge
+            self.revealOnEdgeHoverDuringDrag = (decodedEdge == .right && decodedEdgeHover && self.revealOnShakeDuringDrag)
+                ? false
+                : decodedEdgeHover
+        } else {
+            self.preferredEdge = decodedEdge
+            self.revealOnEdgeHoverDuringDrag = decodedEdgeHover
+        }
+
         self.sizePreset = (try? container.decodeIfPresent(ShelfSizePreset.self, forKey: .sizePreset)) ?? .standard
         self.displayFollowMode = (try? container.decodeIfPresent(ShelfDisplayFollowMode.self, forKey: .displayFollowMode)) ?? .followCursor
 
@@ -279,6 +323,7 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(Self.currentConfigVersion, forKey: .configVersion)
         try container.encode(isEnabled, forKey: .isEnabled)
         try container.encode(toggleShortcut, forKey: .toggleShortcut)
         try container.encode(revealOnEdgeHoverDuringDrag, forKey: .revealOnEdgeHoverDuringDrag)

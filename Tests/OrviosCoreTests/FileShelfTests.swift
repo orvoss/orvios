@@ -11,12 +11,12 @@ final class FileShelfTests: XCTestCase {
         XCTAssertEqual(config.toggleShortcut, GlobalHotkey(keyCode: 3, modifiers: [.option, .command]))
         XCTAssertEqual(config.toggleShortcut?.displayString, "⌥⌘F")
         XCTAssertTrue(FileShelfConfiguration.defaultToggleShortcut.isValidGlobalShortcut)
-        XCTAssertTrue(config.revealOnEdgeHoverDuringDrag)
+        XCTAssertFalse(config.revealOnEdgeHoverDuringDrag)
         XCTAssertTrue(config.revealOnShakeDuringDrag)
         XCTAssertFalse(config.revealOnModifierDuringDrag)
         XCTAssertEqual(config.dragRevealModifier, .option)
         XCTAssertEqual(config.edgeHoverThresholdPoints, 12.0)
-        XCTAssertEqual(config.preferredEdge, .right)
+        XCTAssertEqual(config.preferredEdge, .nearCursor)
         XCTAssertEqual(config.sizePreset, .standard)
         XCTAssertEqual(config.displayFollowMode, .followCursor)
         XCTAssertTrue(config.removeAfterDragOut)
@@ -94,7 +94,7 @@ final class FileShelfTests: XCTestCase {
         }
         """
         let decoded = try JSONDecoder().decode(FileShelfConfiguration.self, from: Data(bogusJSON.utf8))
-        XCTAssertEqual(decoded.preferredEdge, .right)
+        XCTAssertEqual(decoded.preferredEdge, .nearCursor)
         XCTAssertEqual(decoded.sizePreset, .standard)
         XCTAssertEqual(decoded.dragRevealModifier, .option)
         XCTAssertEqual(decoded.displayFollowMode, .followCursor)
@@ -102,10 +102,37 @@ final class FileShelfTests: XCTestCase {
         XCTAssertEqual(decoded.autoExpireMinutes, 0)
     }
 
+    func testLegacyV1RightEdgeDefaultMigratesToNearCursorWhileExplicitV2RightPreservesChoice() throws {
+        let legacyV1JSON = """
+        {
+            "preferredEdge": "right",
+            "revealOnEdgeHoverDuringDrag": true,
+            "revealOnShakeDuringDrag": true
+        }
+        """
+        let migrated = try JSONDecoder().decode(FileShelfConfiguration.self, from: Data(legacyV1JSON.utf8))
+        XCTAssertEqual(migrated.preferredEdge, .nearCursor)
+        XCTAssertFalse(migrated.revealOnEdgeHoverDuringDrag)
+
+        let explicitV2JSON = """
+        {
+            "configVersion": 2,
+            "preferredEdge": "right",
+            "revealOnEdgeHoverDuringDrag": true,
+            "revealOnShakeDuringDrag": true
+        }
+        """
+        let preserved = try JSONDecoder().decode(FileShelfConfiguration.self, from: Data(explicitV2JSON.utf8))
+        XCTAssertEqual(preserved.preferredEdge, .right)
+        XCTAssertTrue(preserved.revealOnEdgeHoverDuringDrag)
+    }
+
     func testSizePresetAdaptsToHorizontalAndVerticalEdges() {
         for preset in ShelfSizePreset.allCases {
             XCTAssertGreaterThan(preset.panelHeight(for: .right), preset.panelWidth(for: .right))
             XCTAssertGreaterThan(preset.panelWidth(for: .bottom), preset.panelHeight(for: .bottom))
+            XCTAssertGreaterThan(preset.expandedPanelWidth(for: .nearCursor), preset.panelWidth(for: .nearCursor))
+            XCTAssertGreaterThan(preset.expandedPanelHeight(for: .nearCursor), preset.panelHeight(for: .nearCursor))
         }
         XCTAssertLessThan(
             ShelfSizePreset.compact.panelWidth(for: .left),
@@ -541,20 +568,47 @@ final class FileShelfTests: XCTestCase {
 
     func testNearCursorPlacesRightAndFlipsLeftNearRightEdge() {
         let mid = ShelfPlacementCalculator.frame(
-            edge: .nearCursor, width: 280, height: 360, visibleBounds: mainBounds, cursor: ShelfPoint(x: 500, y: 450)
+            edge: .nearCursor, width: 200, height: 214, visibleBounds: mainBounds, cursor: ShelfPoint(x: 500, y: 450)
         )
-        XCTAssertEqual(mid.minX, 524)
+        XCTAssertEqual(mid.minX, 516)
         XCTAssertEqual(mid.midY, 450)
 
         let nearRight = ShelfPlacementCalculator.frame(
-            edge: .nearCursor, width: 280, height: 360, visibleBounds: mainBounds, cursor: ShelfPoint(x: 1380, y: 450)
+            edge: .nearCursor, width: 200, height: 214, visibleBounds: mainBounds, cursor: ShelfPoint(x: 1380, y: 450)
         )
-        XCTAssertEqual(nearRight.maxX, 1356)
+        XCTAssertEqual(nearRight.maxX, 1364)
 
         let noCursor = ShelfPlacementCalculator.frame(
-            edge: .nearCursor, width: 280, height: 360, visibleBounds: mainBounds, cursor: nil
+            edge: .nearCursor, width: 200, height: 214, visibleBounds: mainBounds, cursor: nil
         )
-        XCTAssertEqual(noCursor, ShelfRect(x: 580, y: 270, width: 280, height: 360))
+        XCTAssertEqual(noCursor, ShelfRect(x: 620, y: 343, width: 200, height: 214))
+    }
+
+    func testResizedInPlacePreservesTopCenterAnchorAndClampsToVisibleBounds() {
+        let compactFrame = ShelfRect(x: 500, y: 400, width: 200, height: 214)
+        let expanded = ShelfPlacementCalculator.resizedInPlace(
+            from: compactFrame,
+            newWidth: 276,
+            newHeight: 356,
+            visibleBounds: mainBounds
+        )
+        XCTAssertEqual(expanded.midX, compactFrame.midX)
+        XCTAssertEqual(expanded.maxY, compactFrame.maxY)
+        XCTAssertEqual(expanded.width, 276)
+        XCTAssertEqual(expanded.height, 356)
+
+        // Near bottom-right corner, expansion must remain strictly inside visible bounds.
+        let cornerFrame = ShelfRect(x: 1220, y: 30, width: 200, height: 214)
+        let clamped = ShelfPlacementCalculator.resizedInPlace(
+            from: cornerFrame,
+            newWidth: 276,
+            newHeight: 356,
+            visibleBounds: mainBounds
+        )
+        XCTAssertGreaterThanOrEqual(clamped.minX, mainBounds.minX)
+        XCTAssertGreaterThanOrEqual(clamped.minY, mainBounds.minY)
+        XCTAssertLessThanOrEqual(clamped.maxX, mainBounds.maxX)
+        XCTAssertLessThanOrEqual(clamped.maxY, mainBounds.maxY)
     }
 
     func testAllEdgesClampStrictlyInsideVisibleBoundsIncludingOversizedPanels() {

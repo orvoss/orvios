@@ -36,6 +36,7 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
     public var preserveModifierKeys: Bool
     public var extraHapticFeedback: Bool
     public var dragTolerancePoints: Double
+    public var disableDuringScreenCapture: Bool
     public var excludedBundleIdentifiers: [String]
     public var toggleShortcut: GlobalHotkey?
 
@@ -46,6 +47,7 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
         preserveModifierKeys: Bool = true,
         extraHapticFeedback: Bool = false,
         dragTolerancePoints: Double = ForceClickConfiguration.defaultDragTolerancePoints,
+        disableDuringScreenCapture: Bool = true,
         excludedBundleIdentifiers: [String] = [],
         toggleShortcut: GlobalHotkey? = nil
     ) {
@@ -55,6 +57,7 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
         self.preserveModifierKeys = preserveModifierKeys
         self.extraHapticFeedback = extraHapticFeedback
         self.dragTolerancePoints = Self.clampDragTolerance(dragTolerancePoints)
+        self.disableDuringScreenCapture = disableDuringScreenCapture
         self.excludedBundleIdentifiers = Self.normalizeBundleIdentifiers(excludedBundleIdentifiers)
         self.toggleShortcut = toggleShortcut
     }
@@ -66,6 +69,7 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
         case preserveModifierKeys
         case extraHapticFeedback
         case dragTolerancePoints
+        case disableDuringScreenCapture
         case excludedBundleIdentifiers
         case toggleShortcut
     }
@@ -79,6 +83,7 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
         let extraHapticFeedback = try container.decodeIfPresent(Bool.self, forKey: .extraHapticFeedback) ?? false
         let dragTolerancePoints = try container.decodeIfPresent(Double.self, forKey: .dragTolerancePoints)
             ?? ForceClickConfiguration.defaultDragTolerancePoints
+        let disableDuringScreenCapture = try container.decodeIfPresent(Bool.self, forKey: .disableDuringScreenCapture) ?? true
         let excludedBundleIdentifiers = try container.decodeIfPresent([String].self, forKey: .excludedBundleIdentifiers) ?? []
         let toggleShortcut = try container.decodeIfPresent(GlobalHotkey.self, forKey: .toggleShortcut)
 
@@ -89,6 +94,7 @@ public struct ForceClickConfiguration: Equatable, Codable, Sendable {
             preserveModifierKeys: preserveModifierKeys,
             extraHapticFeedback: extraHapticFeedback,
             dragTolerancePoints: dragTolerancePoints,
+            disableDuringScreenCapture: disableDuringScreenCapture,
             excludedBundleIdentifiers: excludedBundleIdentifiers,
             toggleShortcut: toggleShortcut
         )

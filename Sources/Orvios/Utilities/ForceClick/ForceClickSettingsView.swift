@@ -147,6 +147,15 @@ public struct ForceClickSettingsView: View {
                 }
             }
 
+            Toggle(isOn: $utility.configuration.disableDuringScreenCapture) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Pause During Screen Capture")
+                    Text("Automatically ignores Force Click while macOS Screenshot, CleanShot X, Shottr, or another screenshot overlay is capturing.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Toggle(isOn: $utility.configuration.extraHapticFeedback) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Extra Haptic Feedback")
@@ -376,7 +385,20 @@ public struct ForceClickSettingsView: View {
         let ownBundleID = Bundle.main.bundleIdentifier
         var seen = Set<String>()
         return NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
+            .filter { app in
+                if app.activationPolicy == .regular {
+                    return true
+                }
+                // Also include menu-bar-only apps installed in Applications folders (e.g. screenshot tools).
+                guard app.activationPolicy == .accessory,
+                      let path = app.bundleURL?.path
+                else {
+                    return false
+                }
+                return path.hasPrefix("/Applications/")
+                    || path.contains("/Applications/")
+                    || path.hasPrefix("/System/Applications/")
+            }
             .compactMap { app -> RunningAppItem? in
                 guard let bundleID = app.bundleIdentifier,
                       bundleID != ownBundleID,

@@ -297,6 +297,14 @@ public final class ForceClickEventTap {
             lastMouseLocation = loc
             activePressBundleIdentifier = nil
 
+            if configuration.disableDuringScreenCapture,
+               isScreenCaptureActive(at: loc) {
+                // Screenshot / screen-capture overlay is active: never arm Force Click or
+                // enable the pressure tap so the click/drag reaches the capture app untouched.
+                resetPressTracking()
+                return Unmanaged.passUnretained(event)
+            }
+
             let timestamp = Double(event.timestamp) / 1_000_000_000.0
             let decision = stateMachine.process(
                 event: .leftMouseDown(
@@ -380,18 +388,46 @@ public final class ForceClickEventTap {
             return Unmanaged.passUnretained(event)
         }
 
-        // Resolve excluded app only once a Stage 2 pressure event actually arrives.
+        // Resolve screen-capture suppression and excluded app once a Stage 2 pressure event arrives.
         let targetBundleID: String?
         if case .pressure(let stage, _, let loc, _) = inputEvent,
            stage >= 2,
-           !configuration.excludedBundleIdentifiers.isEmpty {
-            if activePressBundleIdentifier == nil {
-                let lookupPoint = pressOrigin ?? CGPoint(x: loc.x, y: loc.y)
-                activePressBundleIdentifier = Self.bundleIdentifierUnderCursor(at: lookupPoint)
-                    ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+           configuration.disableDuringScreenCapture || !configuration.excludedBundleIdentifiers.isEmpty {
+            let lookupCGPoint = pressOrigin ?? CGPoint(x: loc.x, y: loc.y)
+            let lookupPoint = PointerPoint(x: Double(lookupCGPoint.x), y: Double(lookupCGPoint.y))
+            let windows = Self.windowSnapshots(containing: lookupPoint)
+
+            if configuration.disableDuringScreenCapture {
+                let activeFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
                     ?? frontmostBundleIdentifier
+                let isOwnOverlay = MainActor.assumeIsolated {
+                    RegionSelectionOverlayController.isAnySelectionActive
+                }
+                if ForceClickScreenCaptureDetector.isScreenCaptureActive(
+                    at: lookupPoint,
+                    windows: windows,
+                    displayBounds: Self.activeDisplayBounds(),
+                    frontmostBundleIdentifier: activeFrontmost,
+                    isOwnRegionSelectionActive: isOwnOverlay
+                ) {
+                    resetPressTracking()
+                    return Unmanaged.passUnretained(event)
+                }
             }
-            targetBundleID = activePressBundleIdentifier
+
+            if !configuration.excludedBundleIdentifiers.isEmpty {
+                if activePressBundleIdentifier == nil {
+                    activePressBundleIdentifier = ForceClickScreenCaptureDetector.topmostBundleIdentifier(
+                        at: lookupPoint,
+                        windows: windows
+                    )
+                        ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                        ?? frontmostBundleIdentifier
+                }
+                targetBundleID = activePressBundleIdentifier
+            } else {
+                targetBundleID = nil
+            }
         } else {
             targetBundleID = activePressBundleIdentifier
         }
@@ -454,49 +490,127 @@ public final class ForceClickEventTap {
         return nil
     }
 
-    /// Resolves the bundle identifier of the topmost visible window under `point` (in CG global coordinates).
-    /// Called lazily only on Stage 2 Force Clicks when per-app exclusions are configured.
-    private static func bundleIdentifierUnderCursor(at point: CGPoint) -> String? {
+    /// Checks whether a screenshot / screen-capture overlay is currently active under `point`
+    /// (in Quartz global display coordinates).
+    private func isScreenCaptureActive(at point: CGPoint) -> Bool {
+        let isOwnOverlay = MainActor.assumeIsolated {
+            RegionSelectionOverlayController.isAnySelectionActive
+        }
+        if isOwnOverlay {
+            return true
+        }
+
+        if ForceClickScreenCaptureDetector.isKnownScreenshotApp(
+            bundleIdentifier: frontmostBundleIdentifier,
+            ownerName: nil
+        ) {
+            return true
+        }
+
+        let pointer = PointerPoint(x: Double(point.x), y: Double(point.y))
+        let windows = Self.windowSnapshots(containing: pointer)
+        return ForceClickScreenCaptureDetector.isScreenCaptureActive(
+            at: pointer,
+            windows: windows,
+            displayBounds: Self.activeDisplayBounds(),
+            frontmostBundleIdentifier: frontmostBundleIdentifier,
+            isOwnRegionSelectionActive: false
+        )
+    }
+
+    /// Collects front-to-back on-screen window snapshots covering `point`, stopping once the first
+    /// normal third-party application window under `point` has been recorded.
+    private static func windowSnapshots(containing point: PointerPoint) -> [ForceClickWindowSnapshot] {
         guard let infoList = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID
         ) as? [[String: Any]] else {
-            return nil
+            return []
         }
 
         let ownPID = ProcessInfo.processInfo.processIdentifier
+        let cgPoint = CGPoint(x: point.x, y: point.y)
+        var bundleCache: [pid_t: String] = [:]
+        var snapshots: [ForceClickWindowSnapshot] = []
+        snapshots.reserveCapacity(8)
 
         for windowInfo in infoList {
             guard let pidNumber = windowInfo[kCGWindowOwnerPID as String] as? NSNumber else {
                 continue
             }
-            let pid = pid_t(pidNumber.int32Value)
-            if pid == ownPID {
-                continue
-            }
-
-            // Skip invisible or non-normal overlay windows (e.g. menu bar extras, cursors).
-            if let alpha = windowInfo[kCGWindowAlpha as String] as? Double, alpha <= 0 {
-                continue
-            }
-            if let layer = windowInfo[kCGWindowLayer as String] as? Int, layer < 0 {
+            let layer = (windowInfo[kCGWindowLayer as String] as? Int) ?? 0
+            if layer < 0 {
                 continue
             }
 
             guard let boundsDict = windowInfo[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                   !bounds.isEmpty,
-                  bounds.contains(point)
+                  bounds.contains(cgPoint)
             else {
                 continue
             }
 
-            if let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier {
-                return bundleID
+            let pid = pid_t(pidNumber.int32Value)
+            let alpha = (windowInfo[kCGWindowAlpha as String] as? Double) ?? 1.0
+            let ownerName = windowInfo[kCGWindowOwnerName as String] as? String
+            let isOwn = (pid == ownPID)
+
+            let bundleID: String?
+            if let cached = bundleCache[pid] {
+                bundleID = cached.isEmpty ? nil : cached
+            } else {
+                let resolved = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+                bundleCache[pid] = resolved
+                bundleID = resolved.isEmpty ? nil : resolved
+            }
+
+            snapshots.append(
+                ForceClickWindowSnapshot(
+                    ownerPID: pid,
+                    ownerName: ownerName,
+                    bundleIdentifier: bundleID,
+                    layer: layer,
+                    alpha: alpha,
+                    bounds: ForceClickRect(
+                        x: Double(bounds.origin.x),
+                        y: Double(bounds.origin.y),
+                        width: Double(bounds.size.width),
+                        height: Double(bounds.size.height)
+                    ),
+                    isOwnProcess: isOwn
+                )
+            )
+
+            // No need to inspect windows buried beneath the topmost visible normal application window.
+            if layer == 0, alpha > 0, !isOwn {
+                break
             }
         }
 
-        return nil
+        return snapshots
+    }
+
+    /// Returns active display bounds in Quartz global coordinates (top-left origin),
+    /// matching `CGEvent.location` and `kCGWindowBounds`.
+    private static func activeDisplayBounds() -> [ForceClickRect] {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
+            return []
+        }
+        var displayIDs = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &displayIDs, &count) == .success else {
+            return []
+        }
+        return displayIDs.prefix(Int(count)).map { displayID in
+            let rect = CGDisplayBounds(displayID)
+            return ForceClickRect(
+                x: Double(rect.origin.x),
+                y: Double(rect.origin.y),
+                width: Double(rect.size.width),
+                height: Double(rect.size.height)
+            )
+        }
     }
 
     private func postMiddleClick(at location: CGPoint, flags: CGEventFlags) {

@@ -2,6 +2,12 @@ import AppKit
 import Foundation
 import OrviosCore
 
+enum DragRevealTrigger: Equatable {
+    case shake
+    case modifier
+    case edgeHover
+}
+
 /// Monitors active system drag operations to auto-reveal the File Shelf without requiring
 /// Accessibility permission.
 ///
@@ -10,7 +16,8 @@ import OrviosCore
 /// nested Cocoa drag loop swallows global `leftMouseDragged` callbacks).
 @MainActor
 final class DragTriggerMonitor {
-    var onRevealTriggered: ((NSPoint) -> Void)?
+    var onRevealTriggered: ((NSPoint, DragRevealTrigger) -> Void)?
+    var onDragSessionEndedAfterReveal: (() -> Void)?
 
     /// Set to `true` while a drag session originated from inside the File Shelf itself,
     /// preventing self-drag-out from re-triggering reveal.
@@ -133,9 +140,9 @@ final class DragTriggerMonitor {
         let cursor = NSEvent.mouseLocation
         let flags = NSEvent.modifierFlags
 
-        if evaluateTriggers(cursor: cursor, modifierFlags: flags) {
+        if let trigger = evaluateTriggers(cursor: cursor, modifierFlags: flags) {
             hasTriggeredForCurrentDrag = true
-            onRevealTriggered?(cursor)
+            onRevealTriggered?(cursor, trigger)
         }
     }
 
@@ -148,9 +155,13 @@ final class DragTriggerMonitor {
 
     private func endDragSession() {
         guard isDragSessionActive || hasTriggeredForCurrentDrag else { return }
+        let hadTriggered = hasTriggeredForCurrentDrag
         resetDragSession()
         if isStarted {
             scheduleTimer(interval: Self.idlePollInterval)
+        }
+        if hadTriggered {
+            onDragSessionEndedAfterReveal?()
         }
     }
 
@@ -175,27 +186,27 @@ final class DragTriggerMonitor {
 
     // MARK: - Trigger Evaluation
 
-    private func evaluateTriggers(cursor: NSPoint, modifierFlags: NSEvent.ModifierFlags) -> Bool {
+    private func evaluateTriggers(cursor: NSPoint, modifierFlags: NSEvent.ModifierFlags) -> DragRevealTrigger? {
         if configuration.revealOnModifierDuringDrag,
            Self.matchesModifier(configuration.dragRevealModifier, flags: modifierFlags)
         {
-            return true
+            return .modifier
         }
 
         if configuration.revealOnEdgeHoverDuringDrag,
            isCursorNearTriggerEdge(cursor)
         {
-            return true
+            return .edgeHover
         }
 
         if configuration.revealOnShakeDuringDrag {
             let now = ProcessInfo.processInfo.systemUptime
             if shakeDetector.record(x: Double(cursor.x), y: Double(cursor.y), timestamp: now) {
-                return true
+                return .shake
             }
         }
 
-        return false
+        return nil
     }
 
     private func isCursorNearTriggerEdge(_ cursor: NSPoint) -> Bool {

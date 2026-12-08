@@ -60,6 +60,10 @@ public final class FileShelfUtility: OrviosUtility {
     @ObservationIgnored
     private var isStarted: Bool = false
     @ObservationIgnored
+    private var wasRevealedByDrag: Bool = false
+    @ObservationIgnored
+    private var pendingEmptyDismissTask: Task<Void, Never>?
+    @ObservationIgnored
     private nonisolated(unsafe) var expirationTimer: Timer?
 
     public var isEnabled: Bool {
@@ -146,6 +150,9 @@ public final class FileShelfUtility: OrviosUtility {
 
     public func stop() {
         isStarted = false
+        pendingEmptyDismissTask?.cancel()
+        pendingEmptyDismissTask = nil
+        wasRevealedByDrag = false
         stopExpirationTimer()
         dragMonitor.stop()
         hotkeyManager.unregister()
@@ -191,12 +198,18 @@ public final class FileShelfUtility: OrviosUtility {
 
     public func showShelf() {
         guard configuration.isEnabled else { return }
+        pendingEmptyDismissTask?.cancel()
+        pendingEmptyDismissTask = nil
+        wasRevealedByDrag = false
         pruneUnavailableAndExpiredItems()
         windowController.update(entries: displayEntries, allItems: items)
         windowController.show(nearCursor: nil)
     }
 
     public func hideShelf() {
+        pendingEmptyDismissTask?.cancel()
+        pendingEmptyDismissTask = nil
+        wasRevealedByDrag = false
         windowController.hide()
     }
 
@@ -298,15 +311,52 @@ public final class FileShelfUtility: OrviosUtility {
             self?.toggleShelf()
         }
 
-        dragMonitor.onRevealTriggered = { [weak self] cursor in
+        dragMonitor.onRevealTriggered = { [weak self] cursor, trigger in
             guard let self, self.configuration.isEnabled else { return }
+            self.pendingEmptyDismissTask?.cancel()
+            self.pendingEmptyDismissTask = nil
+            let wasHidden = !self.windowController.isVisible
             self.pruneUnavailableAndExpiredItems()
             self.windowController.update(entries: self.displayEntries, allItems: self.items)
-            self.windowController.show(nearCursor: cursor)
+            let forceNearCursor = (trigger == .shake || trigger == .modifier)
+            self.windowController.show(nearCursor: cursor, forceNearCursor: forceNearCursor)
+            if wasHidden {
+                self.wasRevealedByDrag = true
+            }
+        }
+
+        dragMonitor.onDragSessionEndedAfterReveal = { [weak self] in
+            guard let self,
+                  self.wasRevealedByDrag,
+                  self.configuration.autoHideWhenEmpty,
+                  self.store.isEmpty,
+                  self.windowController.isVisible
+            else { return }
+
+            self.pendingEmptyDismissTask?.cancel()
+            self.pendingEmptyDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(550))
+                guard !Task.isCancelled, let self else { return }
+                self.pendingEmptyDismissTask = nil
+                guard self.wasRevealedByDrag,
+                      self.store.isEmpty,
+                      self.windowController.isVisible,
+                      !self.windowController.isDropTargeted
+                else { return }
+                self.wasRevealedByDrag = false
+                self.windowController.hide()
+            }
         }
 
         windowController.onDropPayload = { [weak self] payload in
-            self?.handleDropPayload(payload) ?? false
+            guard let self else { return false }
+            let accepted = self.handleDropPayload(payload)
+            if accepted {
+                self.wasRevealedByDrag = false
+                self.pendingEmptyDismissTask?.cancel()
+                self.pendingEmptyDismissTask = nil
+            }
+            return accepted
         }
 
         windowController.onDragSessionActiveChanged = { [weak self] isActive in

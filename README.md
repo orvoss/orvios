@@ -12,7 +12,7 @@ Maps Force Touch **Stage 2 Force Click** on a MacBook or Magic Trackpad to a nat
 - Zero latency on normal left clicks and drags.
 - Swallows Stage 2 pressure events so macOS Look Up / Quick Look does not pop up.
 - Cancels the pending left-click on release so links do not also navigate the current tab.
-- Configurable trigger timing (**On Force Click** vs **On Release**), drag tolerance, modifier key preservation (e.g. `Shift + Force Click`), optional extra haptic feedback, and per-app exclusions.
+- Configurable trigger timing (**On Force Click** vs **On Release**), drag tolerance, modifier key preservation (e.g. `Shift + Force Click`), optional extra haptic feedback, automatic pause during screenshot / screen-capture overlays, and per-app exclusions.
 - Self-healing `CGEventTap` with automatic Accessibility permission detection.
 
 ### Mouse Fix
@@ -111,8 +111,8 @@ Lightweight macOS key remappings (Karabiner-lite) without a DriverKit system ext
 ### File Shelf
 A lightweight floating staging space for holding files, folders, images, URLs, and text snippets across windows, apps, and macOS Spaces.
 
-- **Zero-friction triggers:** Reveal automatically on drag (screen-edge hover, shake-to-reveal, or modifier-hold), via global hotkey (`⌥⌘F` by default), or from the menu bar strip.
-- **Native drag-and-drop & Quick Actions:** Accepts local file references without duplicating files, materializes promised files and snippets into managed temporary storage, and supports dragging out individual items or stacks, Quick Look preview, copy, Share Sheet, and Reveal in Finder.
+- **Zero-friction triggers:** Shake to pop open a compact floating Dropover-style shelf right beside your cursor (with optional modifier-hold, screen-edge hover, global hotkey `⌥⌘F`, or menu bar toggle).
+- **Native drag-and-drop & Quick Actions:** Compact frosted card with hero thumbnail / fanned multi-file stack, expandable item browser, Quick Look (`Space`), copy (`⌘C`), Share Sheet, Reveal in Finder, and automatic temporary-file cleanup.
 - **Smart lifecycle:** Configurable auto-remove after drag-out, auto-hide when empty, expiration timers, persistence across restarts, and automatic temporary-file cleanup.
 
 ### Keyboard Clean Lock

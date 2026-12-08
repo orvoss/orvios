@@ -23,7 +23,14 @@ public struct ScreenRegionSelection: Sendable, Equatable {
 public final class RegionSelectionOverlayController {
     private static let minimumSelectionPoints: CGFloat = 6
 
-    public private(set) var isSelecting: Bool = false
+    /// `true` while any `RegionSelectionOverlayController` has an interactive capture overlay on screen.
+    public private(set) static var isAnySelectionActive: Bool = false
+
+    public private(set) var isSelecting: Bool = false {
+        didSet {
+            Self.isAnySelectionActive = isSelecting
+        }
+    }
 
     private var overlayWindows: [RegionOverlayWindow] = []
     private var completionHandler: (@MainActor (ScreenRegionSelection?) -> Void)?

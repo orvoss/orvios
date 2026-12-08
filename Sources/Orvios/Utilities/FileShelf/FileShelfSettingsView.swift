@@ -82,8 +82,22 @@ public struct FileShelfSettingsView: View {
 
     private var triggersSection: some View {
         Section("Auto-Reveal During Drag") {
+            Toggle("Shake Pointer to Reveal", isOn: $utility.configuration.revealOnShakeDuringDrag)
+            Text("Quickly wiggle the pointer back and forth while dragging to pop open a floating shelf right beside your cursor.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Toggle("Hold Modifier Key During Drag", isOn: $utility.configuration.revealOnModifierDuringDrag)
+            if utility.configuration.revealOnModifierDuringDrag {
+                Picker("Reveal Modifier", selection: $utility.configuration.dragRevealModifier) {
+                    ForEach(ShelfDragModifier.allCases) { modifier in
+                        Text(modifier.displayName).tag(modifier)
+                    }
+                }
+            }
+
             Toggle("Screen-Edge Hover", isOn: $utility.configuration.revealOnEdgeHoverDuringDrag)
-            Text("Reveal the shelf automatically when dragging files near your preferred screen edge.")
+            Text("Optionally reveal the shelf when dragging files all the way to a screen edge.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -103,27 +117,13 @@ public struct FileShelfSettingsView: View {
                     )
                 }
             }
-
-            Toggle("Shake Pointer to Reveal", isOn: $utility.configuration.revealOnShakeDuringDrag)
-            Text("Quickly wiggle the pointer back and forth while dragging to pop open the shelf.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Toggle("Hold Modifier Key During Drag", isOn: $utility.configuration.revealOnModifierDuringDrag)
-            if utility.configuration.revealOnModifierDuringDrag {
-                Picker("Reveal Modifier", selection: $utility.configuration.dragRevealModifier) {
-                    ForEach(ShelfDragModifier.allCases) { modifier in
-                        Text(modifier.displayName).tag(modifier)
-                    }
-                }
-            }
         }
         .disabled(!utility.isEnabled)
     }
 
     private var placementSection: some View {
         Section("Placement & Appearance") {
-            Picker("Preferred Edge", selection: $utility.configuration.preferredEdge) {
+            Picker("Shelf Position", selection: $utility.configuration.preferredEdge) {
                 ForEach(ShelfEdge.allCases) { edge in
                     Text(edge.displayName).tag(edge)
                 }

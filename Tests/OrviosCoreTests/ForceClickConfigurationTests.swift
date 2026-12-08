@@ -34,6 +34,7 @@ final class ForceClickConfigurationTests: XCTestCase {
             preserveModifierKeys: true,
             extraHapticFeedback: true,
             dragTolerancePoints: 12.5,
+            disableDuringScreenCapture: false,
             excludedBundleIdentifiers: ["com.apple.Preview"],
             toggleShortcut: shortcut
         )
@@ -56,6 +57,7 @@ final class ForceClickConfigurationTests: XCTestCase {
         """
         let decoded = try JSONDecoder().decode(ForceClickConfiguration.self, from: Data(legacyJSON.utf8))
         XCTAssertNil(decoded.toggleShortcut)
+        XCTAssertTrue(decoded.disableDuringScreenCapture)
         XCTAssertEqual(decoded.excludedBundleIdentifiers, ["com.apple.Preview"])
     }
 

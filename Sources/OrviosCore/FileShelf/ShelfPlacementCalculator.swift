@@ -64,7 +64,7 @@ public struct ShelfRect: Codable, Equatable, Hashable, Sendable {
 /// Pure-Swift frame and screen-edge calculator for the floating File Shelf panel.
 public enum ShelfPlacementCalculator {
     public static let defaultEdgeInset: Double = 12.0
-    public static let defaultCursorOffset: Double = 24.0
+    public static let defaultCursorOffset: Double = 16.0
 
     /// Computes the panel frame for `edge` with the requested `width` and `height`,
     /// always clamped so the resulting rectangle fits completely inside `visibleBounds`.
@@ -140,6 +140,23 @@ public enum ShelfPlacementCalculator {
         let y = Swift.min(Swift.max(rect.y, minY), Swift.max(minY, maxY))
 
         return ShelfRect(x: x, y: y, width: clampedWidth, height: clampedHeight)
+    }
+
+    /// Resizes `currentFrame` to `newWidth` × `newHeight` while preserving its top-center anchor
+    /// and clamping cleanly inside `visibleBounds` (used when expanding/collapsing the floating card).
+    public static func resizedInPlace(
+        from currentFrame: ShelfRect,
+        newWidth: Double,
+        newHeight: Double,
+        visibleBounds: ShelfRect,
+        edgeInset: Double = defaultEdgeInset
+    ) -> ShelfRect {
+        let clampedWidth = Swift.min(Swift.max(1, newWidth), Swift.max(1, visibleBounds.width))
+        let clampedHeight = Swift.min(Swift.max(1, newHeight), Swift.max(1, visibleBounds.height))
+        let originX = currentFrame.midX - clampedWidth / 2
+        let originY = currentFrame.maxY - clampedHeight
+        let raw = ShelfRect(x: originX, y: originY, width: clampedWidth, height: clampedHeight)
+        return clamp(raw, into: visibleBounds, inset: max(0, edgeInset))
     }
 
     /// Picks the index of the screen containing `point`, or the nearest screen if `point` lies outside all screens.
