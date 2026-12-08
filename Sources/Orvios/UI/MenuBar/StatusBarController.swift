@@ -181,13 +181,16 @@ public final class StatusBarController: NSObject {
         let desiredSet = Set(desiredIDs)
 
         for existingID in Array(pinnedStatusItems.keys) where !desiredSet.contains(existingID) {
-            if activePinnedUtilityID == existingID {
-                dismissPinnedPopover()
-            }
             if let item = pinnedStatusItems.removeValue(forKey: existingID) {
                 NSStatusBar.system.removeStatusItem(item)
             }
             pinnedBadgeViews.removeValue(forKey: existingID)?.removeFromSuperview()
+            if activePinnedUtilityID == existingID {
+                dismissPinnedPopoverOnly()
+                if !isPanelVisible {
+                    removeDismissMonitors()
+                }
+            }
         }
 
         for utilityID in desiredIDs {
@@ -329,7 +332,7 @@ public final class StatusBarController: NSObject {
         menu.addItem(.separator())
 
         let unpinItem = NSMenuItem(
-            title: "Unpin from Menu Bar",
+            title: "Hide from Menu Bar",
             action: #selector(handleUnpinUtilityMenuItem(_:)),
             keyEquivalent: ""
         )
@@ -377,6 +380,7 @@ public final class StatusBarController: NSObject {
 
         let rootView = PinnedUtilityPopoverView(
             registry: registry,
+            preferences: preferences,
             utilityID: utilityID,
             onOpenSettings: { [weak self] id in
                 self?.dismissAllPopovers()

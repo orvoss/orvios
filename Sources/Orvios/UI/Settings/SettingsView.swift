@@ -59,6 +59,12 @@ public struct SettingsView: View {
                         HStack(spacing: 6) {
                             Label(utility.descriptor.name, systemImage: utility.descriptor.symbolName)
                             Spacer(minLength: 4)
+                            if preferences.isUtilityEffectivelyPinned(utility.id) {
+                                Image(systemName: "pin.fill")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                    .help("Shown in Menu Bar")
+                            }
                             statusIndicator(for: utility)
                         }
                         .tag(SettingsSection.utility(utility.id))
@@ -71,6 +77,7 @@ public struct SettingsView: View {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .environment(preferences)
         .frame(minWidth: 620, minHeight: 440)
     }
 

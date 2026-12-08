@@ -248,6 +248,8 @@ public struct MaccySettingsView: View {
 
     private var menuBarSection: some View {
         Section {
+            UtilityMenuBarPinToggle(utilityID: utility.id, utilityName: utility.descriptor.name)
+
             if utility.isMaccySandboxed {
                 LabeledContent("Maccy's Menu Bar Icon") {
                     if utility.isMaccyPreferencesBlocked {
@@ -291,7 +293,7 @@ public struct MaccySettingsView: View {
                 }
             }
         } header: {
-            Text("Menu Bar Consolidation")
+            Text("Menu Bar")
         }
     }
 

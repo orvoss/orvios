@@ -204,6 +204,8 @@ public struct KeepAwakeSettingsView: View {
 
     private var menuBarSection: some View {
         Section("Menu Bar") {
+            UtilityMenuBarPinToggle(utilityID: utility.id, utilityName: utility.descriptor.name)
+
             Toggle(
                 "Show Timer or Active Indicator When Pinned",
                 isOn: $utility.configuration.showStatusInMenuBarWhenPinned

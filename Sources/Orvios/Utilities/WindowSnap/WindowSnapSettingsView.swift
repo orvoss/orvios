@@ -14,6 +14,7 @@ public struct WindowSnapSettingsView: View {
     public var body: some View {
         Form {
             statusSection
+            UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             modifierDragSection
             edgeSnapSection
             gapsSection

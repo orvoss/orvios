@@ -72,10 +72,12 @@ public struct SystemTelemetrySettingsView: View {
         }
     }
 
-    // MARK: - Menu Bar Readout
+    // MARK: - Menu Bar
 
     private var menuBarSection: some View {
-        Section("Menu Bar Readout") {
+        Section("Menu Bar") {
+            UtilityMenuBarPinToggle(utilityID: utility.id, utilityName: utility.descriptor.name)
+
             Picker("Pinned Metric", selection: $utility.configuration.menuBarMetric) {
                 ForEach(MenuBarTelemetryMetric.allCases) { metric in
                     Text(metric.displayName)

@@ -481,6 +481,8 @@ public struct DeskflowSettingsView: View {
 
     private var menuBarSection: some View {
         Section {
+            UtilityMenuBarPinToggle(utilityID: utility.id, utilityName: utility.descriptor.name)
+
             VStack(alignment: .leading, spacing: 8) {
                 Text("Deskflow.app adds its own icon to the macOS menu bar while running. You can tuck it behind orvios's divider using Menu Bar Hider, or select Headless Core (deskflow-core) above to avoid Deskflow's menu bar icon entirely.")
                     .font(.caption)
@@ -494,7 +496,7 @@ public struct DeskflowSettingsView: View {
                 .disabled(utility.onOpenMenuBarHiderSettings == nil)
             }
         } header: {
-            Text("Clean Menu Bar")
+            Text("Menu Bar")
         }
     }
 

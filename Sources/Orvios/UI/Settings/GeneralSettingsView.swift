@@ -73,10 +73,28 @@ public struct GeneralSettingsView: View {
 
                 Toggle("Close Utility Bar After Quick Toggle", isOn: $preferences.autoCloseAfterQuickToggle)
 
-                Toggle("Allow Pinning Utilities to Menu Bar", isOn: $preferences.allowPinningToMenuBar)
-                Text("Keep a single orvios icon by default. Enable this to pin individual utilities directly to the menu bar.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                let pinnedCount = preferences.pinningState.effectivePinnedIDs(
+                    registeredIDs: registry.entries.map(\.id)
+                ).count
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Individual Menu Bar Icons")
+                        Text(
+                            pinnedCount == 0
+                                ? "Use the pin button below or the “Show in Menu Bar” toggle in any utility to show it individually."
+                                : "\(pinnedCount) \(pinnedCount == 1 ? "utility is" : "utilities are") shown individually in the menu bar."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if pinnedCount > 0 {
+                        Button("Hide All") {
+                            preferences.unpinAllUtilities()
+                        }
+                        .controlSize(.small)
+                    }
+                }
             }
 
             Section("boring.notch Integration") {
@@ -119,23 +137,21 @@ public struct GeneralSettingsView: View {
 
                         Spacer()
 
-                        if preferences.allowPinningToMenuBar {
-                            let isPinned = preferences.isUtilityPinned(utility.id)
-                            Button {
-                                preferences.toggleUtilityPinned(utility.id)
-                            } label: {
-                                Image(systemName: isPinned ? "pin.fill" : "pin")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundStyle(isPinned ? Color.accentColor : .secondary)
-                                    .frame(width: 22, height: 22)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                            .fill(isPinned ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .help(isPinned ? "Unpin from Menu Bar" : "Pin to Menu Bar")
+                        let isPinned = preferences.isUtilityEffectivelyPinned(utility.id)
+                        Button {
+                            preferences.toggleUtilityPinned(utility.id)
+                        } label: {
+                            Image(systemName: isPinned ? "pin.fill" : "pin")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(isPinned ? Color.accentColor : .secondary)
+                                .frame(width: 22, height: 22)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .fill(isPinned ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.05))
+                                )
                         }
+                        .buttonStyle(.plain)
+                        .help(isPinned ? "Hide from Menu Bar" : "Show in Menu Bar")
 
                         Button("Configure") {
                             onSelectUtility(utility.id)

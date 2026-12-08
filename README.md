@@ -2,7 +2,7 @@
 
 A lightweight, modular macOS menu bar utility hub.
 
-**orvios** keeps a single icon in your menu bar by default. Click it to reveal a floating utility bar with individual icons for each utility — click a utility icon to open its inline controls, or Option-click / right-click to toggle it on the spot. If you prefer direct menu bar access for specific utilities, you can enable **Allow Pinning Utilities to Menu Bar** in **Settings → General** (off by default) and pin any individual utility to its own menu bar item.
+**orvios** keeps a single icon in your menu bar by default. Click it to reveal a floating utility bar with individual icons for each utility — click a utility icon to open its inline controls, or Option-click / right-click to toggle it on the spot. Every utility also has a **Show in Menu Bar** toggle (in its popover, its Settings page, tile right-click menu, and **Settings → General**) so you can show any individual utility directly in the macOS menu bar on its own.
 
 ## Included Utilities
 

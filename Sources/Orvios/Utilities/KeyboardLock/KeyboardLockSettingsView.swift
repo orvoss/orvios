@@ -14,6 +14,7 @@ public struct KeyboardLockSettingsView: View {
             if !utility.permissionManager.isTrusted || utility.lastErrorMessage != nil {
                 permissionSection
             }
+            UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             cleaningBehaviorSection
             hudSection
             shortcutSection

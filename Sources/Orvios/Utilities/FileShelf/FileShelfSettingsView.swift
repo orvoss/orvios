@@ -11,6 +11,7 @@ public struct FileShelfSettingsView: View {
     public var body: some View {
         Form {
             headerSection
+            UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             shortcutSection
             triggersSection
             placementSection

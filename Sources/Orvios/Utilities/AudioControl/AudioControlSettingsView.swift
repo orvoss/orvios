@@ -151,15 +151,17 @@ public struct AudioControlSettingsView: View {
 
     private var menuBarSection: some View {
         Section("Menu Bar") {
+            UtilityMenuBarPinToggle(utilityID: utility.id, utilityName: utility.descriptor.name)
+
             Toggle(
                 "Show Muted Badge When Pinned",
                 isOn: $utility.configuration.showStatusInMenuBarWhenPinned
             )
+            .disabled(!utility.isEnabled)
             Text("Displays “Muted” alongside the pinned icon whenever your microphone is muted.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .disabled(!utility.isEnabled)
     }
 
     private var headerTint: Color {

@@ -41,6 +41,8 @@ public struct BatteryLimitSettingsView: View {
                 .padding(.vertical, 2)
             }
 
+            UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
+
             if !utility.snapshot.hasBattery {
                 Section("Hardware") {
                     Text("This Mac does not have an internal battery. Charge Limit is available on MacBook laptops.")

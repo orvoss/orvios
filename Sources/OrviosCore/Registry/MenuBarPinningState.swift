@@ -1,14 +1,23 @@
 import Foundation
 
-/// Pure-Swift model for opt-in pinning of individual utilities directly to the macOS menu bar.
-/// Disabled by default so orvios keeps a single menu bar icon unless the user enables pinning.
+/// Pure-Swift model for pinning individual utilities directly to the macOS menu bar.
+/// Empty by default so orvios keeps a single menu bar icon until the user toggles specific utilities on.
 public struct MenuBarPinningState: Equatable, Codable, Sendable {
     public var isEnabled: Bool
     public var pinnedUtilityIDs: [String]
 
-    public init(isEnabled: Bool = false, pinnedUtilityIDs: [String] = []) {
+    public init(isEnabled: Bool = true, pinnedUtilityIDs: [String] = []) {
         self.isEnabled = isEnabled
         self.pinnedUtilityIDs = Self.deduplicated(pinnedUtilityIDs)
+    }
+
+    /// Migrates legacy persisted states where the old global switch was turned off,
+    /// ensuring previously hidden pins don't unexpectedly appear while per-utility toggles work immediately.
+    public func normalizedForPerUtilityToggles() -> MenuBarPinningState {
+        guard isEnabled else {
+            return MenuBarPinningState(isEnabled: true, pinnedUtilityIDs: [])
+        }
+        return MenuBarPinningState(isEnabled: true, pinnedUtilityIDs: pinnedUtilityIDs)
     }
 
     /// Returns whether `utilityID` is marked as pinned in user preferences, regardless of the global switch.
@@ -30,6 +39,11 @@ public struct MenuBarPinningState: Equatable, Codable, Sendable {
         } else {
             pinnedUtilityIDs.removeAll { $0 == utilityID }
         }
+    }
+
+    /// Removes all utilities from the individual menu bar pin list.
+    public mutating func unpinAll() {
+        pinnedUtilityIDs.removeAll()
     }
 
     /// Toggles the pinned preference for `utilityID` and returns the new pinned state.

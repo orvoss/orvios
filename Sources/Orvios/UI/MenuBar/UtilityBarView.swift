@@ -79,9 +79,19 @@ public struct UtilityBarView: View {
                 Divider()
                     .opacity(0.75)
 
-                selected.makePopoverView(openSettings: {
-                    onOpenSettings(selected.id)
-                })
+                VStack(spacing: 0) {
+                    selected.makePopoverView(openSettings: {
+                        onOpenSettings(selected.id)
+                    })
+
+                    Divider()
+                        .opacity(0.6)
+
+                    UtilityPopoverPinFooter(
+                        utilityID: selected.id,
+                        preferences: preferences
+                    )
+                }
                 .id(selected.id)
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
@@ -146,8 +156,7 @@ public struct UtilityBarView: View {
             utility: utility,
             isSelected: isSelected,
             clickBehavior: preferences.tileClickBehavior,
-            allowPinning: preferences.allowPinningToMenuBar,
-            isPinned: preferences.isUtilityPinned(utility.id),
+            isPinned: preferences.isUtilityEffectivelyPinned(utility.id),
             onPrimaryAction: { optionPressed in
                 handlePrimaryTileAction(utility: utility, optionPressed: optionPressed)
             },
@@ -513,17 +522,20 @@ private struct UpdateBarBannerView: View {
 /// Standalone translucent popover wrapper shown when a user clicks an individually pinned utility in the menu bar.
 public struct PinnedUtilityPopoverView: View {
     @Bindable var registry: UtilityRegistry
+    let preferences: AppPreferences
     let utilityID: String
     let onOpenSettings: (_ utilityID: String?) -> Void
     let onContentSizeChange: (CGSize) -> Void
 
     public init(
         registry: UtilityRegistry,
+        preferences: AppPreferences,
         utilityID: String,
         onOpenSettings: @escaping (_ utilityID: String?) -> Void,
         onContentSizeChange: @escaping (CGSize) -> Void
     ) {
         self.registry = registry
+        self.preferences = preferences
         self.utilityID = utilityID
         self.onOpenSettings = onOpenSettings
         self.onContentSizeChange = onContentSizeChange
@@ -534,9 +546,19 @@ public struct PinnedUtilityPopoverView: View {
 
         Group {
             if let utility = registry.utility(withID: utilityID) {
-                utility.makePopoverView(openSettings: {
-                    onOpenSettings(utility.id)
-                })
+                VStack(spacing: 0) {
+                    utility.makePopoverView(openSettings: {
+                        onOpenSettings(utility.id)
+                    })
+
+                    Divider()
+                        .opacity(0.6)
+
+                    UtilityPopoverPinFooter(
+                        utilityID: utility.id,
+                        preferences: preferences
+                    )
+                }
                 .id(utility.id)
             } else {
                 EmptyView()

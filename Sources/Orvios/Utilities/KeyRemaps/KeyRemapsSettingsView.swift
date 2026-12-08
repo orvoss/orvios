@@ -21,6 +21,7 @@ public struct KeyRemapsSettingsView: View {
     public var body: some View {
         Form {
             headerSection
+            UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             capsLockSection
             modifierPresetsSection
             keyboardTargetingSection

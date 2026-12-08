@@ -15,6 +15,7 @@ public struct ForceClickSettingsView: View {
     public var body: some View {
         Form {
             statusSection
+            UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             behaviorSection
             excludedAppsSection
             diagnosticsSection

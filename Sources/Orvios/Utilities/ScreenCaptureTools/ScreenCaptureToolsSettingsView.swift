@@ -11,6 +11,7 @@ public struct ScreenCaptureToolsSettingsView: View {
     public var body: some View {
         Form {
             headerSection
+            UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             shortcutsSection
             ocrOptionsSection
             colorPickerOptionsSection

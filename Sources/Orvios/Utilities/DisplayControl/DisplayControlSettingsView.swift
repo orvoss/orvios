@@ -135,14 +135,16 @@ public struct DisplayControlSettingsView: View {
 
     private var menuBarSection: some View {
         Section("Menu Bar") {
+            UtilityMenuBarPinToggle(utilityID: utility.id, utilityName: utility.descriptor.name)
+
             Toggle(
                 "Show Brightness Percentage When Pinned",
                 isOn: $utility.configuration.showBrightnessInMenuBarWhenPinned
             )
+            .disabled(!utility.isEnabled)
             Text("Shows the primary external monitor's brightness next to the pinned Display Control icon.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .disabled(!utility.isEnabled)
     }
 }

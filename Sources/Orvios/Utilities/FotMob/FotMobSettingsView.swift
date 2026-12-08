@@ -260,17 +260,19 @@ public struct FotMobSettingsView: View {
 
     private var menuBarSection: some View {
         Section("Menu Bar") {
+            UtilityMenuBarPinToggle(utilityID: utility.id, utilityName: utility.descriptor.name)
+
             Picker("Pinned Display", selection: $utility.configuration.menuBarStyle) {
                 ForEach(FotMobMenuBarStyle.allCases) { style in
                     Text(style.displayName).tag(style)
                 }
             }
+            .disabled(!utility.isEnabled)
 
             Text(utility.configuration.menuBarStyle.summaryText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .disabled(!utility.isEnabled)
     }
 
     // MARK: - Refresh Schedule

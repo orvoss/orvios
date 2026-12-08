@@ -6,7 +6,6 @@ public struct UtilityIconTileView: View {
     let utility: any OrviosUtility
     let isSelected: Bool
     let clickBehavior: UtilityTileClickBehavior
-    let allowPinning: Bool
     let isPinned: Bool
     let onPrimaryAction: (_ optionPressed: Bool) -> Void
     let onToggleEnabled: () -> Void
@@ -38,7 +37,7 @@ public struct UtilityIconTileView: View {
 
                     statusBadgeDot
 
-                    if allowPinning && isPinned {
+                    if isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: 7, weight: .bold))
                             .foregroundStyle(.white)
@@ -84,10 +83,8 @@ public struct UtilityIconTileView: View {
             Button(isSelected ? "Hide Controls" : "Show Controls") {
                 onInspect()
             }
-            if allowPinning {
-                Button(isPinned ? "Unpin from Menu Bar" : "Pin to Menu Bar") {
-                    onTogglePin()
-                }
+            Button(isPinned ? "Hide from Menu Bar" : "Show in Menu Bar") {
+                onTogglePin()
             }
             Divider()
             Button("Settings…") {

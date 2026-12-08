@@ -67,15 +67,17 @@ public struct SpeedtestSettingsView: View {
             .disabled(!utility.isEnabled)
 
             Section("Menu Bar") {
+                UtilityMenuBarPinToggle(utilityID: utility.id, utilityName: utility.descriptor.name)
+
                 Toggle(
                     "Show Speed in Menu Bar When Pinned",
                     isOn: $utility.configuration.showSpeedInMenuBarWhenPinned
                 )
+                .disabled(!utility.isEnabled)
                 Text("Shows the live speed during a test and the latest result afterwards, next to the pinned icon.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            .disabled(!utility.isEnabled)
 
             Section("Custom Server") {
                 VStack(alignment: .leading, spacing: 6) {

@@ -14,6 +14,7 @@ public struct WindowSwitcherSettingsView: View {
     public var body: some View {
         Form {
             statusSection
+            UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             shortcutSection
             filteringSection
             previewsSection

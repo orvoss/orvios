@@ -104,7 +104,7 @@ public final class AppPreferences {
         }
     }
 
-    /// Opt-in per-utility menu bar pinning state (disabled by default).
+    /// Per-utility individual menu bar visibility state (empty by default so orvios keeps one icon).
     public var pinningState: MenuBarPinningState {
         didSet {
             guard pinningState != oldValue else { return }
@@ -113,11 +113,6 @@ public final class AppPreferences {
             }
             onChanged?()
         }
-    }
-
-    public var allowPinningToMenuBar: Bool {
-        get { pinningState.isEnabled }
-        set { pinningState.isEnabled = newValue }
     }
 
     public func isUtilityPinned(_ utilityID: String) -> Bool {
@@ -129,11 +124,19 @@ public final class AppPreferences {
     }
 
     public func setUtilityPinned(_ pinned: Bool, id utilityID: String) {
+        if pinned && !pinningState.isEnabled {
+            pinningState.isEnabled = true
+        }
         pinningState.setPinned(pinned, for: utilityID)
     }
 
     public func toggleUtilityPinned(_ utilityID: String) {
-        pinningState.togglePinned(for: utilityID)
+        let next = !isUtilityEffectivelyPinned(utilityID)
+        setUtilityPinned(next, id: utilityID)
+    }
+
+    public func unpinAllUtilities() {
+        pinningState.unpinAll()
     }
 
     /// Opt-in: hides the main orvios menu bar icon while boring.notch is running.
@@ -175,7 +178,7 @@ public final class AppPreferences {
 
         if let pinningData = defaults.data(forKey: Keys.menuBarPinningState),
            let decoded = try? JSONDecoder().decode(MenuBarPinningState.self, from: pinningData) {
-            self.pinningState = decoded
+            self.pinningState = decoded.normalizedForPerUtilityToggles()
         } else {
             self.pinningState = MenuBarPinningState()
         }

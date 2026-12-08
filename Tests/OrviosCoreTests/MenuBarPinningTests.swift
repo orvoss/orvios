@@ -3,16 +3,30 @@ import XCTest
 @testable import OrviosCore
 
 final class MenuBarPinningTests: XCTestCase {
-    func testDefaultsAreDisabledAndEmpty() {
+    func testDefaultsAreEnabledAndEmpty() {
         let state = MenuBarPinningState()
-        XCTAssertFalse(state.isEnabled)
+        XCTAssertTrue(state.isEnabled)
         XCTAssertTrue(state.pinnedUtilityIDs.isEmpty)
         XCTAssertFalse(state.isEffectivelyPinned("speedtest"))
         XCTAssertEqual(state.effectivePinnedIDs(registeredIDs: ["speedtest", "battery-charge-limit"]), [])
     }
 
-    func testPinningPreservesPreferenceWhenGlobalSwitchIsOff() {
+    func testPerUtilityToggleWorksImmediatelyByDefault() {
         var state = MenuBarPinningState()
+        state.setPinned(true, for: "speedtest")
+
+        XCTAssertTrue(state.isPinned("speedtest"))
+        XCTAssertTrue(state.isEffectivelyPinned("speedtest"))
+        XCTAssertEqual(state.effectivePinnedIDs(registeredIDs: ["speedtest", "keep-awake"]), ["speedtest"])
+
+        state.setPinned(false, for: "speedtest")
+        XCTAssertFalse(state.isPinned("speedtest"))
+        XCTAssertFalse(state.isEffectivelyPinned("speedtest"))
+        XCTAssertEqual(state.effectivePinnedIDs(registeredIDs: ["speedtest", "keep-awake"]), [])
+    }
+
+    func testPinningPreservesPreferenceWhenExplicitlyDisabled() {
+        var state = MenuBarPinningState(isEnabled: false)
         state.setPinned(true, for: "speedtest")
 
         XCTAssertTrue(state.isPinned("speedtest"))
@@ -22,10 +36,18 @@ final class MenuBarPinningTests: XCTestCase {
         state.isEnabled = true
         XCTAssertTrue(state.isEffectivelyPinned("speedtest"))
         XCTAssertEqual(state.effectivePinnedIDs(registeredIDs: ["speedtest"]), ["speedtest"])
+    }
 
-        state.isEnabled = false
-        XCTAssertTrue(state.isPinned("speedtest"))
-        XCTAssertFalse(state.isEffectivelyPinned("speedtest"))
+    func testNormalizedForPerUtilityTogglesClearsLegacyHiddenPins() {
+        let legacyDisabled = MenuBarPinningState(isEnabled: false, pinnedUtilityIDs: ["speedtest"])
+        let migratedDisabled = legacyDisabled.normalizedForPerUtilityToggles()
+        XCTAssertTrue(migratedDisabled.isEnabled)
+        XCTAssertTrue(migratedDisabled.pinnedUtilityIDs.isEmpty)
+
+        let legacyEnabled = MenuBarPinningState(isEnabled: true, pinnedUtilityIDs: ["speedtest", "fotmob"])
+        let migratedEnabled = legacyEnabled.normalizedForPerUtilityToggles()
+        XCTAssertTrue(migratedEnabled.isEnabled)
+        XCTAssertEqual(migratedEnabled.pinnedUtilityIDs, ["speedtest", "fotmob"])
     }
 
     func testEffectivePinnedIDsFollowRegistrationOrderAndIgnoreUnknownIDs() {
@@ -39,6 +61,10 @@ final class MenuBarPinningTests: XCTestCase {
         XCTAssertEqual(state.effectivePinnedIDs(registeredIDs: ["a", "b", "c"]), ["a"])
         XCTAssertTrue(state.togglePinned(for: "c"))
         XCTAssertEqual(state.effectivePinnedIDs(registeredIDs: ["a", "b", "c"]), ["a", "c"])
+
+        state.unpinAll()
+        XCTAssertTrue(state.pinnedUtilityIDs.isEmpty)
+        XCTAssertEqual(state.effectivePinnedIDs(registeredIDs: ["a", "b", "c"]), [])
     }
 
     func testCodableRoundTrip() throws {
