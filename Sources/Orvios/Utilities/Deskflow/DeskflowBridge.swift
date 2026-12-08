@@ -3,16 +3,63 @@ import Darwin
 import Foundation
 import OrviosCore
 
+/// Thread-safe bounded ring buffer capturing the trailing stderr output of `deskflow-core`.
+private final class StderrTailBuffer: @unchecked Sendable {
+    private static let maxBytes = 4096
+    private let lock = NSLock()
+    private var buffer = Data()
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        buffer.append(data)
+        if buffer.count > Self.maxBytes {
+            buffer.removeFirst(buffer.count - Self.maxBytes)
+        }
+        lock.unlock()
+    }
+
+    func lastDiagnosticLine() -> String? {
+        lock.lock()
+        let copy = buffer
+        lock.unlock()
+        guard !copy.isEmpty, let text = String(data: copy, encoding: .utf8) else { return nil }
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard let last = lines.last else { return nil }
+        return String(last.prefix(240))
+    }
+}
+
 /// Thread-safe holder for an orvios-managed `deskflow-core` subprocess so both
 /// `terminationHandler` (background queue) and `deinit` (`nonisolated`) can access it safely.
 private final class ManagedProcessBox: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
+    private var lastStderr: String?
 
     func set(_ newProcess: Process?) {
         lock.lock()
         process = newProcess
+        if newProcess != nil {
+            lastStderr = nil
+        }
         lock.unlock()
+    }
+
+    func setLastStderr(_ line: String?) {
+        lock.lock()
+        lastStderr = line
+        lock.unlock()
+    }
+
+    var lastStderrLine: String? {
+        lock.lock()
+        let value = lastStderr
+        lock.unlock()
+        return value
     }
 
     func current() -> Process? {
@@ -59,7 +106,12 @@ public final class DeskflowBridge {
     public static let releasesURL = URL(string: DeskflowConfigParser.releasesURLString)
 
     /// Invoked on the main actor when an orvios-managed headless `deskflow-core` exits.
-    public var onManagedCoreExited: ((Int32) -> Void)?
+    /// Parameters: `(terminationStatus, lastStderrLine)`.
+    public var onManagedCoreExited: ((Int32, String?) -> Void)?
+
+    public var lastCoreStderrLine: String? {
+        managedProcessBox.lastStderrLine
+    }
 
     private let managedProcessBox = ManagedProcessBox()
 
@@ -220,23 +272,44 @@ public final class DeskflowBridge {
         process.executableURL = binaryURL
         process.arguments = arguments
         process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+
+        let stderrPipe = Pipe()
+        let stderrBuffer = StderrTailBuffer()
+        process.standardError = stderrPipe
+        stderrPipe.fileHandleForReading.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+            } else {
+                stderrBuffer.append(chunk)
+            }
+        }
 
         let box = managedProcessBox
         process.terminationHandler = { [weak self] terminatedProcess in
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            let tail = stderrBuffer.lastDiagnosticLine()
+            try? stderrPipe.fileHandleForReading.close()
+            box.setLastStderr(tail)
             let wasManaged = box.clearIfMatching(terminatedProcess)
             guard wasManaged else { return }
             let status = terminatedProcess.terminationStatus
             Task { @MainActor [weak self] in
-                self?.onManagedCoreExited?(status)
+                self?.onManagedCoreExited?(status, tail)
             }
         }
 
+        // Register before `run()` so an immediate exit cannot race ahead of `managedProcessBox.set`.
+        managedProcessBox.set(process)
         do {
             try process.run()
-            managedProcessBox.set(process)
+            try? stderrPipe.fileHandleForWriting.close()
             return .success(())
         } catch {
+            stderrPipe.fileHandleForReading.readabilityHandler = nil
+            try? stderrPipe.fileHandleForReading.close()
+            try? stderrPipe.fileHandleForWriting.close()
+            managedProcessBox.clearIfMatching(process)
             return .failure(LaunchError(message: "Could not launch deskflow-core: \(error.localizedDescription)"))
         }
     }
@@ -305,7 +378,7 @@ public final class DeskflowBridge {
     private nonisolated static func detectCoreDaemonRunningSync() -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        process.arguments = ["-x", DeskflowConfigParser.coreExecutableName]
+        process.arguments = ["-u", String(getuid()), "-x", DeskflowConfigParser.coreExecutableName]
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
@@ -328,7 +401,7 @@ public final class DeskflowBridge {
         guard detectCoreDaemonRunningSync() else { return false }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        process.arguments = ["-TERM", "-x", DeskflowConfigParser.coreExecutableName]
+        process.arguments = ["-TERM", "-u", String(getuid()), "-x", DeskflowConfigParser.coreExecutableName]
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
 
@@ -393,10 +466,10 @@ public final class DeskflowBridge {
             }
         }
 
-        // 3. Fallback to UserDefaults suite if plist was not found and not permission-denied
+        // 3. Fallback to persistent domain if plist was not found and not permission-denied
         if plistSettings == nil && !sawPermissionDenied,
-           let suite = UserDefaults(suiteName: DeskflowConfigParser.bundleIdentifier) {
-            let parsed = DeskflowConfigParser.parse(plistDictionary: suite.dictionaryRepresentation())
+           let domain = UserDefaults.standard.persistentDomain(forName: DeskflowConfigParser.bundleIdentifier) {
+            let parsed = DeskflowConfigParser.parse(plistDictionary: domain)
             if parsed != DeskflowParsedSettings() {
                 plistSettings = parsed
             }

@@ -122,6 +122,25 @@ public enum HIDKeyMappingCompiler {
         return preservedOriginals + normalizedOverrides
     }
 
+    /// Filters out mappings left behind by an unclean previous exit (such as an orphaned
+    /// `CapsLock → F18` Hyper Key bridge or previously applied orvios mappings) so they are
+    /// never mistakenly captured as the user's pre-existing hardware snapshot.
+    public static func sanitizeOriginalSnapshot(
+        _ snapshot: [HIDKeyMappingPair],
+        previouslyAppliedByOrvios: [HIDKeyMappingPair] = []
+    ) -> [HIDKeyMappingPair] {
+        let poisonedSet = Set(previouslyAppliedByOrvios)
+        return normalize(snapshot).filter { pair in
+            if pair.source == .capsLock && pair.destination == hyperTriggerHIDKey {
+                return false
+            }
+            if poisonedSet.contains(pair) {
+                return false
+            }
+            return true
+        }
+    }
+
     /// Parses raw `UserKeyMapping` dictionaries (read from IOKit or `hidutil`) into typed pairs.
     public static func parseMappings(from dictionaries: [[String: UInt64]]) -> [HIDKeyMappingPair] {
         let parsed = dictionaries.compactMap { dict -> HIDKeyMappingPair? in

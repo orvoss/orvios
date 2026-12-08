@@ -167,22 +167,33 @@ public struct AudioControlPopoverView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 2)
+            } else if devices.count <= 4 {
+                deviceRowsList(devices: devices, activeID: activeID, isInput: isInput, onSelect: onSelect)
             } else {
                 ScrollView {
-                    VStack(spacing: 2) {
-                        ForEach(devices) { device in
-                            deviceRow(
-                                device: device,
-                                isActive: device.id == activeID,
-                                isPreferredLock: isInput && utility.configuration.preferredInputDeviceUID == device.uid,
-                                isInput: isInput
-                            ) {
-                                onSelect(device)
-                            }
-                        }
-                    }
+                    deviceRowsList(devices: devices, activeID: activeID, isInput: isInput, onSelect: onSelect)
                 }
-                .frame(maxHeight: 116)
+                .frame(height: 116)
+            }
+        }
+    }
+
+    private func deviceRowsList(
+        devices: [AudioDeviceInfo],
+        activeID: UInt32?,
+        isInput: Bool,
+        onSelect: @escaping (AudioDeviceInfo) -> Void
+    ) -> some View {
+        VStack(spacing: 2) {
+            ForEach(devices) { device in
+                deviceRow(
+                    device: device,
+                    isActive: device.id == activeID,
+                    isPreferredLock: isInput && utility.configuration.preferredInputDeviceUID == device.uid,
+                    isInput: isInput
+                ) {
+                    onSelect(device)
+                }
             }
         }
     }

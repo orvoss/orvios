@@ -51,6 +51,7 @@ public final class DisplayMediaKeyEventTap {
 
     private nonisolated(unsafe) var eventTap: CFMachPort?
     private nonisolated(unsafe) var runLoopSource: CFRunLoopSource?
+    private var swallowedKeyCodes: Set<Int> = []
 
     public init() {}
 
@@ -106,6 +107,7 @@ public final class DisplayMediaKeyEventTap {
             CFMachPortInvalidate(tap)
             eventTap = nil
         }
+        swallowedKeyCodes.removeAll()
         isRunning = false
     }
 
@@ -113,6 +115,7 @@ public final class DisplayMediaKeyEventTap {
 
     private func handleEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            swallowedKeyCodes.removeAll()
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
@@ -159,10 +162,21 @@ public final class DisplayMediaKeyEventTap {
 
         let fineStep = event.flags.contains(.maskAlternate) && event.flags.contains(.maskShift)
 
-        // Only trigger action on keyDown (and key repeat), but check whether keyUp should also be swallowed.
+        // Trigger action on keyDown (and key repeat), and swallow the matching keyUp
+        // whenever keyDown was handled so macOS doesn't act on an orphaned release event.
         if isKeyDown {
             let handled = onMediaKey?(DisplayMediaKeyEvent(kind: kind, fineStep: fineStep)) ?? false
-            return handled ? nil : Unmanaged.passUnretained(event)
+            if handled {
+                swallowedKeyCodes.insert(keyCode)
+                return nil
+            } else {
+                swallowedKeyCodes.remove(keyCode)
+                return Unmanaged.passUnretained(event)
+            }
+        }
+
+        if isKeyUp, swallowedKeyCodes.remove(keyCode) != nil {
+            return nil
         }
 
         return Unmanaged.passUnretained(event)

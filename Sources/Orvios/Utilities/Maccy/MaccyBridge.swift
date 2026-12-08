@@ -60,8 +60,12 @@ public enum MaccyTriggerResult: Equatable, Sendable {
 public final class MaccyBridge {
     public static let websiteURL = URL(string: "https://maccy.app")
 
-    private static let launchSettleDelay: Duration = .milliseconds(350)
+    private static let launchPollInterval: Duration = .milliseconds(50)
+    private static let launchMaxPollAttempts: Int = 50 // ~2.5s
+    private static let postLaunchSettleDelay: Duration = .milliseconds(250)
     private static let dismissSettleDelay: Duration = .milliseconds(80)
+    private static let modifierReleasePollInterval: Duration = .milliseconds(20)
+    private static let modifierReleaseMaxAttempts: Int = 12 // ~240ms
 
     public init() {}
 
@@ -93,11 +97,60 @@ public final class MaccyBridge {
         runningApplication() != nil
     }
 
-    /// Reads installation, run state, and preferences in one pass.
+    /// Lightweight initial state (app presence + running status only, no blocking plist disk I/O)
+    /// suitable for synchronous startup on `@MainActor`.
+    public func quickState() -> MaccyBridgeState {
+        let applicationURL = installedApplicationURL()
+        return MaccyBridgeState(
+            applicationURL: applicationURL,
+            isRunning: isRunning,
+            preferences: MaccyPreferencesSnapshot(),
+            preferencesSourcePath: nil,
+            isSandboxed: false,
+            hasAppStoreReceipt: false,
+            preferencesAccess: .unavailable
+        )
+    }
+
+    /// Reads installation, run state, and preferences off `@MainActor` so container plist I/O
+    /// and TCC checks never stall the UI thread.
+    public func readCurrentState() async -> MaccyBridgeState {
+        let applicationURL = installedApplicationURL()
+        let running = isRunning
+        let containerDir = containerDirectoryURL
+        let containerPlist = containerPreferencesURL
+        let directPlist = directPreferencesURL
+
+        let preferences = await Task.detached(priority: .utility) {
+            Self.readPreferencesOffMain(
+                applicationURL: applicationURL,
+                containerDirectoryURL: containerDir,
+                containerPreferencesURL: containerPlist,
+                directPreferencesURL: directPlist
+            )
+        }.value
+
+        return MaccyBridgeState(
+            applicationURL: applicationURL,
+            isRunning: running,
+            preferences: preferences.snapshot,
+            preferencesSourcePath: preferences.sourcePath,
+            isSandboxed: preferences.isSandboxed,
+            hasAppStoreReceipt: preferences.hasAppStoreReceipt,
+            preferencesAccess: preferences.access
+        )
+    }
+
+    /// Synchronous convenience read for tests or explicit call sites.
     public func currentState() -> MaccyBridgeState {
         let applicationURL = installedApplicationURL()
         let running = isRunning
-        let preferences = readPreferences(applicationURL: applicationURL)
+        let preferences = Self.readPreferencesOffMain(
+            applicationURL: applicationURL,
+            containerDirectoryURL: containerDirectoryURL,
+            containerPreferencesURL: containerPreferencesURL,
+            directPreferencesURL: directPreferencesURL
+        )
         return MaccyBridgeState(
             applicationURL: applicationURL,
             isRunning: running,
@@ -111,7 +164,7 @@ public final class MaccyBridge {
 
     // MARK: - Preferences
 
-    private struct PreferencesRead {
+    private struct PreferencesRead: Sendable {
         let snapshot: MaccyPreferencesSnapshot
         let sourcePath: String?
         let isSandboxed: Bool
@@ -119,8 +172,9 @@ public final class MaccyBridge {
         let access: MaccyPreferencesAccess
     }
 
-    private struct PreferencesCandidate {
-        let url: URL
+    private struct ReadablePreferencesCandidate {
+        let snapshot: MaccyPreferencesSnapshot
+        let sourcePath: String
         let isContainer: Bool
         let modificationDate: Date
     }
@@ -143,55 +197,77 @@ public final class MaccyBridge {
         )
     }
 
-    /// Picks the most recently modified of the sandboxed-container plist and the direct plist,
-    /// falling back to `UserDefaults(suiteName:)` when neither can be read.
-    private func readPreferences(applicationURL: URL?) -> PreferencesRead {
+    /// Attempts to read both the sandboxed-container plist and the direct plist without pre-gating
+    /// on `fileExists(atPath:)` (which hides `EPERM`/`EACCES` under macOS App Data TCC).
+    /// Picks the most recently modified readable plist, or explicitly surfaces `.permissionDenied`
+    /// if the container plist was blocked by macOS.
+    private nonisolated static func readPreferencesOffMain(
+        applicationURL: URL?,
+        containerDirectoryURL: URL,
+        containerPreferencesURL: URL,
+        directPreferencesURL: URL
+    ) -> PreferencesRead {
         let fileManager = FileManager.default
         let hasAppStoreReceipt = applicationURL.map {
             fileManager.fileExists(atPath: $0.appendingPathComponent("Contents/_MASReceipt/receipt").path)
         } ?? false
 
-        let candidates = [
+        let containerExists = fileManager.fileExists(atPath: containerDirectoryURL.path)
+        let entries: [(url: URL, isContainer: Bool)] = [
             (url: containerPreferencesURL, isContainer: true),
             (url: directPreferencesURL, isContainer: false)
         ]
-        .compactMap { entry -> PreferencesCandidate? in
-            guard fileManager.fileExists(atPath: entry.url.path) else { return nil }
-            let date = (try? entry.url.resourceValues(forKeys: [.contentModificationDateKey]))?
-                .contentModificationDate ?? .distantPast
-            return PreferencesCandidate(url: entry.url, isContainer: entry.isContainer, modificationDate: date)
-        }
-        .sorted { $0.modificationDate > $1.modificationDate }
 
-        let containerExists = fileManager.fileExists(atPath: containerDirectoryURL.path)
+        var readableCandidates: [ReadablePreferencesCandidate] = []
+        var containerPermissionDenied = false
 
-        for candidate in candidates {
+        for entry in entries {
             do {
-                let data = try Data(contentsOf: candidate.url)
+                let data = try Data(contentsOf: entry.url)
                 guard let snapshot = MaccyDefaultsParser.parse(plistData: data) else {
                     continue
                 }
-                return PreferencesRead(
-                    snapshot: snapshot,
-                    sourcePath: candidate.url.path,
-                    isSandboxed: hasAppStoreReceipt || candidate.isContainer,
-                    hasAppStoreReceipt: hasAppStoreReceipt,
-                    access: .readable
+                let date = (try? entry.url.resourceValues(forKeys: [.contentModificationDateKey]))?
+                    .contentModificationDate ?? .distantPast
+                readableCandidates.append(
+                    ReadablePreferencesCandidate(
+                        snapshot: snapshot,
+                        sourcePath: entry.url.path,
+                        isContainer: entry.isContainer,
+                        modificationDate: date
+                    )
                 )
             } catch {
                 if MaccyDefaultsParser.isPermissionDeniedError(error) {
-                    // The newest plist exists but macOS App Data TCC blocked reading it.
-                    // Surface this explicitly instead of falling back to a stale plist or
-                    // silently pretending Maccy uses its factory default.
-                    return PreferencesRead(
-                        snapshot: MaccyPreferencesSnapshot(),
-                        sourcePath: nil,
-                        isSandboxed: hasAppStoreReceipt || candidate.isContainer || containerExists,
-                        hasAppStoreReceipt: hasAppStoreReceipt,
-                        access: .permissionDenied
-                    )
+                    if entry.isContainer {
+                        containerPermissionDenied = true
+                    } else if readableCandidates.isEmpty {
+                        containerPermissionDenied = true
+                    }
                 }
             }
+        }
+
+        // If the sandboxed container plist was blocked by macOS App Data TCC, surface that
+        // explicitly rather than silently falling back to a stale legacy direct plist.
+        if containerPermissionDenied {
+            return PreferencesRead(
+                snapshot: MaccyPreferencesSnapshot(),
+                sourcePath: nil,
+                isSandboxed: true,
+                hasAppStoreReceipt: hasAppStoreReceipt,
+                access: .permissionDenied
+            )
+        }
+
+        if let newest = readableCandidates.max(by: { $0.modificationDate < $1.modificationDate }) {
+            return PreferencesRead(
+                snapshot: newest.snapshot,
+                sourcePath: newest.sourcePath,
+                isSandboxed: hasAppStoreReceipt || newest.isContainer,
+                hasAppStoreReceipt: hasAppStoreReceipt,
+                access: .readable
+            )
         }
 
         let fallbackSnapshot: MaccyPreferencesSnapshot
@@ -225,7 +301,7 @@ public final class MaccyBridge {
             _ = try? Data(contentsOf: targetURL)
         }.value
 
-        return currentState()
+        return await readCurrentState()
     }
 
     public func openFullDiskAccessSettings() {
@@ -306,8 +382,23 @@ public final class MaccyBridge {
         if !isRunning {
             guard autoLaunchIfNeeded else { return .notRunning }
             guard await launchMaccy() else { return .launchFailed }
-            // Give Maccy a moment to register its global shortcut after launch.
-            try? await Task.sleep(for: Self.launchSettleDelay)
+
+            // Poll until Maccy finishes launching (up to ~2.5s) before posting its shortcut,
+            // so a slow cold start doesn't leak a stray ⇧⌘C into the frontmost app.
+            var finishedLaunching = false
+            for _ in 0..<Self.launchMaxPollAttempts {
+                guard !Task.isCancelled else { return .notRunning }
+                if let app = runningApplication(), app.isFinishedLaunching {
+                    finishedLaunching = true
+                    break
+                }
+                try? await Task.sleep(for: Self.launchPollInterval)
+            }
+            guard !Task.isCancelled else { return .notRunning }
+            guard finishedLaunching else { return .launchFailed }
+
+            // Give Maccy a brief settle margin after finishing launch to register its hotkey.
+            try? await Task.sleep(for: Self.postLaunchSettleDelay)
             guard !Task.isCancelled else { return .notRunning }
         }
 
@@ -315,13 +406,33 @@ public final class MaccyBridge {
         try? await Task.sleep(for: Self.dismissSettleDelay)
         guard !Task.isCancelled else { return .notRunning }
 
+        // If invoked via an extra orvios global hotkey, wait briefly for conflicting physical
+        // modifiers (not part of Maccy's shortcut) to be released so they don't corrupt the combo.
+        await waitForConflictingPhysicalModifiersToRelease(targetModifiers: shortcut.modifiers)
+        guard !Task.isCancelled else { return .notRunning }
+
         return postShortcut(shortcut) ? .posted : .eventCreationFailed
     }
 
-    /// Posts the key press at the HID tap, which is where another app's Carbon
-    /// `RegisterEventHotKey` shortcut reliably sees it.
+    private func waitForConflictingPhysicalModifiersToRelease(targetModifiers: GlobalHotkey.Modifiers) async {
+        let relevantMask: CGEventFlags = [.maskCommand, .maskShift, .maskAlternate, .maskControl]
+        let desiredFlags = Self.cgEventFlags(from: targetModifiers)
+
+        for _ in 0..<Self.modifierReleaseMaxAttempts {
+            let physical = CGEventSource.flagsState(.hidSystemState).intersection(relevantMask)
+            let conflicting = physical.subtracting(desiredFlags)
+            if conflicting.isEmpty {
+                return
+            }
+            try? await Task.sleep(for: Self.modifierReleasePollInterval)
+            if Task.isCancelled { return }
+        }
+    }
+
+    /// Posts the key press at the HID tap using an isolated `.privateState` event source so
+    /// residual physical modifier flags don't bleed into the synthesized shortcut.
     private func postShortcut(_ shortcut: GlobalHotkey) -> Bool {
-        let source = CGEventSource(stateID: .hidSystemState)
+        let source = CGEventSource(stateID: .privateState) ?? CGEventSource(stateID: .hidSystemState)
         let keyCode = CGKeyCode(truncatingIfNeeded: shortcut.keyCode)
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)

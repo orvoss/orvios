@@ -230,4 +230,95 @@ final class MenuBarHiderTests: XCTestCase {
         // Subsequent evaluation returns false
         XCTAssertFalse(sm.evaluateAutoRehide(now: t0.addingTimeInterval(20.0)))
     }
+
+    // MARK: - Divider X-Order Validation & First-Enable Setup
+
+    func testDividerOrderValidationAndSafeSpacerLengths() {
+        // Valid left-to-right order: alwaysHidden (800) < hidden (900) < toggle (1000)
+        XCTAssertEqual(
+            MenuBarHiderStateMachine.validateDividerOrder(
+                toggleMinX: 1000,
+                hiddenDividerMinX: 900,
+                alwaysHiddenDividerMinX: 800,
+                useAlwaysHiddenSection: true
+            ),
+            .valid
+        )
+
+        // Hidden divider dragged to the right of toggle (1050 >= 1000): must refuse 10,000pt expansion.
+        let hiddenSwapped = MenuBarHiderStateMachine.validateDividerOrder(
+            toggleMinX: 1000,
+            hiddenDividerMinX: 1050,
+            alwaysHiddenDividerMinX: 800,
+            useAlwaysHiddenSection: true
+        )
+        XCTAssertEqual(hiddenSwapped, .hiddenDividerRightOfToggle)
+        XCTAssertEqual(
+            MenuBarHiderStateMachine.safeDividerLengths(
+                for: .collapsed,
+                useAlwaysHiddenSection: true,
+                orderStatus: hiddenSwapped
+            ),
+            MenuBarDividerLengths(
+                hidden: MenuBarHiderStateMachine.compactDividerLength,
+                alwaysHidden: MenuBarHiderStateMachine.compactDividerLength
+            )
+        )
+
+        // Always-hidden divider dragged to the right of hidden divider (950 >= 900).
+        let alwaysSwapped = MenuBarHiderStateMachine.validateDividerOrder(
+            toggleMinX: 1000,
+            hiddenDividerMinX: 900,
+            alwaysHiddenDividerMinX: 950,
+            useAlwaysHiddenSection: true
+        )
+        XCTAssertEqual(alwaysSwapped, .alwaysHiddenDividerRightOfHidden)
+        XCTAssertEqual(
+            MenuBarHiderStateMachine.safeDividerLengths(
+                for: .collapsed,
+                useAlwaysHiddenSection: true,
+                orderStatus: alwaysSwapped
+            ),
+            MenuBarDividerLengths(
+                hidden: MenuBarHiderStateMachine.collapsedSpacerLength,
+                alwaysHidden: MenuBarHiderStateMachine.compactDividerLength
+            )
+        )
+
+        // When always-hidden section is disabled, alwaysHiddenDividerMinX is ignored.
+        XCTAssertEqual(
+            MenuBarHiderStateMachine.validateDividerOrder(
+                toggleMinX: 1000,
+                hiddenDividerMinX: 900,
+                alwaysHiddenDividerMinX: 1200,
+                useAlwaysHiddenSection: false
+            ),
+            .valid
+        )
+
+        // Unknown positions (e.g. before initial AppKit layout) default to valid.
+        XCTAssertEqual(
+            MenuBarHiderStateMachine.validateDividerOrder(
+                toggleMinX: nil,
+                hiddenDividerMinX: nil,
+                alwaysHiddenDividerMinX: nil,
+                useAlwaysHiddenSection: false
+            ),
+            .valid
+        )
+    }
+
+    func testExpandForSetupRevealsDividersWithoutAutoRehideDeadline() {
+        var sm = MenuBarHiderStateMachine()
+        let config = MenuBarHiderConfiguration(isEnabled: true, autoRehideEnabled: true, autoRehideDelaySeconds: 8)
+        _ = sm.toggleHidden()
+        _ = sm.scheduleAutoRehide(now: Date(timeIntervalSince1970: 1_000), config: config)
+        XCTAssertNotNil(sm.scheduledAutoRehideDeadline)
+
+        XCTAssertEqual(sm.expandForSetup(useAlwaysHiddenSection: false), .expandedHidden)
+        XCTAssertNil(sm.scheduledAutoRehideDeadline)
+
+        XCTAssertEqual(sm.expandForSetup(useAlwaysHiddenSection: true), .expandedAll)
+        XCTAssertNil(sm.scheduledAutoRehideDeadline)
+    }
 }

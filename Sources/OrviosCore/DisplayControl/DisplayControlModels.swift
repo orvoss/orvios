@@ -134,6 +134,7 @@ public struct ExternalDisplayState: Identifiable, Equatable, Codable, Sendable {
     public let modelNumber: UInt32
     public let serialNumber: UInt32
     public var supportsDDC: Bool
+    public var supportsAudioVolume: Bool
     public var controlMode: DisplayControlMode
     public var brightness: Double
     public var contrast: Double
@@ -151,6 +152,7 @@ public struct ExternalDisplayState: Identifiable, Equatable, Codable, Sendable {
         modelNumber: UInt32 = 0,
         serialNumber: UInt32 = 0,
         supportsDDC: Bool = false,
+        supportsAudioVolume: Bool = false,
         controlMode: DisplayControlMode = .softwareGamma,
         brightness: Double = 0.75,
         contrast: Double = 0.75,
@@ -167,6 +169,7 @@ public struct ExternalDisplayState: Identifiable, Equatable, Codable, Sendable {
         self.modelNumber = modelNumber
         self.serialNumber = serialNumber
         self.supportsDDC = supportsDDC
+        self.supportsAudioVolume = supportsAudioVolume
         self.controlMode = controlMode
         self.brightness = min(max(brightness, 0), 1)
         self.contrast = min(max(contrast, 0), 1)
@@ -177,9 +180,38 @@ public struct ExternalDisplayState: Identifiable, Equatable, Codable, Sendable {
         self.maxVolumeRaw = max(1, maxVolumeRaw)
     }
 
-    public static func makeProfileKey(vendor: UInt32, model: UInt32, serial: UInt32, name: String) -> String {
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UInt32.self, forKey: .id)
+        self.profileKey = try container.decode(String.self, forKey: .profileKey)
+        self.name = try container.decode(String.self, forKey: .name)
+        self.vendorNumber = try container.decodeIfPresent(UInt32.self, forKey: .vendorNumber) ?? 0
+        self.modelNumber = try container.decodeIfPresent(UInt32.self, forKey: .modelNumber) ?? 0
+        self.serialNumber = try container.decodeIfPresent(UInt32.self, forKey: .serialNumber) ?? 0
+        self.supportsDDC = try container.decodeIfPresent(Bool.self, forKey: .supportsDDC) ?? false
+        self.supportsAudioVolume = try container.decodeIfPresent(Bool.self, forKey: .supportsAudioVolume) ?? false
+        self.controlMode = try container.decodeIfPresent(DisplayControlMode.self, forKey: .controlMode) ?? .softwareGamma
+        self.brightness = min(max(try container.decodeIfPresent(Double.self, forKey: .brightness) ?? 0.75, 0), 1)
+        self.contrast = min(max(try container.decodeIfPresent(Double.self, forKey: .contrast) ?? 0.75, 0), 1)
+        self.volume = min(max(try container.decodeIfPresent(Double.self, forKey: .volume) ?? 0.5, 0), 1)
+        self.isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        self.maxBrightnessRaw = max(1, try container.decodeIfPresent(UInt16.self, forKey: .maxBrightnessRaw) ?? 100)
+        self.maxContrastRaw = max(1, try container.decodeIfPresent(UInt16.self, forKey: .maxContrastRaw) ?? 100)
+        self.maxVolumeRaw = max(1, try container.decodeIfPresent(UInt16.self, forKey: .maxVolumeRaw) ?? 100)
+    }
+
+    public static func makeProfileKey(
+        vendor: UInt32,
+        model: UInt32,
+        serial: UInt32,
+        name: String,
+        location: String? = nil
+    ) -> String {
         if serial != 0 {
             return "\(vendor)-\(model)-\(serial)"
+        }
+        if let location, !location.isEmpty {
+            return "\(vendor)-\(model)-\(location)"
         }
         return "\(vendor)-\(model)-\(name.lowercased())"
     }

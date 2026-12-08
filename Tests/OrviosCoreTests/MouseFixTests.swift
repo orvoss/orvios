@@ -115,7 +115,7 @@ final class MouseFixTests: XCTestCase {
             configuration: config,
             frontmostBundleIdentifier: "com.apple.Safari"
         )
-        XCTAssertEqual(decision, .emitImmediate(deltaY: 6, deltaX: 0, stripShiftModifier: false))
+        XCTAssertEqual(decision, .emitImmediate(deltaY: 6, deltaX: 0, stripModifiers: []))
         XCTAssertFalse(engine.isAnimating)
     }
 
@@ -132,7 +132,80 @@ final class MouseFixTests: XCTestCase {
             configuration: config,
             frontmostBundleIdentifier: "com.apple.Safari"
         )
-        XCTAssertEqual(decision, .emitImmediate(deltaY: 0, deltaX: 2, stripShiftModifier: true))
+        XCTAssertEqual(decision, .emitImmediate(deltaY: 0, deltaX: 2, stripModifiers: [.shift]))
+    }
+
+    func testReverseHorizontalScrollCombinesCleanlyWithShiftScroll() {
+        let cases: [(revV: Bool, revH: Bool, expectedX: Int32)] = [
+            (false, false, -2),
+            (true,  false,  2),
+            (false, true,   2),
+            (true,  true,  -2)
+        ]
+
+        for testCase in cases {
+            var engine = SmoothScrollEngine()
+            let config = MouseFixConfiguration(
+                reverseScrollDirection: testCase.revV,
+                reverseHorizontalScroll: testCase.revH,
+                smoothnessPreset: .off,
+                shiftScrollAction: .horizontalScroll
+            )
+
+            let decision = engine.ingest(
+                ScrollWheelInput(deltaY: -2, modifiers: [.shift], timestamp: 1.0),
+                configuration: config,
+                frontmostBundleIdentifier: "com.apple.Safari"
+            )
+            XCTAssertEqual(
+                decision,
+                .emitImmediate(deltaY: 0, deltaX: testCase.expectedX, stripModifiers: [.shift]),
+                "Failed for revV=\(testCase.revV), revH=\(testCase.revH)"
+            )
+        }
+    }
+
+    func testActiveScrollModifiersAreStrippedOnImmediateAndSmoothFrames() {
+        // Immediate mode: Option + Scroll (fast scroll) strips .option.
+        var immediateEngine = SmoothScrollEngine()
+        let immediateConfig = MouseFixConfiguration(
+            reverseScrollDirection: false,
+            smoothnessPreset: .off,
+            optionScrollAction: .fastScroll,
+            controlScrollAction: .precisionScroll
+        )
+
+        let optDecision = immediateEngine.ingest(
+            ScrollWheelInput(deltaY: 2, modifiers: [.option], timestamp: 1.0),
+            configuration: immediateConfig,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(optDecision, .emitImmediate(deltaY: 5, deltaX: 0, stripModifiers: [.option]))
+
+        let ctrlDecision = immediateEngine.ingest(
+            ScrollWheelInput(deltaY: 4, modifiers: [.control], timestamp: 1.1),
+            configuration: immediateConfig,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(ctrlDecision, .emitImmediate(deltaY: 1, deltaX: 0, stripModifiers: [.control]))
+
+        // Smooth mode: emitted frames carry stripModifiers = [.option] until settled.
+        var smoothEngine = SmoothScrollEngine()
+        let smoothConfig = MouseFixConfiguration(
+            reverseScrollDirection: false,
+            smoothnessPreset: .regular,
+            optionScrollAction: .fastScroll
+        )
+        let smoothDecision = smoothEngine.ingest(
+            ScrollWheelInput(deltaY: 1, modifiers: [.option], timestamp: 2.0),
+            configuration: smoothConfig,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(smoothDecision, .animateSmoothly)
+
+        let firstFrame = smoothEngine.advance(dt: 1.0 / 60.0, configuration: smoothConfig)
+        XCTAssertEqual(firstFrame?.phase, .began)
+        XCTAssertEqual(firstFrame?.stripModifiers, [.option])
     }
 
     func testZoomModifierEmitsZoomSteps() {
@@ -455,5 +528,133 @@ final class MouseFixTests: XCTestCase {
         )
         XCTAssertEqual(down, .passThrough)
         XCTAssertEqual(machine.phase, .idle)
+    }
+
+    func testSimultaneousExtraButtonPressDoesNotCorruptInFlightGesture() throws {
+        var machine = MouseButtonGestureStateMachine()
+        let config = MouseFixConfiguration(dragThresholdPoints: 30.0, holdDurationMs: 300.0)
+        let origin = PointerPoint(x: 400, y: 400)
+
+        // Start a Middle-button press (arms hold timer and drag monitoring).
+        let middleDown = machine.process(
+            event: .buttonDown(button: .middle, location: origin, timestamp: 1.0),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertTrue(middleDown.consumeOriginalEvent)
+        XCTAssertTrue(machine.hasActivePress)
+        let holdTimer = try XCTUnwrap(middleDown.scheduleHoldTimer)
+
+        // Press and release Button 4 while Middle is still held down -> must pass through without
+        // firing Button 4's action, cancelling Middle's hold timer, or clobbering Middle's phase.
+        let sideDown = machine.process(
+            event: .buttonDown(button: .button4, location: origin, timestamp: 1.05),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(sideDown, .passThrough)
+        XCTAssertTrue(machine.hasActivePress)
+
+        let sideUp = machine.process(
+            event: .buttonUp(button: .button4, location: origin, timestamp: 1.08),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(sideUp, .passThrough)
+
+        // Middle's hold timer still fires cleanly and Middle's buttonUp stays balanced & consumed.
+        let holdFired = machine.process(
+            event: .holdTimerFired(button: .middle, token: holdTimer.token),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertEqual(holdFired.performAction, .showDesktop)
+
+        let middleUp = machine.process(
+            event: .buttonUp(button: .middle, location: origin, timestamp: 1.4),
+            configuration: config,
+            frontmostBundleIdentifier: "com.apple.Safari"
+        )
+        XCTAssertTrue(middleUp.consumeOriginalEvent)
+        XCTAssertEqual(machine.phase, .idle)
+        XCTAssertFalse(machine.hasActivePress)
+    }
+
+    func testSimultaneousButtonPressDuringDragScrollPreservesDragScrollSession() {
+        var machine = MouseButtonGestureStateMachine()
+        let config = MouseFixConfiguration(dragToScrollButton: .button6)
+        let origin = PointerPoint(x: 500, y: 500)
+
+        _ = machine.process(event: .buttonDown(button: .button6, location: origin, timestamp: 1.0), configuration: config, frontmostBundleIdentifier: nil)
+        let drag1 = machine.process(
+            event: .buttonDragged(button: .button6, location: PointerPoint(x: 500, y: 520), timestamp: 1.02),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertNotNil(drag1.dragScrollDelta)
+
+        // Simultaneous press of Button 4 passes through without terminating drag-scroll.
+        let otherDown = machine.process(
+            event: .buttonDown(button: .button4, location: PointerPoint(x: 500, y: 520), timestamp: 1.03),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertEqual(otherDown, .passThrough)
+
+        let otherUp = machine.process(
+            event: .buttonUp(button: .button4, location: PointerPoint(x: 500, y: 520), timestamp: 1.04),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertEqual(otherUp, .passThrough)
+
+        // Button 6 drag-scroll continues and ends cleanly on Button 6 release.
+        let drag2 = machine.process(
+            event: .buttonDragged(button: .button6, location: PointerPoint(x: 500, y: 540), timestamp: 1.05),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertEqual(drag2.dragScrollDelta?.deltaY, 20)
+
+        let up = machine.process(
+            event: .buttonUp(button: .button6, location: PointerPoint(x: 500, y: 540), timestamp: 1.08),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertTrue(up.consumeOriginalEvent)
+        XCTAssertTrue(up.endDragScroll)
+        XCTAssertEqual(machine.phase, .idle)
+    }
+
+    func testDragExceedingJitterThresholdCancelsHoldTimer() throws {
+        var machine = MouseButtonGestureStateMachine()
+        let config = MouseFixConfiguration(dragThresholdPoints: 30.0, holdDurationMs: 300.0)
+        let origin = PointerPoint(x: 400, y: 400)
+
+        let down = machine.process(
+            event: .buttonDown(button: .middle, location: origin, timestamp: 1.0),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        let holdTimer = try XCTUnwrap(down.scheduleHoldTimer)
+
+        // Dragging 12pt (> 6pt jitter threshold, < 30pt drag gesture threshold) cancels hold timer.
+        let drag = machine.process(
+            event: .buttonDragged(button: .middle, location: PointerPoint(x: 412, y: 400), timestamp: 1.05),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertTrue(drag.consumeOriginalEvent)
+        XCTAssertTrue(drag.cancelHoldTimer)
+        XCTAssertNil(drag.performAction)
+
+        // Even if the stale hold timer callback fires afterward, it must NOT perform the hold action.
+        let lateHold = machine.process(
+            event: .holdTimerFired(button: .middle, token: holdTimer.token),
+            configuration: config,
+            frontmostBundleIdentifier: nil
+        )
+        XCTAssertNil(lateHold.performAction)
+        XCTAssertEqual(lateHold, .passThrough)
     }
 }

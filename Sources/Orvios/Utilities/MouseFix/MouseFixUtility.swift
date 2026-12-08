@@ -31,6 +31,9 @@ public final class MouseFixUtility: OrviosUtility {
             if configuration.toggleShortcut != oldValue.toggleShortcut {
                 reconcileHotkey()
             }
+            if configuration.isEnabled != oldValue.isEnabled {
+                reconcileDeviceMonitor()
+            }
             if configuration.isEnabled != oldValue.isEnabled
                 || configuration.pointerMode != oldValue.pointerMode
                 || configuration.pointerSensitivity != oldValue.pointerSensitivity
@@ -60,6 +63,8 @@ public final class MouseFixUtility: OrviosUtility {
     private let pointerController = MousePointerController()
     @ObservationIgnored
     private let hotkeyManager = GlobalHotkeyManager()
+    @ObservationIgnored
+    private var isStarted: Bool = false
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -111,7 +116,7 @@ public final class MouseFixUtility: OrviosUtility {
         let initialConfig = Self.loadConfiguration(from: defaults)
         self.configuration = initialConfig
         self.eventTap = MouseFixEventTap(configuration: initialConfig)
-        self.connectedMice = MouseDeviceMonitor.enumerateConnectedExternalMice()
+        self.connectedMice = initialConfig.isEnabled ? MouseDeviceMonitor.enumerateConnectedExternalMice() : []
 
         self.eventTap.onSmoothedScrollStarted = { [weak self] in
             self?.sessionScrollCount += 1
@@ -141,13 +146,15 @@ public final class MouseFixUtility: OrviosUtility {
     }
 
     public func start() {
+        isStarted = true
         reconcileHotkey()
-        deviceMonitor.start()
+        reconcileDeviceMonitor()
         applyPointerSettings()
         reconcileTapLifecycle()
     }
 
     public func stop() {
+        isStarted = false
         hotkeyManager.unregister()
         deviceMonitor.stop()
         eventTap.stop()
@@ -270,6 +277,14 @@ public final class MouseFixUtility: OrviosUtility {
     }
 
     // MARK: - Private
+
+    private func reconcileDeviceMonitor() {
+        if isStarted && configuration.isEnabled {
+            deviceMonitor.start()
+        } else {
+            deviceMonitor.stop()
+        }
+    }
 
     private func reconcileHotkey() {
         let succeeded = hotkeyManager.register(configuration.toggleShortcut)

@@ -16,6 +16,14 @@ public final class HyperKeyEventTap {
         .maskCommand
     ]
 
+    private nonisolated static let escapePreservedModifierMask: CGEventFlags = [
+        .maskControl,
+        .maskAlternate,
+        .maskShift,
+        .maskCommand,
+        .maskSecondaryFn
+    ]
+
     private final class LockedState: @unchecked Sendable {
         let lock = NSLock()
         var isActive: Bool = false
@@ -88,10 +96,47 @@ public final class HyperKeyEventTap {
         lockedState.lock.unlock()
     }
 
+    /// Resets any in-flight Hyper Key hold state cleanly (e.g. when Keyboard Clean Lock engages or disengages).
+    public func resetState() {
+        lockedState.lock.lock()
+        lockedState.stateMachine.reset()
+        lockedState.lock.unlock()
+    }
+
+    /// Verifies the underlying `CGEventTap` Mach port is still enabled; attempts re-enable once,
+    /// and stops the tap cleanly if macOS refuses to re-enable it.
+    @discardableResult
+    public func verifyTapHealth() -> Bool {
+        lockedState.lock.lock()
+        let tap = lockedState.eventTap
+        lockedState.lock.unlock()
+
+        guard isRunning, let tap else {
+            if isRunning {
+                stop()
+            }
+            return false
+        }
+
+        if CGEvent.tapIsEnabled(tap: tap) {
+            return true
+        }
+
+        CGEvent.tapEnable(tap: tap, enable: true)
+        if CGEvent.tapIsEnabled(tap: tap) {
+            return true
+        }
+
+        stop()
+        return false
+    }
+
     @discardableResult
     public func start() -> Bool {
         if isRunning {
-            return true
+            if verifyTapHealth() {
+                return true
+            }
         }
 
         let mask: CGEventMask =
@@ -125,6 +170,12 @@ public final class HyperKeyEventTap {
         runLoopSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+
+        guard CGEvent.tapIsEnabled(tap: tap) else {
+            stop()
+            return false
+        }
+
         isRunning = true
         return true
     }
@@ -156,12 +207,24 @@ public final class HyperKeyEventTap {
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             lockedState.lock.lock()
-            lockedState.stateMachine.reset()
             let tap = lockedState.eventTap
             lockedState.lock.unlock()
 
             if let tap {
+                if type == .tapDisabledByUserInput && CGEvent.tapIsEnabled(tap: tap) {
+                    return Unmanaged.passUnretained(event)
+                }
+
+                lockedState.lock.lock()
+                lockedState.stateMachine.reset()
+                lockedState.lock.unlock()
+
                 CGEvent.tapEnable(tap: tap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: tap) {
+                    Task { @MainActor [weak self] in
+                        self?.stop()
+                    }
+                }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -225,7 +288,8 @@ public final class HyperKeyEventTap {
             case .suppressTrigger:
                 return nil
             case .suppressTriggerAndEmitEscape:
-                Self.postSyntheticEscape()
+                let preservedFlags = event.flags.intersection(Self.escapePreservedModifierMask)
+                Self.postSyntheticEscape(flags: preservedFlags)
                 return nil
             }
 
@@ -234,7 +298,7 @@ public final class HyperKeyEventTap {
         }
     }
 
-    private nonisolated static func postSyntheticEscape() {
+    private nonisolated static func postSyntheticEscape(flags: CGEventFlags) {
         let source = CGEventSource(stateID: .hidSystemState)
         let escapeKey = CGKeyCode(HIDKeyMappingCompiler.escapeCGKeyCode)
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: escapeKey, keyDown: true),
@@ -243,8 +307,8 @@ public final class HyperKeyEventTap {
             return
         }
 
-        keyDown.flags = []
-        keyUp.flags = []
+        keyDown.flags = flags
+        keyUp.flags = flags
         keyDown.setIntegerValueField(.eventSourceUserData, value: OrviosSyntheticEvent.tag)
         keyUp.setIntegerValueField(.eventSourceUserData, value: OrviosSyntheticEvent.tag)
 

@@ -57,6 +57,12 @@ public struct MenuBarHiderSettingsView: View {
             Text("Adds a lightweight menu bar toggle and divider so you can tuck third-party icons out of sight until needed.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            if let warning = utility.dividerOrderWarning {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
         }
     }
 

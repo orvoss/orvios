@@ -299,4 +299,14 @@ final class ScreenCaptureToolsTests: XCTestCase {
         XCTAssertEqual(partialDecoded.maxColorHistoryCount, ScreenCaptureToolsConfiguration.minColorHistoryCount)
         XCTAssertEqual(partialDecoded.ocrLineBreakMode, .preserveLines)
     }
+
+    func testConfigurationDetectsDuplicateShortcuts() {
+        let shortcutA = GlobalHotkey(keyCode: 31, modifiers: [.command, .shift])
+        let shortcutB = GlobalHotkey(keyCode: 8, modifiers: [.command, .shift])
+
+        XCTAssertFalse(ScreenCaptureToolsConfiguration(ocrShortcut: nil, colorPickerShortcut: nil).hasDuplicateShortcuts)
+        XCTAssertFalse(ScreenCaptureToolsConfiguration(ocrShortcut: shortcutA, colorPickerShortcut: nil).hasDuplicateShortcuts)
+        XCTAssertFalse(ScreenCaptureToolsConfiguration(ocrShortcut: shortcutA, colorPickerShortcut: shortcutB).hasDuplicateShortcuts)
+        XCTAssertTrue(ScreenCaptureToolsConfiguration(ocrShortcut: shortcutA, colorPickerShortcut: shortcutA).hasDuplicateShortcuts)
+    }
 }

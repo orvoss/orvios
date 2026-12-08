@@ -108,6 +108,11 @@ public struct SpeedtestPopoverView: View {
                     }
                     Spacer(minLength: 0)
                 }
+            } else if case .downloading = utility.phase, let latency = utility.liveLatencyMilliseconds {
+                HStack(spacing: 6) {
+                    pill(label: "Latency", value: Self.formatLatency(latency))
+                    Spacer(minLength: 0)
+                }
             }
         }
     }

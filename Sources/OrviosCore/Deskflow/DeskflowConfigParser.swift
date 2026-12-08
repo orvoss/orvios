@@ -285,11 +285,35 @@ public enum DeskflowConfigParser {
     }
 
     /// Formats the bind address for `deskflow-core server --address`.
+    /// Preserves an explicit `:port`, `host:port`, or `[ipv6]:port` when already provided.
     public static func formatServerBindAddress(interface: String?, port: Int) -> String {
         guard let host = trimmedNonEmpty(interface) else {
             return ":\(port)"
         }
-        if host.contains(":") && !host.hasPrefix("[") {
+        if host.hasPrefix(":"),
+           let existingPort = Int(host.dropFirst()),
+           (1...65535).contains(existingPort) {
+            return host
+        }
+        if host.hasPrefix("[") {
+            if let closingBracket = host.firstIndex(of: "]") {
+                let remainder = host[host.index(after: closingBracket)...]
+                if remainder.hasPrefix(":"),
+                   let existingPort = Int(remainder.dropFirst()),
+                   (1...65535).contains(existingPort) {
+                    return host
+                }
+            }
+            return "\(host):\(port)"
+        }
+        let colonCount = host.filter { $0 == ":" }.count
+        if colonCount == 1,
+           let colonIndex = host.firstIndex(of: ":"),
+           let existingPort = Int(host[host.index(after: colonIndex)...]),
+           (1...65535).contains(existingPort) {
+            return host
+        }
+        if colonCount > 1 {
             return "[\(host)]:\(port)"
         }
         return "\(host):\(port)"
@@ -388,15 +412,15 @@ public enum DeskflowConfigParser {
     }
 
     /// Produces the compact text shown next to Deskflow's SF Symbol when pinned in the menu bar.
-    /// Returns `nil` when configured for icon-only presentation.
+    /// Returns `nil` when disabled or configured for icon-only presentation.
     public static func formatMenuBarTitle(
         snapshot: DeskflowStatusSnapshot,
         configuration: DeskflowConfiguration
     ) -> String? {
-        guard configuration.menuBarLabelStyle == .compactStatus else {
+        guard configuration.isEnabled, configuration.menuBarLabelStyle == .compactStatus else {
             return nil
         }
-        guard configuration.isEnabled, snapshot.isInstalled, snapshot.runState.isRunning else {
+        guard snapshot.isInstalled, snapshot.runState.isRunning else {
             return "Off"
         }
         let role = configuration.effectiveRole(detected: snapshot.settings.role)
@@ -606,7 +630,7 @@ public enum DeskflowConfigParser {
             "configpath"
         ])
 
-        // Determine operating role.
+        // Determine operating role (Deskflow writes string names or numeric enum values 1 = Server, 2 = Client).
         if let explicitRole = firstNonEmpty(in: values, keys: [
             "core.lastrole",
             "core.coremode",
@@ -620,9 +644,9 @@ public enum DeskflowConfigParser {
             "role"
         ]) {
             let lowered = explicitRole.lowercased()
-            if lowered == "server" || (lowered == "1" && values["core.lastrole"] != nil) {
+            if lowered == "server" || lowered == "1" {
                 settings.role = .server
-            } else if lowered == "client" || (lowered == "2" && values["core.lastrole"] != nil) {
+            } else if lowered == "client" || lowered == "2" {
                 settings.role = .client
             }
         }
@@ -670,7 +694,10 @@ public enum DeskflowConfigParser {
         into output: inout [String: Any]
     ) {
         guard depth < 6 else { return }
-        for (rawKey, value) in dictionary {
+        // Sort keys so flattening is completely deterministic regardless of Dictionary hash order.
+        let sortedKeys = dictionary.keys.sorted()
+        for rawKey in sortedKeys {
+            guard let value = dictionary[rawKey] else { continue }
             let normalized = normalizeKey(rawKey)
             let fullKey = prefix.map { "\($0).\(normalized)" } ?? normalized
             if let nested = value as? [String: Any] {
@@ -726,14 +753,25 @@ public enum DeskflowConfigParser {
         var inSingleQuotes = false
         var result = ""
         result.reserveCapacity(line.count)
+        var sawNonWhitespace = false
+        var previousWasWhitespace = true
 
         for char in line {
             if char == "\"" && !inSingleQuotes {
                 inDoubleQuotes.toggle()
             } else if char == "'" && !inDoubleQuotes {
                 inSingleQuotes.toggle()
-            } else if (char == "#" || char == ";") && !inDoubleQuotes && !inSingleQuotes {
+            } else if (char == "#" || char == ";")
+                && !inDoubleQuotes
+                && !inSingleQuotes
+                && (!sawNonWhitespace || previousWasWhitespace) {
                 break
+            }
+            if !char.isWhitespace {
+                sawNonWhitespace = true
+                previousWasWhitespace = false
+            } else {
+                previousWasWhitespace = true
             }
             result.append(char)
         }

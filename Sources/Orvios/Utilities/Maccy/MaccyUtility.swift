@@ -30,6 +30,7 @@ public final class MaccyUtility: OrviosUtility {
             guard configuration != oldValue else { return }
             persistConfiguration()
             if configuration.orviosTriggerShortcut != oldValue.orviosTriggerShortcut
+                || configuration.customPopupShortcut != oldValue.customPopupShortcut
                 || configuration.isEnabled != oldValue.isEnabled {
                 reconcileHotkey()
             }
@@ -55,6 +56,10 @@ public final class MaccyUtility: OrviosUtility {
 
     @ObservationIgnored
     private var triggerTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var refreshGeneration: UInt64 = 0
     @ObservationIgnored
     private var maintenanceTask: Task<Void, Never>?
     @ObservationIgnored
@@ -89,6 +94,12 @@ public final class MaccyUtility: OrviosUtility {
 
     public var effectiveShortcut: GlobalHotkey {
         resolvedShortcut.shortcut
+    }
+
+    /// `true` when the optional orvios trigger shortcut matches Maccy's popup shortcut,
+    /// which would otherwise cause an infinite self-triggering loop.
+    public var hasConflictingTriggerShortcut: Bool {
+        configuration.hasTriggerShortcutConflict(detected: bridgeState.preferences.popupShortcut)
     }
 
     public var healthState: UtilityHealthState {
@@ -133,7 +144,7 @@ public final class MaccyUtility: OrviosUtility {
         defaults: UserDefaults = .standard
     ) {
         let bridge = MaccyBridge()
-        let initialBridgeState = bridge.currentState()
+        let initialBridgeState = bridge.quickState()
         self.permissionManager = permissionManager
         self.defaults = defaults
         self.bridge = bridge
@@ -144,7 +155,8 @@ public final class MaccyUtility: OrviosUtility {
         )
 
         self.hotkeyManager.onHotKeyPressed = { [weak self] in
-            self?.openMaccyHistory()
+            guard let self, !self.hasConflictingTriggerShortcut else { return }
+            self.openMaccyHistory()
         }
     }
 
@@ -171,6 +183,8 @@ public final class MaccyUtility: OrviosUtility {
         hotkeyManager.unregister()
         triggerTask?.cancel()
         triggerTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
         maintenanceTask?.cancel()
         maintenanceTask = nil
         preferencesAccessTask?.cancel()
@@ -186,12 +200,23 @@ public final class MaccyUtility: OrviosUtility {
         reconcilePermissionWatching()
     }
 
-    /// Re-reads whether Maccy is installed / running and its preferences.
+    /// Re-reads whether Maccy is installed / running and its preferences off the main thread.
     public func refreshMaccyState() {
-        let newState = bridge.currentState()
-        guard newState != bridgeState else { return }
-        bridgeState = newState
-        onStateChange?()
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            guard let self else { return }
+            let newState = await self.bridge.readCurrentState()
+            guard !Task.isCancelled, self.refreshGeneration == generation else { return }
+            let shortcutChanged = newState.preferences.popupShortcut != self.bridgeState.preferences.popupShortcut
+            guard newState != self.bridgeState else { return }
+            self.bridgeState = newState
+            if shortcutChanged {
+                self.reconcileHotkey()
+            }
+            self.onStateChange?()
+        }
     }
 
     public func requestAccessibilityPermission() {
@@ -217,7 +242,7 @@ public final class MaccyUtility: OrviosUtility {
         }
         guard permissionManager.isTrusted else {
             lastActionMessage = "Grant Accessibility permission so orvios can open Maccy."
-            NotificationCenter.default.post(name: .orviosRequestDismissPopover, object: nil)
+            onStateChange?()
             return
         }
 
@@ -289,6 +314,7 @@ public final class MaccyUtility: OrviosUtility {
             self.isRequestingPreferencesAccess = false
             self.preferencesAccessTask = nil
             self.bridgeState = newState
+            self.reconcileHotkey()
             if newState.preferencesAccess == .permissionDenied {
                 self.lastActionMessage = "macOS still blocked reading Maccy’s settings. Grant Full Disk Access to orvios, or set Custom Popup Shortcut below."
             } else {
@@ -379,7 +405,10 @@ public final class MaccyUtility: OrviosUtility {
     // MARK: - Private
 
     private func reconcileHotkey() {
-        let shortcut = configuration.isEnabled ? configuration.orviosTriggerShortcut : nil
+        let candidate = configuration.isEnabled ? configuration.orviosTriggerShortcut : nil
+        // Refuse to register a global hotkey that equals Maccy's own popup shortcut so
+        // synthesizing Maccy's shortcut can never re-trigger orvios in a loop.
+        let shortcut = (candidate != nil && candidate == effectiveShortcut) ? nil : candidate
         let succeeded = hotkeyManager.register(shortcut)
         hotkeyRegistrationFailed = !succeeded && shortcut != nil
     }

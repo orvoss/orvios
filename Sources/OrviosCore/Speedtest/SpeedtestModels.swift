@@ -215,6 +215,12 @@ public struct SpeedtestThroughputCalculator: Sendable {
         samples.last?.bytesReceived ?? 0
     }
 
+    /// Bytes received after the baseline sample, matching `averageBitsPerSecond` and `elapsedSeconds`.
+    public var measuredBytes: Int64 {
+        guard let baseline, let latest = samples.last else { return 0 }
+        return max(0, latest.bytesReceived - baseline.bytesReceived)
+    }
+
     public var sampleCount: Int {
         samples.count
     }

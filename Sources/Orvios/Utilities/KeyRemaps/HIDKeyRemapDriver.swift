@@ -52,6 +52,7 @@ public struct HIDKeyRemapApplyResult: Equatable, Sendable {
 public final class HIDKeyRemapDriver: @unchecked Sendable {
     private static let ioKitFrameworkPath = "/System/Library/Frameworks/IOKit.framework/IOKit"
     private static let hidutilPath = "/usr/bin/hidutil"
+    private static let activeAppliedMarkerKey = "orvios.keyRemaps.activeHardwareMappings"
 
     private typealias CreateClientFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
     private typealias SetMatchingFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary?) -> Void
@@ -71,7 +72,12 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let defaults: UserDefaults
     private let symbols: IOKitSymbols?
+
+    /// Mappings persisted by an unclean previous session (crash / force-quit) so they are
+    /// stripped instead of poisoning the captured original hardware snapshot.
+    private var crashLeftoverMappings: [HIDKeyMappingPair] = []
 
     /// Snapshotted original `UserKeyMapping` per IOKit keyboard service ID prior to our first modification.
     private var originalMappingsByServiceID: [String: [HIDKeyMappingPair]] = [:]
@@ -80,8 +86,10 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
     private var hidutilAppliedScopes: Set<KeyboardTargetScope> = []
     private var hidutilOriginalMappingsByScope: [KeyboardTargetScope: [HIDKeyMappingPair]] = [:]
 
-    public init() {
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.symbols = Self.loadIOKitSymbols()
+        self.crashLeftoverMappings = Self.loadActiveAppliedMarker(from: defaults)
     }
 
     public var preferredBackend: HIDRemapBackend {
@@ -358,8 +366,12 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
                             original = existingSnapshot
                         } else {
                             let current = readUserKeyMappings(using: symbols, service: servicePtr)
-                            originalMappingsByServiceID[descriptor.id] = current
-                            original = current
+                            let sanitized = HIDKeyMappingCompiler.sanitizeOriginalSnapshot(
+                                current,
+                                previouslyAppliedByOrvios: crashLeftoverMappings
+                            )
+                            originalMappingsByServiceID[descriptor.id] = sanitized
+                            original = sanitized
                         }
 
                         let effective = HIDKeyMappingCompiler.merge(
@@ -375,6 +387,10 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
                         // Keyboard left the active scope — restore its original mapping cleanly.
                         _ = writeUserKeyMappings(using: symbols, service: servicePtr, mappings: original)
                     }
+                }
+
+                if appliedCount > 0 {
+                    saveActiveAppliedMarker(mappings)
                 }
 
                 let errorMessage: String?
@@ -428,11 +444,24 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
                         if writeUserKeyMappings(using: symbols, service: servicePtr, mappings: original) {
                             restoredCount += 1
                         }
+                    } else if !crashLeftoverMappings.isEmpty {
+                        // Clean up any orphaned mappings from an unclean previous exit.
+                        let current = readUserKeyMappings(using: symbols, service: servicePtr)
+                        let sanitized = HIDKeyMappingCompiler.sanitizeOriginalSnapshot(
+                            current,
+                            previouslyAppliedByOrvios: crashLeftoverMappings
+                        )
+                        if sanitized != current,
+                           writeUserKeyMappings(using: symbols, service: servicePtr, mappings: sanitized) {
+                            restoredCount += 1
+                        }
                     }
                 }
 
-                // Clear snapshots for any keyboards that were disconnected before restore.
+                // Clear snapshots and crash recovery marker after clean restore.
                 originalMappingsByServiceID.removeAll()
+                crashLeftoverMappings.removeAll()
+                clearActiveAppliedMarker()
 
                 return HIDKeyRemapApplyResult(
                     backend: .iokit,
@@ -469,7 +498,11 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
         }
 
         if hidutilOriginalMappingsByScope[scope] == nil {
-            hidutilOriginalMappingsByScope[scope] = readHidutilOriginalMappings(scope: scope)
+            let current = readHidutilOriginalMappings(scope: scope)
+            hidutilOriginalMappingsByScope[scope] = HIDKeyMappingCompiler.sanitizeOriginalSnapshot(
+                current,
+                previouslyAppliedByOrvios: crashLeftoverMappings
+            )
         }
 
         let original = hidutilOriginalMappingsByScope[scope] ?? []
@@ -477,6 +510,7 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
         let ok = runHidutilSet(mappings: effective, scope: scope)
         if ok {
             hidutilAppliedScopes.insert(scope)
+            saveActiveAppliedMarker(mappings)
         }
 
         return HIDKeyRemapApplyResult(
@@ -502,6 +536,16 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
         }
 
         var restoredCount = 0
+        if hidutilAppliedScopes.isEmpty && !crashLeftoverMappings.isEmpty {
+            let current = readHidutilOriginalMappings(scope: .allKeyboards)
+            let sanitized = HIDKeyMappingCompiler.sanitizeOriginalSnapshot(
+                current,
+                previouslyAppliedByOrvios: crashLeftoverMappings
+            )
+            if sanitized != current, runHidutilSet(mappings: sanitized, scope: .allKeyboards) {
+                restoredCount += 1
+            }
+        }
         for scope in hidutilAppliedScopes {
             let original = hidutilOriginalMappingsByScope[scope] ?? []
             if runHidutilSet(mappings: original, scope: scope) {
@@ -510,6 +554,8 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
         }
         hidutilAppliedScopes.removeAll()
         hidutilOriginalMappingsByScope.removeAll()
+        crashLeftoverMappings.removeAll()
+        clearActiveAppliedMarker()
 
         return HIDKeyRemapApplyResult(
             backend: .hidutil,
@@ -579,9 +625,9 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
         process.arguments = arguments
 
         let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
         process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
+        // Discard stderr directly to /dev/null to avoid any stdout/stderr pipe buffer deadlock.
+        process.standardError = FileHandle.nullDevice
 
         do {
             try process.run()
@@ -590,10 +636,28 @@ public final class HIDKeyRemapDriver: @unchecked Sendable {
         }
 
         let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
 
         let output = String(data: outData, encoding: .utf8) ?? ""
         return (output, process.terminationStatus)
+    }
+
+    private func saveActiveAppliedMarker(_ mappings: [HIDKeyMappingPair]) {
+        if let data = try? JSONEncoder().encode(mappings) {
+            defaults.set(data, forKey: Self.activeAppliedMarkerKey)
+        }
+    }
+
+    private func clearActiveAppliedMarker() {
+        defaults.removeObject(forKey: Self.activeAppliedMarkerKey)
+    }
+
+    private static func loadActiveAppliedMarker(from defaults: UserDefaults) -> [HIDKeyMappingPair] {
+        guard let data = defaults.data(forKey: activeAppliedMarkerKey),
+              let decoded = try? JSONDecoder().decode([HIDKeyMappingPair].self, from: data)
+        else {
+            return []
+        }
+        return HIDKeyMappingCompiler.normalize(decoded)
     }
 }

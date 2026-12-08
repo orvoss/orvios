@@ -42,6 +42,16 @@ public final class SoftwareDimmingController {
         }
     }
 
+    /// Restores gamma for a single display cleanly if it was software-dimmed.
+    public func restore(displayID: CGDirectDisplayID) {
+        guard activeGammaDisplays.remove(displayID) != nil else { return }
+        if activeGammaDisplays.isEmpty {
+            CGDisplayRestoreColorSyncSettings()
+        } else {
+            CGSetDisplayTransferByFormula(displayID, 0, 1, 1, 0, 1, 1, 0, 1, 1)
+        }
+    }
+
     /// Restores macOS ColorSync gamma tables across all dimmed displays cleanly.
     public func restoreAll() {
         guard !activeGammaDisplays.isEmpty else { return }

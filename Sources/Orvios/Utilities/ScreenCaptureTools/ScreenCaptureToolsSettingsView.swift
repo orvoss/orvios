@@ -91,7 +91,11 @@ public struct ScreenCaptureToolsSettingsView: View {
                 HotkeyRecorderControl(shortcut: $utility.configuration.colorPickerShortcut)
             }
 
-            if utility.colorPickerHotkeyRegistrationFailed {
+            if let warning = utility.duplicateShortcutWarning {
+                Text(warning)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if utility.colorPickerHotkeyRegistrationFailed {
                 Text("That Color Picker shortcut is already in use by another app or macOS.")
                     .font(.caption)
                     .foregroundStyle(.orange)

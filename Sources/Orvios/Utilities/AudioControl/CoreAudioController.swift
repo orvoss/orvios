@@ -8,22 +8,23 @@ import OrviosCore
 /// and property listener callbacks for hot-plugging and routing changes.
 @MainActor
 public final class CoreAudioController {
-    private static let headphoneDataSourceFourCC: UInt32 = 0x6864706E // 'hdpn'
-    private static let internalSpeakerDataSourceFourCC: UInt32 = 0x6973706B // 'ispk'
-
     public var onDevicesChanged: (() -> Void)?
     public var onDefaultOutputChanged: (() -> Void)?
+    public var onOutputDataSourceChanged: (() -> Void)?
     public var onDefaultInputChanged: (() -> Void)?
     public var onInputMuteStateChanged: (() -> Void)?
 
     private var isStarted: Bool = false
-    private var devicesListenerBlock: AudioObjectPropertyListenerBlock?
-    private var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
-    private var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
+    private nonisolated(unsafe) var devicesListenerBlock: AudioObjectPropertyListenerBlock?
+    private nonisolated(unsafe) var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
+    private nonisolated(unsafe) var defaultInputListenerBlock: AudioObjectPropertyListenerBlock?
 
-    private var watchedInputDeviceID: AudioDeviceID?
-    private var inputMuteListenerBlock: AudioObjectPropertyListenerBlock?
-    private var inputVolumeListenerBlock: AudioObjectPropertyListenerBlock?
+    private nonisolated(unsafe) var watchedOutputDeviceID: AudioDeviceID?
+    private nonisolated(unsafe) var outputDataSourceListenerBlock: AudioObjectPropertyListenerBlock?
+
+    private nonisolated(unsafe) var watchedInputDeviceID: AudioDeviceID?
+    private nonisolated(unsafe) var inputMuteListenerBlock: AudioObjectPropertyListenerBlock?
+    private nonisolated(unsafe) var inputVolumeListenerBlock: AudioObjectPropertyListenerBlock?
 
     /// Remembers pre-mute volume scalar per device UID for microphones/outputs that lack hardware mute.
     private var savedInputVolumeByUID: [String: Float32] = [:]
@@ -31,19 +32,71 @@ public final class CoreAudioController {
     public init() {}
 
     deinit {
-        // Property listener blocks are removed in `stop()`.
+        let systemObject = AudioObjectID(kAudioObjectSystemObject)
+        if let deviceID = watchedOutputDeviceID, let block = outputDataSourceListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSource,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(deviceID, &addr, DispatchQueue.main, block)
+        }
+        if let deviceID = watchedInputDeviceID {
+            if let block = inputMuteListenerBlock {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyMute,
+                    mScope: kAudioDevicePropertyScopeInput,
+                    mElement: kAudioObjectPropertyElementWildcard
+                )
+                AudioObjectRemovePropertyListenerBlock(deviceID, &addr, DispatchQueue.main, block)
+            }
+            if let block = inputVolumeListenerBlock {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: kAudioDevicePropertyVolumeScalar,
+                    mScope: kAudioDevicePropertyScopeInput,
+                    mElement: kAudioObjectPropertyElementWildcard
+                )
+                AudioObjectRemovePropertyListenerBlock(deviceID, &addr, DispatchQueue.main, block)
+            }
+        }
+        if let block = devicesListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+        }
+        if let block = defaultOutputListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+        }
+        if let block = defaultInputListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+        }
     }
 
     public func start() {
         guard !isStarted else { return }
         isStarted = true
         installSystemListeners()
+        attachOutputDeviceListeners(deviceID: defaultOutputDeviceID())
         attachInputDeviceListeners(deviceID: defaultInputDeviceID())
     }
 
     public func stop() {
         guard isStarted else { return }
         isStarted = false
+        detachOutputDeviceListeners()
         detachInputDeviceListeners()
         removeSystemListeners()
     }
@@ -94,13 +147,17 @@ public final class CoreAudioController {
 
     @discardableResult
     public func setDefaultOutput(deviceID: AudioDeviceID) -> Bool {
-        writeDefaultDeviceID(deviceID, selector: kAudioHardwarePropertyDefaultOutputDevice)
+        let ok = writeDefaultDeviceID(deviceID, selector: kAudioHardwarePropertyDefaultOutputDevice)
+        if ok && isStarted {
+            attachOutputDeviceListeners(deviceID: deviceID)
+        }
+        return ok
     }
 
     @discardableResult
     public func setDefaultInput(deviceID: AudioDeviceID) -> Bool {
         let ok = writeDefaultDeviceID(deviceID, selector: kAudioHardwarePropertyDefaultInputDevice)
-        if ok {
+        if ok && isStarted {
             attachInputDeviceListeners(deviceID: deviceID)
         }
         return ok
@@ -155,6 +212,7 @@ public final class CoreAudioController {
         let devBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isStarted else { return }
+                self.attachOutputDeviceListeners(deviceID: self.defaultOutputDeviceID())
                 self.attachInputDeviceListeners(deviceID: self.defaultInputDeviceID())
                 self.onDevicesChanged?()
             }
@@ -171,6 +229,7 @@ public final class CoreAudioController {
         let outBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             Task { @MainActor [weak self] in
                 guard let self, self.isStarted else { return }
+                self.attachOutputDeviceListeners(deviceID: self.defaultOutputDeviceID())
                 self.onDefaultOutputChanged?()
             }
         }
@@ -232,6 +291,48 @@ public final class CoreAudioController {
             AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
             defaultInputListenerBlock = nil
         }
+    }
+
+    private func attachOutputDeviceListeners(deviceID: AudioDeviceID?) {
+        if watchedOutputDeviceID == deviceID {
+            return
+        }
+        detachOutputDeviceListeners()
+        guard let deviceID, deviceID != kAudioObjectUnknown else { return }
+
+        var dataSourceAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDataSource,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectHasProperty(deviceID, &dataSourceAddr) else {
+            return
+        }
+
+        let dataSourceBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isStarted else { return }
+                self.onOutputDataSourceChanged?()
+            }
+        }
+        if AudioObjectAddPropertyListenerBlock(deviceID, &dataSourceAddr, DispatchQueue.main, dataSourceBlock) == noErr {
+            watchedOutputDeviceID = deviceID
+            outputDataSourceListenerBlock = dataSourceBlock
+        }
+    }
+
+    private func detachOutputDeviceListeners() {
+        guard let deviceID = watchedOutputDeviceID else { return }
+        if let block = outputDataSourceListenerBlock {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDataSource,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(deviceID, &addr, DispatchQueue.main, block)
+            outputDataSourceListenerBlock = nil
+        }
+        watchedOutputDeviceID = nil
     }
 
     private func attachInputDeviceListeners(deviceID: AudioDeviceID?) {
@@ -297,6 +398,14 @@ public final class CoreAudioController {
     // MARK: - Low-Level CoreAudio Property Helpers
 
     private func buildDeviceInfo(for deviceID: AudioDeviceID) -> AudioDeviceInfo? {
+        if let isAlive = readUInt32Property(
+            deviceID: deviceID,
+            selector: kAudioDevicePropertyDeviceIsAlive,
+            scope: kAudioObjectPropertyScopeGlobal
+        ), isAlive == 0 {
+            return nil
+        }
+
         guard let uid = readCFStringProperty(deviceID: deviceID, selector: kAudioDevicePropertyDeviceUID),
               let name = readCFStringProperty(deviceID: deviceID, selector: kAudioObjectPropertyName),
               !uid.isEmpty,
@@ -318,21 +427,26 @@ public final class CoreAudioController {
         ) ?? 0
         let transportType = AudioTransportType(coreAudioFourCC: transportFourCC)
 
-        var isHeadphoneOutput = transportType.isBluetooth && outputChannels > 0
-        var isBuiltInSpeaker = false
-        if transportType == .builtIn && outputChannels > 0 {
-            let dataSource = readUInt32Property(
+        let outputDataSource: UInt32? = outputChannels > 0
+            ? readUInt32Property(
                 deviceID: deviceID,
                 selector: kAudioDevicePropertyDataSource,
                 scope: kAudioDevicePropertyScopeOutput
             )
+            : nil
+
+        var isHeadphoneOutput = transportType.isBluetooth && outputChannels > 0
+        var isBuiltInSpeaker = false
+        if transportType == .builtIn && outputChannels > 0 {
             let loweredName = name.lowercased()
-            if dataSource == Self.headphoneDataSourceFourCC || loweredName.contains("headphone") {
+            if outputDataSource == AudioDeviceInfo.headphoneDataSourceFourCC || (outputDataSource == nil && loweredName.contains("headphone")) {
                 isHeadphoneOutput = true
-            } else if dataSource == Self.internalSpeakerDataSourceFourCC
+            } else if outputDataSource == AudioDeviceInfo.internalSpeakerDataSourceFourCC
                 || loweredName.contains("speaker")
-                || dataSource == nil {
+                || outputDataSource == nil {
                 isBuiltInSpeaker = true
+            } else if loweredName.contains("headphone") {
+                isHeadphoneOutput = true
             }
         }
 
@@ -347,7 +461,8 @@ public final class CoreAudioController {
             hasOutput: outputChannels > 0,
             isBuiltInSpeaker: isBuiltInSpeaker,
             isBuiltInMic: isBuiltInMic,
-            isHeadphoneOutput: isHeadphoneOutput
+            isHeadphoneOutput: isHeadphoneOutput,
+            outputDataSource: outputDataSource
         )
     }
 

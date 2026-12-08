@@ -366,4 +366,120 @@ final class KeyboardLockTests: XCTestCase {
             )
         )
     }
+
+    func testSharedKeyboardTypeIDIsClassifiedAsAmbiguousAndDoesNotBlockExternalInBuiltInOnlyMode() {
+        let sharedANSI = KeyboardHardwareSnapshot(
+            hasBuiltInKeyboard: true,
+            hasExternalKeyboard: true,
+            builtInKeyboardTypeIDs: [40],
+            externalKeyboardTypeIDs: [40]
+        )
+
+        XCTAssertTrue(sharedANSI.hasAmbiguousBuiltInClassification)
+        XCTAssertNil(sharedANSI.classifyIsBuiltIn(keyboardTypeID: 40, eventKind: .keyDown))
+
+        var sm = KeyboardLockStateMachine()
+        sm.lock(now: Date(timeIntervalSince1970: 9_000), autoUnlockSeconds: 60)
+        // Ambiguous classification (`nil`) must NOT falsely block external keystrokes under `.builtInOnly`.
+        XCTAssertFalse(
+            sm.shouldBlockEvent(
+                kind: .keyDown,
+                keyboardIsBuiltIn: sharedANSI.classifyIsBuiltIn(keyboardTypeID: 40, eventKind: .keyDown),
+                scope: .builtInOnly
+            )
+        )
+
+        // Distinct type IDs are NOT ambiguous.
+        let distinct = KeyboardHardwareSnapshot(
+            hasBuiltInKeyboard: true,
+            hasExternalKeyboard: true,
+            builtInKeyboardTypeIDs: [91],
+            externalKeyboardTypeIDs: [40]
+        )
+        XCTAssertFalse(distinct.hasAmbiguousBuiltInClassification)
+        XCTAssertEqual(distinct.classifyIsBuiltIn(keyboardTypeID: 91, eventKind: .keyDown), true)
+        XCTAssertEqual(distinct.classifyIsBuiltIn(keyboardTypeID: 40, eventKind: .keyDown), false)
+    }
+
+    func testUpdateAutoUnlockTimerWhileLockedUpdatesDeadlineAndPreservesCount() {
+        var sm = KeyboardLockStateMachine()
+        let start = Date(timeIntervalSince1970: 10_000)
+
+        // No-op while unlocked.
+        XCTAssertEqual(sm.updateAutoUnlock(seconds: 60, now: start), .unlocked)
+
+        sm.lock(now: start, autoUnlockSeconds: 120)
+        sm.recordBlockedEvent(delta: 5)
+
+        // Extend timer while locked -> new deadline relative to update time, blocked count preserved.
+        let updateTime = start.addingTimeInterval(30)
+        let extended = sm.updateAutoUnlock(seconds: 300, now: updateTime)
+        XCTAssertEqual(
+            extended,
+            .locked(startedAt: start, autoUnlockAt: updateTime.addingTimeInterval(300), blockedEventCount: 5)
+        )
+        XCTAssertEqual(sm.remainingSeconds(at: updateTime) ?? -1, 300, accuracy: 0.001)
+
+        // Switch active session to manual unlock (`0`).
+        let manual = sm.updateAutoUnlock(seconds: 0, now: updateTime.addingTimeInterval(5))
+        XCTAssertEqual(manual, .locked(startedAt: start, autoUnlockAt: nil, blockedEventCount: 5))
+        XCTAssertNil(sm.remainingSeconds(at: updateTime.addingTimeInterval(5)))
+
+        // Switch manual session back to a timed countdown (`45s`).
+        let retimedAt = updateTime.addingTimeInterval(10)
+        _ = sm.updateAutoUnlock(seconds: 45, now: retimedAt)
+        XCTAssertEqual(sm.remainingSeconds(at: retimedAt) ?? -1, 45, accuracy: 0.001)
+        XCTAssertEqual(sm.tick(now: retimedAt.addingTimeInterval(45)), .autoUnlocked(blockedEventCount: 5))
+    }
+
+    func testInputReleaseTrackerPassesThroughHotkeyReleaseAndCountsOnlyZeroToOneModifierTransitions() {
+        // User locked via Global Toggle Shortcut ⌃⌥⌘L while holding ⌃⌥⌘ and L.
+        var tracker = KeyboardLockInputReleaseTracker(
+            initialModifiers: [.control, .option, .command],
+            initialHeldKeyCodes: [37]
+        )
+
+        // Releasing L passes through once, then subsequent L keyUps are not pending.
+        XCTAssertTrue(tracker.consumePendingKeyUpIfNeeded(keyCode: 37))
+        XCTAssertFalse(tracker.consumePendingKeyUpIfNeeded(keyCode: 37))
+
+        // Releasing ⌘, then ⌥, then ⌃ all pass through cleanly with zero blocked presses counted.
+        XCTAssertEqual(
+            tracker.evaluateFlagsChanged(currentModifiers: [.control, .option]),
+            KeyboardLockFlagsEvaluation(shouldPassThroughRelease: true, shouldCountAsBlockedPress: false)
+        )
+        XCTAssertEqual(
+            tracker.evaluateFlagsChanged(currentModifiers: [.control]),
+            KeyboardLockFlagsEvaluation(shouldPassThroughRelease: true, shouldCountAsBlockedPress: false)
+        )
+        XCTAssertEqual(
+            tracker.evaluateFlagsChanged(currentModifiers: []),
+            KeyboardLockFlagsEvaluation(shouldPassThroughRelease: true, shouldCountAsBlockedPress: false)
+        )
+        XCTAssertTrue(tracker.pendingReleaseModifiers.isEmpty)
+
+        // Now user wipes Shift down (0 -> 1): blocked and counted.
+        XCTAssertEqual(
+            tracker.evaluateFlagsChanged(currentModifiers: [.shift]),
+            KeyboardLockFlagsEvaluation(shouldPassThroughRelease: false, shouldCountAsBlockedPress: true)
+        )
+
+        // While Shift stays held, Control goes down (0 -> 1): blocked and counted.
+        XCTAssertEqual(
+            tracker.evaluateFlagsChanged(currentModifiers: [.shift, .control]),
+            KeyboardLockFlagsEvaluation(shouldPassThroughRelease: false, shouldCountAsBlockedPress: true)
+        )
+
+        // Releasing Control while Shift is still held (1 -> 0): blocked, NOT counted.
+        XCTAssertEqual(
+            tracker.evaluateFlagsChanged(currentModifiers: [.shift]),
+            KeyboardLockFlagsEvaluation(shouldPassThroughRelease: false, shouldCountAsBlockedPress: false)
+        )
+
+        // Releasing Shift (1 -> 0): blocked, NOT counted.
+        XCTAssertEqual(
+            tracker.evaluateFlagsChanged(currentModifiers: []),
+            KeyboardLockFlagsEvaluation(shouldPassThroughRelease: false, shouldCountAsBlockedPress: false)
+        )
+    }
 }

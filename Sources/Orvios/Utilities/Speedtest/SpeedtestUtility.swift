@@ -42,6 +42,7 @@ public final class SpeedtestUtility: OrviosUtility {
     }
 
     public private(set) var phase: SpeedtestPhase = .idle
+    public private(set) var liveLatencyMilliseconds: Double?
     public private(set) var history: SpeedtestHistory
     public private(set) var hotkeyRegistrationFailed: Bool = false
 
@@ -115,8 +116,12 @@ public final class SpeedtestUtility: OrviosUtility {
 
         self.hotkeyManager.onHotKeyPressed = { [weak self] in
             guard let self else { return }
+            let wasRunning = self.isRunning
             self.performDirectAction()
-            self.onHotkeyTriggered?(self.isRunning)
+            let isNowRunning = self.isRunning
+            if isNowRunning != wasRunning {
+                self.onHotkeyTriggered?(isNowRunning)
+            }
         }
     }
 
@@ -163,19 +168,27 @@ public final class SpeedtestUtility: OrviosUtility {
         )
 
         // Show activity immediately, before the runner's first callback.
+        liveLatencyMilliseconds = nil
         phase = configuration.measureLatency
             ? .measuringLatency
             : .downloading(progress: 0, currentBitsPerSecond: 0)
         notifyStateChange()
 
-        runner.start(request: request) { [weak self] newPhase in
-            self?.handle(newPhase)
-        }
+        runner.start(
+            request: request,
+            onLatencyMeasured: { [weak self] latency in
+                self?.liveLatencyMilliseconds = latency
+            },
+            onPhase: { [weak self] newPhase in
+                self?.handle(newPhase)
+            }
+        )
     }
 
     /// Stops the running test quietly: no error banner, and the previous result stays available.
     public func cancelTest() {
         runner.cancel()
+        liveLatencyMilliseconds = nil
         guard phase.isRunning else { return }
         phase = .idle
         notifyStateChange()
@@ -214,12 +227,16 @@ public final class SpeedtestUtility: OrviosUtility {
         case .downloading:
             notifyStateChange(throttled: true)
         case .completed(let result):
+            liveLatencyMilliseconds = nil
             history.add(result)
             persistHistory()
             let readout = configuration.unit.compactReadout(bitsPerSecond: result.downloadBitsPerSecond)
             onTestCompleted?(readout, result.latencyMilliseconds)
             notifyStateChange()
-        case .idle, .measuringLatency, .failed:
+        case .idle, .failed:
+            liveLatencyMilliseconds = nil
+            notifyStateChange()
+        case .measuringLatency:
             notifyStateChange()
         }
     }

@@ -6,17 +6,27 @@ import OrviosCore
 @MainActor
 public final class ColorEyedropperService {
     private var activeSampler: NSColorSampler?
+    private var sessionID: UInt64 = 0
 
     public init() {}
 
+    /// Invalidates any in-flight `NSColorSampler` completion so late clicks are ignored.
+    public func cancel() {
+        sessionID &+= 1
+        activeSampler = nil
+    }
+
     /// Presents the system loupe eyedropper and returns the picked sRGB color, or `nil` if cancelled.
     public func pickColor(completion: @escaping @MainActor (PickedColor?) -> Void) {
+        sessionID &+= 1
+        let capturedSession = sessionID
         let sampler = NSColorSampler()
         activeSampler = sampler
 
         sampler.show { [weak self] selectedColor in
             Task { @MainActor [weak self] in
-                self?.activeSampler = nil
+                guard let self, self.sessionID == capturedSession else { return }
+                self.activeSampler = nil
                 guard let selectedColor else {
                     completion(nil)
                     return

@@ -29,15 +29,23 @@ public final class AudioControlUtility: OrviosUtility {
         didSet {
             guard configuration != oldValue else { return }
             persistConfiguration()
-            if configuration.isEnabled != oldValue.isEnabled || configuration.micMuteShortcut != oldValue.micMuteShortcut {
+            let enabledChanged = configuration.isEnabled != oldValue.isEnabled
+            if enabledChanged || configuration.micMuteShortcut != oldValue.micMuteShortcut {
                 reconcileHotkey()
             }
-            if configuration.isEnabled && (
+            if enabledChanged {
+                reconcileRuntimeServices()
+                if configuration.isEnabled && isStarted {
+                    manuallyAllowedInputUID = nil
+                    refreshDevices(checkOutputUnplug: false)
+                    applyInputPolicyIfNeeded()
+                }
+            } else if configuration.isEnabled && (
                 configuration.preventBluetoothMicHijack != oldValue.preventBluetoothMicHijack ||
                 configuration.preferredInputDeviceUID != oldValue.preferredInputDeviceUID ||
                 configuration.enforcePreferredInputWhenAvailable != oldValue.enforcePreferredInputWhenAvailable
             ) {
-                manuallyAllowedBluetoothInputUID = nil
+                manuallyAllowedInputUID = nil
                 applyInputPolicyIfNeeded()
             }
             onStateChange?()
@@ -61,9 +69,13 @@ public final class AudioControlUtility: OrviosUtility {
     @ObservationIgnored
     private var lastObservedOutput: AudioDeviceInfo?
     @ObservationIgnored
-    private var manuallyAllowedBluetoothInputUID: String?
+    private var manuallyAllowedInputUID: String?
     @ObservationIgnored
     private var isApplyingInputOverride: Bool = false
+    @ObservationIgnored
+    private nonisolated(unsafe) var environmentChangeTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var pendingCheckOutputUnplug: Bool = false
     @ObservationIgnored
     private nonisolated(unsafe) var sleepObserver: NSObjectProtocol?
     @ObservationIgnored
@@ -126,6 +138,9 @@ public final class AudioControlUtility: OrviosUtility {
         self.audioController.onDefaultOutputChanged = { [weak self] in
             self?.handleAudioEnvironmentChange(checkOutputUnplug: true)
         }
+        self.audioController.onOutputDataSourceChanged = { [weak self] in
+            self?.handleAudioEnvironmentChange(checkOutputUnplug: true)
+        }
         self.audioController.onDefaultInputChanged = { [weak self] in
             self?.handleAudioEnvironmentChange(checkOutputUnplug: false)
         }
@@ -140,6 +155,7 @@ public final class AudioControlUtility: OrviosUtility {
     }
 
     deinit {
+        environmentChangeTask?.cancel()
         if let sleepObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
         }
@@ -148,16 +164,18 @@ public final class AudioControlUtility: OrviosUtility {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
-        installSleepObserver()
-        audioController.start()
+        reconcileRuntimeServices()
         reconcileHotkey()
-        refreshDevices(checkOutputUnplug: false)
-        applyInputPolicyIfNeeded()
+        if configuration.isEnabled {
+            refreshDevices(checkOutputUnplug: false)
+            applyInputPolicyIfNeeded()
+        }
         onStateChange?()
     }
 
     public func stop() {
         isStarted = false
+        cancelPendingEnvironmentChange()
         removeSleepObserver()
         hotkeyManager.unregister()
         audioController.stop()
@@ -173,12 +191,9 @@ public final class AudioControlUtility: OrviosUtility {
     }
 
     public func selectInput(_ device: AudioDeviceInfo) {
-        if device.transportType.isBluetooth {
-            // Respect explicit manual selection of a Bluetooth mic until it disconnects or another BT device connects.
-            manuallyAllowedBluetoothInputUID = device.uid
-        } else {
-            manuallyAllowedBluetoothInputUID = nil
-        }
+        // Respect any explicit manual input selection (Bluetooth, USB, wired, etc.)
+        // until it disconnects or policy settings are changed.
+        manuallyAllowedInputUID = device.uid
         guard audioController.setDefaultInput(deviceID: device.id) else { return }
         defaultInputID = device.id
         refreshMicMuteState(notify: false)
@@ -219,10 +234,39 @@ public final class AudioControlUtility: OrviosUtility {
 
     // MARK: - Private
 
+    private func reconcileRuntimeServices() {
+        if isStarted && configuration.isEnabled {
+            installSleepObserver()
+            audioController.start()
+        } else {
+            cancelPendingEnvironmentChange()
+            audioController.stop()
+            removeSleepObserver()
+        }
+    }
+
+    private func cancelPendingEnvironmentChange() {
+        environmentChangeTask?.cancel()
+        environmentChangeTask = nil
+        pendingCheckOutputUnplug = false
+    }
+
     private func handleAudioEnvironmentChange(checkOutputUnplug: Bool) {
-        refreshDevices(checkOutputUnplug: checkOutputUnplug)
-        applyInputPolicyIfNeeded()
-        onStateChange?()
+        guard isStarted, configuration.isEnabled else { return }
+        if checkOutputUnplug {
+            pendingCheckOutputUnplug = true
+        }
+        environmentChangeTask?.cancel()
+        environmentChangeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(80))
+            guard !Task.isCancelled, let self, self.isStarted, self.configuration.isEnabled else { return }
+            let shouldCheckUnplug = self.pendingCheckOutputUnplug
+            self.pendingCheckOutputUnplug = false
+            self.environmentChangeTask = nil
+            self.refreshDevices(checkOutputUnplug: shouldCheckUnplug)
+            self.applyInputPolicyIfNeeded()
+            self.onStateChange?()
+        }
     }
 
     private func refreshDevices(checkOutputUnplug: Bool) {
@@ -232,9 +276,9 @@ public final class AudioControlUtility: OrviosUtility {
         defaultOutputID = audioController.defaultOutputDeviceID()
         defaultInputID = audioController.defaultInputDeviceID()
 
-        if let allowedUID = manuallyAllowedBluetoothInputUID,
+        if let allowedUID = manuallyAllowedInputUID,
            !inputDevices.contains(where: { $0.uid == allowedUID }) {
-            manuallyAllowedBluetoothInputUID = nil
+            manuallyAllowedInputUID = nil
         }
 
         let currentOutput = activeOutputDevice
@@ -242,6 +286,7 @@ public final class AudioControlUtility: OrviosUtility {
            AudioControlPolicy.shouldAutoMuteOutputOnChange(
                previousOutput: lastObservedOutput,
                newOutput: currentOutput,
+               availableOutputs: outputDevices,
                config: configuration
            ),
            let newOutID = currentOutput?.id {
@@ -258,15 +303,11 @@ public final class AudioControlUtility: OrviosUtility {
         guard configuration.isEnabled else { return }
 
         let currentInput = activeInputDevice
-        if let allowedUID = manuallyAllowedBluetoothInputUID,
-           currentInput?.uid == allowedUID {
-            return
-        }
-
         let decision = AudioControlPolicy.evaluateInputOverride(
             currentInput: currentInput,
             availableInputs: inputDevices,
-            config: configuration
+            config: configuration,
+            manuallyAllowedInputUID: manuallyAllowedInputUID
         )
 
         guard case .switchTo(let target, let reason) = decision else {

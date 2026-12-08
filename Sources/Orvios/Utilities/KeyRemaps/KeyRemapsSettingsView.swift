@@ -32,7 +32,6 @@ public struct KeyRemapsSettingsView: View {
         .formStyle(.grouped)
         .onAppear {
             utility.refreshPermissions()
-            utility.refreshKeyboardsAndReapply()
         }
     }
 
@@ -92,6 +91,12 @@ public struct KeyRemapsSettingsView: View {
                         Text("Accessibility permission is required so Hyper Key can inject ⌃⌥⇧⌘ on held chords and emit Escape on quick taps.")
                             .font(.caption)
                             .foregroundStyle(.orange)
+
+                        if let resetError = utility.permissionManager.lastResetError {
+                            Text(resetError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
 
                         HStack(spacing: 8) {
                             let isResetting = utility.permissionManager.isResettingPermission
@@ -280,6 +285,10 @@ public struct KeyRemapsSettingsView: View {
                     Text(addValidationError)
                         .font(.caption)
                         .foregroundStyle(.orange)
+                } else if let conflict = utility.configuration.conflictingPresetName(for: newSourceKey) {
+                    Label("Overridden while “\(conflict)” preset is active.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
                 }
             }
             .padding(.vertical, 2)
@@ -312,6 +321,11 @@ public struct KeyRemapsSettingsView: View {
                 Text("\(mapping.source.hexString) → \(mapping.destination.hexString)")
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
+                if mapping.isEnabled, let conflict = utility.configuration.conflictingPresetName(for: mapping.source) {
+                    Label("Overridden by \(conflict) preset", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
             }
             .opacity(mapping.isEnabled ? 1.0 : 0.55)
 
@@ -350,6 +364,10 @@ public struct KeyRemapsSettingsView: View {
 
             if let editValidationError {
                 Text(editValidationError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if editEnabled, let conflict = utility.configuration.conflictingPresetName(for: editSourceKey) {
+                Label("Overridden while “\(conflict)” preset is active.", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
             }

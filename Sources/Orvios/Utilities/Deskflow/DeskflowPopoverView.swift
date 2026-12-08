@@ -30,7 +30,9 @@ public struct DeskflowPopoverView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                menuBarTipCard
+                if utility.configuration.launchMode == .app {
+                    menuBarTipCard
+                }
             }
 
             Divider()
@@ -470,6 +472,8 @@ public struct DeskflowPopoverView: View {
         switch utility.autoConnectStatus {
         case .connectedTrusted:
             return "wifi"
+        case .startFailed:
+            return "exclamationmark.triangle.fill"
         case .needsLocationPermission:
             return "location.slash.fill"
         case .pendingQuit:
@@ -485,7 +489,7 @@ public struct DeskflowPopoverView: View {
         switch utility.autoConnectStatus {
         case .connectedTrusted:
             return .green
-        case .needsLocationPermission, .pendingQuit:
+        case .startFailed, .needsLocationPermission, .pendingQuit:
             return .orange
         case .disabled, .noTrustedNetworks, .suppressedManualStop, .idleOffNetwork, .runningManualOverride:
             return .secondary

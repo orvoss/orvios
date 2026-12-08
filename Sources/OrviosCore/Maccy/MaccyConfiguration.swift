@@ -85,4 +85,11 @@ public struct MaccyConfiguration: Codable, Equatable, Sendable {
     public func effectivePopupShortcut(detected: GlobalHotkey?) -> GlobalHotkey {
         resolvePopupShortcut(detected: detected).shortcut
     }
+
+    /// `true` when `orviosTriggerShortcut` matches the popup shortcut orvios would synthesize
+    /// for Maccy, which would otherwise cause an infinite self-triggering loop.
+    public func hasTriggerShortcutConflict(detected: GlobalHotkey?) -> Bool {
+        guard let orviosTriggerShortcut else { return false }
+        return orviosTriggerShortcut == effectivePopupShortcut(detected: detected)
+    }
 }

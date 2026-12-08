@@ -273,10 +273,31 @@ public final class ForceClickEventTap {
         type: CGEventType,
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+        if type == .tapDisabledByUserInput {
+            if let clickEventTap, CGEvent.tapIsEnabled(tap: clickEventTap) {
+                return Unmanaged.passUnretained(event)
+            }
             resetPressTracking()
             if isRunning, let clickEventTap {
                 CGEvent.tapEnable(tap: clickEventTap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: clickEventTap) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.stop()
+                    }
+                }
+            }
+            return Unmanaged.passUnretained(event)
+        }
+
+        if type == .tapDisabledByTimeout {
+            resetPressTracking()
+            if isRunning, let clickEventTap {
+                CGEvent.tapEnable(tap: clickEventTap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: clickEventTap) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.stop()
+                    }
+                }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -298,9 +319,10 @@ public final class ForceClickEventTap {
             activePressBundleIdentifier = nil
 
             if configuration.disableDuringScreenCapture,
-               isScreenCaptureActive(at: loc) {
-                // Screenshot / screen-capture overlay is active: never arm Force Click or
-                // enable the pressure tap so the click/drag reaches the capture app untouched.
+               isFastScreenCaptureActive() {
+                // O(1) screen-capture fast path (own overlay or known frontmost screenshot app).
+                // Full WindowServer window-list inspection is deferred to Stage 2 pressure so
+                // normal OS-wide left clicks never incur CGWindowListCopyWindowInfo IPC.
                 resetPressTracking()
                 return Unmanaged.passUnretained(event)
             }
@@ -356,8 +378,12 @@ public final class ForceClickEventTap {
         event: CGEvent
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByUserInput {
-            // Disabling the pressure tap ourselves triggers `.tapDisabledByUserInput`; ignore it.
+            // Disabling the pressure tap ourselves triggers `.tapDisabledByUserInput` asynchronously.
+            // Ignore it when we expect it disabled OR when a rapid next click has already re-enabled it.
             if !isPressureTapEnabled {
+                return Unmanaged.passUnretained(event)
+            }
+            if let pressureEventTap, CGEvent.tapIsEnabled(tap: pressureEventTap) {
                 return Unmanaged.passUnretained(event)
             }
             resetPressTracking()
@@ -366,6 +392,18 @@ public final class ForceClickEventTap {
 
         if type == .tapDisabledByTimeout {
             resetPressTracking()
+            if isRunning, let pressureEventTap {
+                // Probe whether the tap can still be re-enabled (e.g. Accessibility not revoked),
+                // then immediately disable again since press tracking was just reset.
+                CGEvent.tapEnable(tap: pressureEventTap, enable: true)
+                let canReenable = CGEvent.tapIsEnabled(tap: pressureEventTap)
+                CGEvent.tapEnable(tap: pressureEventTap, enable: false)
+                if !canReenable {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.stop()
+                    }
+                }
+            }
             return Unmanaged.passUnretained(event)
         }
 
@@ -444,7 +482,9 @@ public final class ForceClickEventTap {
     private func apply(decision: ForceClickDecision, to event: CGEvent) -> Unmanaged<CGEvent>? {
         if let target = decision.emitMiddleClickAt {
             postMiddleClick(at: CGPoint(x: target.x, y: target.y), flags: event.flags)
-            onMiddleClickEmitted?()
+            DispatchQueue.main.async { [weak self] in
+                self?.onMiddleClickEmitted?()
+            }
         }
 
         if decision.performHapticFeedback {
@@ -490,9 +530,9 @@ public final class ForceClickEventTap {
         return nil
     }
 
-    /// Checks whether a screenshot / screen-capture overlay is currently active under `point`
-    /// (in Quartz global display coordinates).
-    private func isScreenCaptureActive(at point: CGPoint) -> Bool {
+    /// O(1) screen-capture check safe for every `leftMouseDown` (zero WindowServer IPC).
+    /// Full window-list overlay detection runs only when a Stage 2 pressure event arrives.
+    private func isFastScreenCaptureActive() -> Bool {
         let isOwnOverlay = MainActor.assumeIsolated {
             RegionSelectionOverlayController.isAnySelectionActive
         }
@@ -500,21 +540,9 @@ public final class ForceClickEventTap {
             return true
         }
 
-        if ForceClickScreenCaptureDetector.isKnownScreenshotApp(
+        return ForceClickScreenCaptureDetector.isKnownScreenshotApp(
             bundleIdentifier: frontmostBundleIdentifier,
             ownerName: nil
-        ) {
-            return true
-        }
-
-        let pointer = PointerPoint(x: Double(point.x), y: Double(point.y))
-        let windows = Self.windowSnapshots(containing: pointer)
-        return ForceClickScreenCaptureDetector.isScreenCaptureActive(
-            at: pointer,
-            windows: windows,
-            displayBounds: Self.activeDisplayBounds(),
-            frontmostBundleIdentifier: frontmostBundleIdentifier,
-            isOwnRegionSelectionActive: false
         )
     }
 
@@ -645,6 +673,9 @@ public final class ForceClickEventTap {
             let preserved = flags.intersection(modifierMask)
             down.flags = preserved
             up.flags = preserved
+        } else {
+            down.flags = []
+            up.flags = []
         }
 
         down.post(tap: .cgSessionEventTap)

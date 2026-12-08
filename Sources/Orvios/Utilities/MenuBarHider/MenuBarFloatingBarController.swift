@@ -36,10 +36,28 @@ public final class MenuBarFloatingBarController {
         return panel.frame.contains(screenPoint)
     }
 
-    /// Lazily captures the active screen's menu bar strip via ScreenCaptureKit and displays it
+    /// Returns `true` only for displays with a physical camera housing / notch.
+    public static func screenHasNotch(_ screen: NSScreen) -> Bool {
+        if screen.safeAreaInsets.top > 0 {
+            return true
+        }
+        if let topLeft = screen.auxiliaryTopLeftArea, !topLeft.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    /// Lazily captures the active notched screen's menu bar strip via ScreenCaptureKit and displays it
     /// in a translucent floating pill panel centered right below the menu bar / notch.
     public func showMenuBarPreview(toggleButtonScreenRect: NSRect?) {
         guard CGPreflightScreenCaptureAccess() else {
+            dismiss()
+            return
+        }
+
+        guard let initialScreen = Self.resolveTargetScreen(anchorRect: toggleButtonScreenRect),
+              Self.screenHasNotch(initialScreen)
+        else {
             dismiss()
             return
         }
@@ -54,8 +72,12 @@ public final class MenuBarFloatingBarController {
 
             let targetScreen = Self.resolveTargetScreen(anchorRect: toggleButtonScreenRect)
             guard let targetScreen,
+                  Self.screenHasNotch(targetScreen),
                   let displayID = Self.displayID(for: targetScreen)
-            else { return }
+            else {
+                self.dismiss()
+                return
+            }
 
             guard let capture = await self.captureMenuBarStrip(
                 displayID: displayID,
@@ -142,9 +164,10 @@ public final class MenuBarFloatingBarController {
     ) -> CGRect {
         let rawMenuBarHeight = max(
             NSStatusBar.system.thickness,
+            screen.safeAreaInsets.top,
             screen.frame.maxY - screen.visibleFrame.maxY
         )
-        let menuBarHeight = min(max(rawMenuBarHeight, 24), 44)
+        let menuBarHeight = min(max(rawMenuBarHeight, 24), 48)
 
         let rightBound: CGFloat
         if let toggleRect = toggleButtonScreenRect,
@@ -229,7 +252,10 @@ public final class MenuBarFloatingBarController {
         let maxX = max(minX, visibleFrame.maxX - size.width - margin)
         originX = min(max(originX, minX), maxX)
 
-        let originY = max(visibleFrame.minY + margin, visibleFrame.maxY - size.height - gapBelowMenuBar)
+        // Account for safeAreaInsets.top (notch height) so auto-hidden notch menu bars are never overlapped.
+        let topBarInset = max(screen.safeAreaInsets.top, NSStatusBar.system.thickness)
+        let topBoundary = min(visibleFrame.maxY, screen.frame.maxY - topBarInset)
+        let originY = max(visibleFrame.minY + margin, topBoundary - size.height - gapBelowMenuBar)
         let frame = NSRect(x: round(originX), y: round(originY), width: size.width, height: size.height)
         panel.setFrame(frame, display: true)
     }

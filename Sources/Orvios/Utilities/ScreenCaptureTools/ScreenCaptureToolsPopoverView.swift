@@ -7,6 +7,8 @@ public struct ScreenCaptureToolsPopoverView: View {
 
     @State private var copiedColorID: UUID?
     @State private var copiedOCRConfirmation: Bool = false
+    @State private var copyColorResetTask: Task<Void, Never>?
+    @State private var copyOCRResetTask: Task<Void, Never>?
 
     public init(utility: ScreenCaptureToolsUtility, openSettings: @escaping () -> Void) {
         self.utility = utility
@@ -47,6 +49,12 @@ public struct ScreenCaptureToolsPopoverView: View {
         .frame(width: 288)
         .onAppear {
             utility.refreshPermissions()
+        }
+        .onDisappear {
+            copyColorResetTask?.cancel()
+            copyColorResetTask = nil
+            copyOCRResetTask?.cancel()
+            copyOCRResetTask = nil
         }
     }
 
@@ -270,7 +278,10 @@ public struct ScreenCaptureToolsPopoverView: View {
         return Button {
             utility.copyColor(color)
             copiedColorID = color.id
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+            copyColorResetTask?.cancel()
+            copyColorResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(900))
+                guard !Task.isCancelled else { return }
                 if copiedColorID == color.id {
                     copiedColorID = nil
                 }
@@ -321,7 +332,10 @@ public struct ScreenCaptureToolsPopoverView: View {
                 Button {
                     utility.recopyLastOCRText()
                     copiedOCRConfirmation = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    copyOCRResetTask?.cancel()
+                    copyOCRResetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1))
+                        guard !Task.isCancelled else { return }
                         copiedOCRConfirmation = false
                     }
                 } label: {

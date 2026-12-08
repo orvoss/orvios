@@ -32,6 +32,7 @@ public final class MouseFixEventTap {
     private var scrollEngine = SmoothScrollEngine()
     private var buttonMachine = MouseButtonGestureStateMachine()
     private let dispatcher = MouseActionDispatcher()
+    private lazy var syntheticEventSource: CGEventSource? = CGEventSource(stateID: .hidSystemState)
 
     private var animationTimer: DispatchSourceTimer?
     private var lastAnimationTickUptime: TimeInterval = 0
@@ -360,8 +361,16 @@ public final class MouseFixEventTap {
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByUserInput {
             if !isScrollTapEnabled { return Unmanaged.passUnretained(event) }
+            if let scrollTap, CGEvent.tapIsEnabled(tap: scrollTap) {
+                return Unmanaged.passUnretained(event)
+            }
             if isRunning, let scrollTap {
                 CGEvent.tapEnable(tap: scrollTap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: scrollTap) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.stop()
+                    }
+                }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -370,6 +379,11 @@ public final class MouseFixEventTap {
             scrollEngine.reset()
             if isRunning, isScrollTapEnabled, let scrollTap {
                 CGEvent.tapEnable(tap: scrollTap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: scrollTap) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.stop()
+                    }
+                }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -420,16 +434,20 @@ public final class MouseFixEventTap {
         case .passThrough:
             return Unmanaged.passUnretained(event)
 
-        case .emitImmediate(let outY, let outX, let stripShift):
-            postLineScroll(deltaY: outY, deltaX: outX, flags: event.flags, stripShift: stripShift)
+        case .emitImmediate(let outY, let outX, let stripModifiers):
+            postLineScroll(deltaY: outY, deltaX: outX, flags: event.flags, stripModifiers: stripModifiers)
             if !wasAnimating {
-                onSmoothedScrollStarted?()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onSmoothedScrollStarted?()
+                }
             }
             return nil
 
         case .animateSmoothly:
             if !wasAnimating {
-                onSmoothedScrollStarted?()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onSmoothedScrollStarted?()
+                }
             }
             startAnimationTimerIfNeeded()
             return nil
@@ -443,7 +461,7 @@ public final class MouseFixEventTap {
     private func startAnimationTimerIfNeeded() {
         guard animationTimer == nil else { return }
 
-        let refreshRate = max(60, min(240, NSScreen.main?.maximumFramesPerSecond ?? 60))
+        let refreshRate = Self.activeScreenRefreshRate()
         let intervalNanoseconds = UInt64(1_000_000_000 / refreshRate)
         lastAnimationTickUptime = ProcessInfo.processInfo.systemUptime
 
@@ -458,6 +476,14 @@ public final class MouseFixEventTap {
         }
         animationTimer = timer
         timer.resume()
+    }
+
+    private static func activeScreenRefreshRate() -> Int {
+        let mouseLocation = NSEvent.mouseLocation
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        return max(60, min(240, screen?.maximumFramesPerSecond ?? 60))
     }
 
     private func stopAnimationTimer() {
@@ -490,7 +516,7 @@ public final class MouseFixEventTap {
             return
         }
 
-        let source = CGEventSource(stateID: .hidSystemState)
+        let source = syntheticEventSource ?? CGEventSource(stateID: .hidSystemState)
         guard let event = CGEvent(
             scrollWheelEvent2Source: source,
             units: .pixel,
@@ -514,15 +540,20 @@ public final class MouseFixEventTap {
             event.setIntegerValueField(.scrollWheelEventScrollPhase, value: 4)
         }
 
-        if frame.stripShiftModifier {
-            event.flags = event.flags.subtracting(.maskShift)
+        if !frame.stripModifiers.isEmpty {
+            event.flags = event.flags.subtracting(Self.cgEventFlags(from: frame.stripModifiers))
         }
         event.setIntegerValueField(.eventSourceUserData, value: OrviosSyntheticEvent.tag)
         event.post(tap: .cgSessionEventTap)
     }
 
-    private func postLineScroll(deltaY: Int32, deltaX: Int32, flags: CGEventFlags, stripShift: Bool) {
-        let source = CGEventSource(stateID: .hidSystemState)
+    private func postLineScroll(
+        deltaY: Int32,
+        deltaX: Int32,
+        flags: CGEventFlags,
+        stripModifiers: MouseModifierFlags
+    ) {
+        let source = syntheticEventSource ?? CGEventSource(stateID: .hidSystemState)
         guard let event = CGEvent(
             scrollWheelEvent2Source: source,
             units: .line,
@@ -535,8 +566,8 @@ public final class MouseFixEventTap {
         }
 
         var outFlags = flags.intersection([.maskShift, .maskControl, .maskAlternate, .maskCommand])
-        if stripShift {
-            outFlags.remove(.maskShift)
+        if !stripModifiers.isEmpty {
+            outFlags.subtract(Self.cgEventFlags(from: stripModifiers))
         }
         event.flags = outFlags
         event.setIntegerValueField(.eventSourceUserData, value: OrviosSyntheticEvent.tag)
@@ -552,8 +583,16 @@ public final class MouseFixEventTap {
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByUserInput {
             if !isButtonTapEnabled { return Unmanaged.passUnretained(event) }
+            if let buttonTap, CGEvent.tapIsEnabled(tap: buttonTap) {
+                return Unmanaged.passUnretained(event)
+            }
             if isRunning, let buttonTap {
                 CGEvent.tapEnable(tap: buttonTap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: buttonTap) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.stop()
+                    }
+                }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -564,6 +603,11 @@ public final class MouseFixEventTap {
             setDragTapEnabled(false)
             if isRunning, isButtonTapEnabled, let buttonTap {
                 CGEvent.tapEnable(tap: buttonTap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: buttonTap) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.stop()
+                    }
+                }
             }
             return Unmanaged.passUnretained(event)
         }
@@ -588,6 +632,12 @@ public final class MouseFixEventTap {
 
         switch type {
         case .otherMouseDown:
+            // Do not disturb in-flight button state or overwrite active button metadata if another
+            // extra button is pressed simultaneously.
+            if buttonMachine.hasActivePress {
+                return Unmanaged.passUnretained(event)
+            }
+
             activeButtonFlags = event.flags
             let targetBundle: String?
             if configuration.excludedBundleIdentifiers.isEmpty {
@@ -632,10 +682,30 @@ public final class MouseFixEventTap {
     ) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByUserInput {
             if !isDragTapEnabled { return Unmanaged.passUnretained(event) }
+            if let dragTap, CGEvent.tapIsEnabled(tap: dragTap) {
+                return Unmanaged.passUnretained(event)
+            }
+            cancelHoldTimer()
+            cancelDoubleClickTimer()
+            buttonMachine.reset()
+            setDragTapEnabled(false)
             return Unmanaged.passUnretained(event)
         }
         if type == .tapDisabledByTimeout {
+            cancelHoldTimer()
+            cancelDoubleClickTimer()
+            buttonMachine.reset()
             setDragTapEnabled(false)
+            if isRunning, let dragTap {
+                CGEvent.tapEnable(tap: dragTap, enable: true)
+                let canReenable = CGEvent.tapIsEnabled(tap: dragTap)
+                CGEvent.tapEnable(tap: dragTap, enable: false)
+                if !canReenable {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.stop()
+                    }
+                }
+            }
             return Unmanaged.passUnretained(event)
         }
 
@@ -713,7 +783,9 @@ public final class MouseFixEventTap {
             let point = event?.location ?? NSEvent.mouseLocationInQuartzCoordinates
             let flags = event?.flags ?? activeButtonFlags
             dispatcher.perform(action, at: point, flags: flags)
-            onActionTriggered?(action)
+            DispatchQueue.main.async { [weak self] in
+                self?.onActionTriggered?(action)
+            }
         }
 
         if let replay = decision.replayButtonClick {
@@ -798,6 +870,15 @@ public final class MouseFixEventTap {
         if flags.contains(.maskControl)   { result.insert(.control) }
         if flags.contains(.maskAlternate) { result.insert(.option) }
         if flags.contains(.maskCommand)   { result.insert(.command) }
+        return result
+    }
+
+    private static func cgEventFlags(from modifiers: MouseModifierFlags) -> CGEventFlags {
+        var result: CGEventFlags = []
+        if modifiers.contains(.shift)   { result.insert(.maskShift) }
+        if modifiers.contains(.control) { result.insert(.maskControl) }
+        if modifiers.contains(.option)  { result.insert(.maskAlternate) }
+        if modifiers.contains(.command) { result.insert(.maskCommand) }
         return result
     }
 

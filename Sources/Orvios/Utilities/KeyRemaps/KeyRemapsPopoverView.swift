@@ -37,7 +37,6 @@ public struct KeyRemapsPopoverView: View {
         .frame(width: 296)
         .onAppear {
             utility.refreshPermissions()
-            utility.refreshKeyboardsAndReapply()
         }
     }
 
@@ -353,8 +352,8 @@ public struct KeyRemapsPopoverView: View {
 
                 Spacer()
 
-                if utility.configuration.hasAnyActiveRemap {
-                    Button("Reset") {
+                if utility.configuration.hasAnyActivePreset {
+                    Button("Reset Presets") {
                         utility.resetPresets()
                     }
                     .buttonStyle(.link)

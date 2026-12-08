@@ -468,9 +468,8 @@ final class DeskflowTests: XCTestCase {
             DeskflowConfigParser.formatStatusLine(snapshot: installedServerRunning, configuration: disabledConfig),
             "Off"
         )
-        XCTAssertEqual(
-            DeskflowConfigParser.formatMenuBarTitle(snapshot: installedServerRunning, configuration: disabledConfig),
-            "Off"
+        XCTAssertNil(
+            DeskflowConfigParser.formatMenuBarTitle(snapshot: installedServerRunning, configuration: disabledConfig)
         )
 
         let enabledConfig = DeskflowConfiguration(isEnabled: true, menuBarLabelStyle: .compactStatus)
@@ -915,5 +914,79 @@ final class DeskflowTests: XCTestCase {
             ),
             "On CafeWiFi · Quitting in 2:05"
         )
+    }
+
+    func testParserHandlesNumericCoreModeBindHostPortAndInlineHashInValues() {
+        let serverConf = """
+        [core]
+        coreMode = 1
+        screenName = Studio#1 # primary desk
+        interface = 192.168.1.10:24805
+        """
+        let serverParsed = DeskflowConfigParser.parseConf(serverConf)
+        XCTAssertEqual(serverParsed.role, .server)
+        XCTAssertEqual(serverParsed.screenName, "Studio#1")
+        XCTAssertEqual(
+            DeskflowConfigParser.formatServerBindAddress(interface: serverParsed.bindInterface, port: 24800),
+            "192.168.1.10:24805"
+        )
+        XCTAssertEqual(
+            DeskflowConfigParser.formatServerBindAddress(interface: "[::1]:24809", port: 24800),
+            "[::1]:24809"
+        )
+        XCTAssertEqual(
+            DeskflowConfigParser.formatServerBindAddress(interface: ":24810", port: 24800),
+            ":24810"
+        )
+
+        let clientParsed = DeskflowConfigParser.parse(plistDictionary: [
+            "core": ["coreMode": 2],
+            "client": ["remoteHost": "10.0.0.2"]
+        ])
+        XCTAssertEqual(clientParsed.role, .client)
+        XCTAssertEqual(clientParsed.serverAddress, "10.0.0.2")
+    }
+
+    func testAutoConnectRecordsStartFailureWithoutReportingGreenConnected() {
+        var sm = DeskflowAutoConnectStateMachine()
+        let config = DeskflowConfiguration(
+            isEnabled: true,
+            autoConnectEnabled: true,
+            trustedWiFiSSIDs: ["HomeWiFi"],
+            disconnectGracePeriodMinutes: 5
+        )
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let trigger = sm.evaluate(
+            now: t0,
+            observation: .connected(ssid: "HomeWiFi"),
+            isSharingActive: false,
+            config: config
+        )
+        XCTAssertEqual(trigger.action, .startSharing(reasonSSID: "HomeWiFi"))
+
+        // Auto-start failed -> should report startFailed and not tight-loop retrying.
+        sm.recordAutoStartFailed(ssid: "HomeWiFi")
+        let afterFail = sm.evaluate(
+            now: t0.addingTimeInterval(2),
+            observation: .connected(ssid: "HomeWiFi"),
+            isSharingActive: false,
+            config: config
+        )
+        XCTAssertEqual(afterFail.status, .startFailed(ssid: "HomeWiFi"))
+        XCTAssertEqual(afterFail.action, .none)
+        XCTAssertEqual(
+            DeskflowAutoConnectStateMachine.formatStatusSummary(status: afterFail.status, now: t0),
+            "Auto-start failed on HomeWiFi"
+        )
+
+        // If Deskflow later starts (e.g. manually), failure clears and status returns to connected.
+        let recovered = sm.evaluate(
+            now: t0.addingTimeInterval(10),
+            observation: .connected(ssid: "HomeWiFi"),
+            isSharingActive: true,
+            config: config
+        )
+        XCTAssertEqual(recovered.status, .connectedTrusted(ssid: "HomeWiFi"))
     }
 }

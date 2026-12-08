@@ -155,4 +155,173 @@ final class DisplayControlTests: XCTestCase {
         let decoded = try JSONDecoder().decode(DisplayControlConfiguration.self, from: data)
         XCTAssertEqual(decoded, config)
     }
+
+    // MARK: - Audio Volume Capability & Unmute Math
+
+    func testSupportsAudioVolumeAndMuteDecoding() {
+        let validVolume = DDCReadReply(vcpCode: DDCVCPCode.audioVolume.rawValue, currentValue: 40, maxValue: 100)
+        let zeroMaxVolume = DDCReadReply(vcpCode: DDCVCPCode.audioVolume.rawValue, currentValue: 0, maxValue: 0)
+
+        XCTAssertTrue(DisplayControlEngine.supportsAudioVolume(volumeReply: validVolume))
+        XCTAssertFalse(DisplayControlEngine.supportsAudioVolume(volumeReply: zeroMaxVolume))
+        XCTAssertFalse(DisplayControlEngine.supportsAudioVolume(volumeReply: nil))
+
+        // MCCS 0x8D: 1 = muted, 2 = unmuted
+        let mutedReply = DDCReadReply(vcpCode: DDCVCPCode.audioMute.rawValue, currentValue: 1, maxValue: 2)
+        let unmutedReply = DDCReadReply(vcpCode: DDCVCPCode.audioMute.rawValue, currentValue: 2, maxValue: 2)
+        let invalidReply = DDCReadReply(vcpCode: DDCVCPCode.audioMute.rawValue, currentValue: 0, maxValue: 2)
+
+        XCTAssertEqual(DisplayControlEngine.isMuted(fromAudioMuteReply: mutedReply), true)
+        XCTAssertEqual(DisplayControlEngine.isMuted(fromAudioMuteReply: unmutedReply), false)
+        XCTAssertNil(DisplayControlEngine.isMuted(fromAudioMuteReply: invalidReply))
+        XCTAssertNil(DisplayControlEngine.isMuted(fromAudioMuteReply: nil))
+
+        XCTAssertTrue(DisplayControlEngine.shouldUnmuteOnVolumeChange(wasMuted: true, newVolume: 0.25))
+        XCTAssertFalse(DisplayControlEngine.shouldUnmuteOnVolumeChange(wasMuted: true, newVolume: 0.0))
+        XCTAssertFalse(DisplayControlEngine.shouldUnmuteOnVolumeChange(wasMuted: false, newVolume: 0.5))
+    }
+
+    func testExternalDisplayStateSupportsAudioVolumeBackwardsCompatibleCodable() throws {
+        // Legacy JSON missing supportsAudioVolume decodes with supportsAudioVolume == false.
+        let legacyJSON = Data("""
+        {
+          "id": 42,
+          "profileKey": "100-200-300",
+          "name": "Dell U2723QE",
+          "vendorNumber": 100,
+          "modelNumber": 200,
+          "serialNumber": 300,
+          "supportsDDC": true,
+          "controlMode": "ddcHardware",
+          "brightness": 0.7,
+          "contrast": 0.75,
+          "volume": 0.5,
+          "isMuted": false,
+          "maxBrightnessRaw": 100,
+          "maxContrastRaw": 100,
+          "maxVolumeRaw": 100
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(ExternalDisplayState.self, from: legacyJSON)
+        XCTAssertTrue(decoded.supportsDDC)
+        XCTAssertFalse(decoded.supportsAudioVolume)
+
+        // Identical monitors without serial use location to differentiate profile keys.
+        let keyA = ExternalDisplayState.makeProfileKey(vendor: 100, model: 200, serial: 0, name: "LG UltraFine", location: "IOService:/dispext0")
+        let keyB = ExternalDisplayState.makeProfileKey(vendor: 100, model: 200, serial: 0, name: "LG UltraFine", location: "IOService:/dispext1")
+        XCTAssertNotEqual(keyA, keyB)
+    }
+
+    // MARK: - Identical Monitor Hardware Endpoint Matching
+
+    func testIdenticalMonitorMatchingByEDIDSerialAndLocation() {
+        var edidA = Data(repeating: 0, count: 128)
+        edidA[12] = 0x78; edidA[13] = 0x56; edidA[14] = 0x34; edidA[15] = 0x12 // 0x12345678
+        var edidB = Data(repeating: 0, count: 128)
+        edidB[12] = 0xEF; edidB[13] = 0xCD; edidB[14] = 0xAB; edidB[15] = 0x90 // 0x90ABCDEF
+
+        XCTAssertEqual(DisplayControlEngine.extractSerialNumber(fromEDID: edidA), 0x12345678)
+        XCTAssertEqual(DisplayControlEngine.extractSerialNumber(fromEDID: edidB), 0x90ABCDEF)
+        XCTAssertNil(DisplayControlEngine.extractSerialNumber(fromEDID: Data(repeating: 0, count: 128)))
+
+        // Two identical monitors (same vendor/model/name) enumerated in reversed order relative to IORegistry services.
+        let display1 = DDCDisplayIdentity(
+            displayID: 101,
+            vendorNumber: 0x1E6D,
+            modelNumber: 0x5B7F,
+            serialNumber: 0x12345678,
+            unitNumber: 1,
+            name: "LG UltraFine",
+            location: "IOService:/AppleARMPE/arm-io/dispext1/AppleCLCD2",
+            edid: edidA
+        )
+        let display2 = DDCDisplayIdentity(
+            displayID: 102,
+            vendorNumber: 0x1E6D,
+            modelNumber: 0x5B7F,
+            serialNumber: 0x90ABCDEF,
+            unitNumber: 2,
+            name: "LG UltraFine",
+            location: "IOService:/AppleARMPE/arm-io/dispext0/AppleCLCD2",
+            edid: edidB
+        )
+
+        let service0 = DDCHardwareServiceDescriptor(
+            index: 0,
+            vendorNumber: 0x1E6D,
+            modelNumber: 0x5B7F,
+            serialNumber: 0x90ABCDEF,
+            productName: "LG UltraFine",
+            registryPath: "IOService:/AppleARMPE/arm-io/dispext0/DCPAVServiceProxy",
+            edid: edidB
+        )
+        let service1 = DDCHardwareServiceDescriptor(
+            index: 1,
+            vendorNumber: 0x1E6D,
+            modelNumber: 0x5B7F,
+            serialNumber: 0x12345678,
+            productName: "LG UltraFine",
+            registryPath: "IOService:/AppleARMPE/arm-io/dispext1/DCPAVServiceProxy",
+            edid: edidA
+        )
+
+        let byEDID = DisplayControlEngine.matchHardwareServices(
+            displays: [display1, display2],
+            services: [service0, service1]
+        )
+        XCTAssertEqual(byEDID[101], 1)
+        XCTAssertEqual(byEDID[102], 0)
+
+        // Without EDID, matches by dispext port location even if serials are zero.
+        let locDisplay1 = DDCDisplayIdentity(
+            displayID: 201,
+            vendorNumber: 0x1E6D,
+            modelNumber: 0x5B7F,
+            serialNumber: 0,
+            unitNumber: 1,
+            name: "LG UltraFine",
+            location: "IOService:/AppleARMPE/arm-io/dispext1/AppleCLCD2"
+        )
+        let locDisplay2 = DDCDisplayIdentity(
+            displayID: 202,
+            vendorNumber: 0x1E6D,
+            modelNumber: 0x5B7F,
+            serialNumber: 0,
+            unitNumber: 2,
+            name: "LG UltraFine",
+            location: "IOService:/AppleARMPE/arm-io/dispext0/AppleCLCD2"
+        )
+        let locService0 = DDCHardwareServiceDescriptor(
+            index: 0,
+            vendorNumber: 0x1E6D,
+            modelNumber: 0x5B7F,
+            registryPath: "IOService:/AppleARMPE/arm-io/dispext0/DCPAVServiceProxy"
+        )
+        let locService1 = DDCHardwareServiceDescriptor(
+            index: 1,
+            vendorNumber: 0x1E6D,
+            modelNumber: 0x5B7F,
+            registryPath: "IOService:/AppleARMPE/arm-io/dispext1/DCPAVServiceProxy"
+        )
+
+        let byLocation = DisplayControlEngine.matchHardwareServices(
+            displays: [locDisplay1, locDisplay2],
+            services: [locService0, locService1]
+        )
+        XCTAssertEqual(byLocation[201], 1)
+        XCTAssertEqual(byLocation[202], 0)
+
+        // Without EDID or location, matches by non-zero serial number.
+        let serDisplay1 = DDCDisplayIdentity(displayID: 301, vendorNumber: 10, modelNumber: 20, serialNumber: 111)
+        let serDisplay2 = DDCDisplayIdentity(displayID: 302, vendorNumber: 10, modelNumber: 20, serialNumber: 222)
+        let serService0 = DDCHardwareServiceDescriptor(index: 0, vendorNumber: 10, modelNumber: 20, serialNumber: 222)
+        let serService1 = DDCHardwareServiceDescriptor(index: 1, vendorNumber: 10, modelNumber: 20, serialNumber: 111)
+
+        let bySerial = DisplayControlEngine.matchHardwareServices(
+            displays: [serDisplay1, serDisplay2],
+            services: [serService0, serService1]
+        )
+        XCTAssertEqual(bySerial[301], 1)
+        XCTAssertEqual(bySerial[302], 0)
+    }
 }

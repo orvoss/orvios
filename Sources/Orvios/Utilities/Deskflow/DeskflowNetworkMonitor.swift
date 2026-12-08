@@ -41,6 +41,9 @@ public final class DeskflowNetworkMonitor: NSObject, CWEventDelegate, CLLocation
 
     /// Called on the main actor whenever the Wi-Fi SSID or Location authorization changes.
     public var onObservationChanged: ((DeskflowWiFiObservation, DeskflowLocationAuthorization) -> Void)?
+    /// Called on the main actor when macOS wakes from sleep so callers can defer auto-quit
+    /// deadlines until Wi-Fi finishes re-associating.
+    public var onDidWake: (() -> Void)?
 
     private nonisolated(unsafe) var locationManager: CLLocationManager?
     private nonisolated(unsafe) var pathMonitor: NWPathMonitor?
@@ -67,7 +70,9 @@ public final class DeskflowNetworkMonitor: NSObject, CWEventDelegate, CLLocation
         }
         if isCoreWLANRegistered {
             let client = CWWiFiClient.shared()
-            try? client.stopMonitoringAllEvents()
+            try? client.stopMonitoringEvent(with: .ssidDidChange)
+            try? client.stopMonitoringEvent(with: .linkDidChange)
+            try? client.stopMonitoringEvent(with: .powerDidChange)
             if (client.delegate as AnyObject?) === self {
                 client.delegate = nil
             }
@@ -246,7 +251,7 @@ public final class DeskflowNetworkMonitor: NSObject, CWEventDelegate, CLLocation
 
     private func installPathMonitor() {
         guard pathMonitor == nil else { return }
-        let monitor = NWPathMonitor()
+        let monitor = NWPathMonitor(requiredInterfaceType: .wifi)
         monitor.pathUpdateHandler = { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.scheduleDebouncedRefresh(delay: .milliseconds(800))
@@ -269,6 +274,7 @@ public final class DeskflowNetworkMonitor: NSObject, CWEventDelegate, CLLocation
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                self?.onDidWake?()
                 // Allow a brief window after wake for Wi-Fi to re-associate before evaluating.
                 self?.scheduleDebouncedRefresh(delay: .milliseconds(2500))
             }

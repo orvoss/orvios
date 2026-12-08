@@ -39,15 +39,17 @@ public final class MousePointerController {
         // 1. Update macOS 14+ global linear mouse preference (`com.apple.mouse.linear`).
         Self.writeLinearPreference(disableAccel)
 
-        // 2. Apply live via IOHIDEventSystemClient to all connected mouse services (immediate effect).
+        // 2. Apply live via IOHIDEventSystemClient to all connected external mouse services.
+        // On macOS 14+, `HIDUseLinearScalingMouseAcceleration = 1` enables native linear scaling
+        // while keeping the positive `HIDMouseAcceleration` speed slider active.
         let updatedServices = Self.applyViaHIDEventSystemClient(
-            sensitivity: sensitivity,
-            disableAcceleration: disableAccel
+            accelerationValue: sensitivity,
+            useLinearScaling: disableAccel
         )
 
-        // 3. Apply via IOHIDSetAccelerationWithKey for broad compatibility across macOS releases.
-        let hidTargetValue: Double = disableAccel ? -1.0 : sensitivity
-        let appliedLegacy = Self.setSystemMouseAcceleration(hidTargetValue)
+        // 3. Apply positive speed via IOHIDSetAccelerationWithKey so legacy listeners stay aligned
+        // without clobbering linear sensitivity with -1.0.
+        let appliedLegacy = Self.setSystemMouseAcceleration(sensitivity)
 
         hasAppliedCustomSettings = true
 
@@ -76,13 +78,14 @@ public final class MousePointerController {
             if let originalAccel = snapshot.mouseAcceleration {
                 _ = Self.setSystemMouseAcceleration(originalAccel)
                 _ = Self.applyViaHIDEventSystemClient(
-                    sensitivity: max(0.1, originalAccel),
-                    disableAcceleration: snapshot.linearPreferenceExisted && snapshot.linearPreferenceValue
+                    accelerationValue: originalAccel,
+                    useLinearScaling: snapshot.linearPreferenceExisted && snapshot.linearPreferenceValue
                 )
             }
         } else {
             Self.removeLinearPreference()
             _ = Self.setSystemMouseAcceleration(1.0)
+            _ = Self.applyViaHIDEventSystemClient(accelerationValue: 1.0, useLinearScaling: false)
         }
 
         hasAppliedCustomSettings = false
@@ -101,6 +104,7 @@ public final class MousePointerController {
         typealias CreateClientFn = @convention(c) (CFAllocator?) -> UnsafeMutableRawPointer?
         typealias SetMatchingFn = @convention(c) (UnsafeMutableRawPointer, CFDictionary) -> Void
         typealias CopyServicesFn = @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer?
+        typealias CopyPropertyFn = @convention(c) (UnsafeRawPointer, CFString) -> UnsafeRawPointer?
         typealias SetPropertyFn = @convention(c) (UnsafeRawPointer, CFString, UnsafeRawPointer) -> DarwinBoolean
 
         let openEventStatus: NXOpenEventStatusFn?
@@ -110,6 +114,7 @@ public final class MousePointerController {
         let createClient: CreateClientFn?
         let setMatching: SetMatchingFn?
         let copyServices: CopyServicesFn?
+        let copyServiceProperty: CopyPropertyFn?
         let setServiceProperty: SetPropertyFn?
 
         static let shared = IOKitSymbols()
@@ -123,6 +128,7 @@ public final class MousePointerController {
                 createClient = nil
                 setMatching = nil
                 copyServices = nil
+                copyServiceProperty = nil
                 setServiceProperty = nil
                 return
             }
@@ -134,6 +140,7 @@ public final class MousePointerController {
             createClient = Self.resolve(handle, "IOHIDEventSystemClientCreate")
             setMatching = Self.resolve(handle, "IOHIDEventSystemClientSetMatching")
             copyServices = Self.resolve(handle, "IOHIDEventSystemClientCopyServices")
+            copyServiceProperty = Self.resolve(handle, "IOHIDServiceClientCopyProperty")
             setServiceProperty = Self.resolve(handle, "IOHIDServiceClientSetProperty")
         }
 
@@ -199,8 +206,8 @@ public final class MousePointerController {
     }
 
     private static func applyViaHIDEventSystemClient(
-        sensitivity: Double,
-        disableAcceleration: Bool
+        accelerationValue: Double,
+        useLinearScaling: Bool
     ) -> Int {
         let syms = IOKitSymbols.shared
         guard let createClient = syms.createClient,
@@ -230,9 +237,11 @@ public final class MousePointerController {
         guard count > 0 else { return 0 }
 
         // IOHIDServiceClient expects 16.16 fixed-point integer for HIDMouseAcceleration.
-        let fixedPointSpeed = Int(round(sensitivity * 65536.0))
-        let accelNumber = NSNumber(value: disableAcceleration ? -65536 : fixedPointSpeed)
-        let linearNumber = NSNumber(value: disableAcceleration ? 1 : 0)
+        // Preserve the exact signed value so positive speeds work with linear scaling on macOS 14+
+        // and any pre-existing negative acceleration value is restored verbatim.
+        let fixedPointAccel = Int(round(accelerationValue * 65536.0))
+        let accelNumber = NSNumber(value: fixedPointAccel)
+        let linearNumber = NSNumber(value: useLinearScaling ? 1 : 0)
         let accelRef = Unmanaged.passUnretained(accelNumber).toOpaque()
         let linearRef = Unmanaged.passUnretained(linearNumber).toOpaque()
 
@@ -240,6 +249,9 @@ public final class MousePointerController {
         withExtendedLifetime((accelNumber, linearNumber)) {
             for index in 0..<count {
                 guard let rawService = CFArrayGetValueAtIndex(services, index) else { continue }
+                if isBuiltInOrTrackpadService(rawService, copyProperty: syms.copyServiceProperty) {
+                    continue
+                }
                 let linearOk = setProperty(rawService, hidUseLinearKey, linearRef).boolValue
                 let speedOk = setProperty(rawService, hidMouseAccelKey, accelRef).boolValue
                 if linearOk || speedOk {
@@ -248,6 +260,29 @@ public final class MousePointerController {
             }
         }
         return updatedCount
+    }
+
+    private static func isBuiltInOrTrackpadService(
+        _ service: UnsafeRawPointer,
+        copyProperty: IOKitSymbols.CopyPropertyFn?
+    ) -> Bool {
+        guard let copyProperty else { return false }
+
+        if let rawBuiltIn = copyProperty(service, "Built-In" as CFString) {
+            let value = Unmanaged<AnyObject>.fromOpaque(rawBuiltIn).takeRetainedValue()
+            if (value as? NSNumber)?.boolValue == true {
+                return true
+            }
+        }
+
+        if let rawProduct = copyProperty(service, "Product" as CFString) {
+            let value = Unmanaged<AnyObject>.fromOpaque(rawProduct).takeRetainedValue()
+            if let product = value as? String, product.lowercased().contains("trackpad") {
+                return true
+            }
+        }
+
+        return false
     }
 
     private static func writeLinearPreference(_ enabled: Bool) {

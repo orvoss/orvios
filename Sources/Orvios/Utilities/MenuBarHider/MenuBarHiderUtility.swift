@@ -9,6 +9,7 @@ import SwiftUI
 @Observable
 public final class MenuBarHiderUtility: OrviosUtility {
     private static let configStorageKey = "orvios.menuBarHider.configuration"
+    private static let hasCompletedFirstEnableKey = "orvios.menuBarHider.hasCompletedFirstEnable"
 
     public let descriptor = UtilityDescriptor(
         id: "menu-bar-hider",
@@ -40,6 +41,7 @@ public final class MenuBarHiderUtility: OrviosUtility {
     public private(set) var revealState: MenuBarRevealState = .collapsed
     public private(set) var hasScreenRecordingPermission: Bool = false
     public private(set) var hotkeyRegistrationFailed: Bool = false
+    public private(set) var dividerOrderWarning: String?
 
     @ObservationIgnored
     private let defaults: UserDefaults
@@ -68,6 +70,9 @@ public final class MenuBarHiderUtility: OrviosUtility {
     public var statusLine: String {
         guard isEnabled else {
             return "Menu bar hider off"
+        }
+        if dividerOrderWarning != nil {
+            return "Divider out of order"
         }
         switch revealState {
         case .collapsed:
@@ -117,7 +122,17 @@ public final class MenuBarHiderUtility: OrviosUtility {
         refreshPermissions()
         reconcileHotkey()
         if configuration.isEnabled {
-            applyCurrentState(notifyToggle: false)
+            if !defaults.bool(forKey: Self.hasCompletedFirstEnableKey) {
+                defaults.set(true, forKey: Self.hasCompletedFirstEnableKey)
+                _ = stateMachine.expandForSetup(useAlwaysHiddenSection: configuration.useAlwaysHiddenSection)
+                applyCurrentState(
+                    notifyToggle: false,
+                    shouldRefreshFloatingBar: true,
+                    suppressAutoRehide: true
+                )
+            } else {
+                applyCurrentState(notifyToggle: false, shouldRefreshFloatingBar: true)
+            }
         } else {
             separatorController.stop()
             floatingBarController.dismiss()
@@ -132,6 +147,7 @@ public final class MenuBarHiderUtility: OrviosUtility {
         separatorController.stop()
         _ = stateMachine.collapse()
         revealState = .collapsed
+        dividerOrderWarning = nil
     }
 
     public func refreshPermissions() {
@@ -161,19 +177,19 @@ public final class MenuBarHiderUtility: OrviosUtility {
     public func toggleHiddenIcons() {
         guard configuration.isEnabled else { return }
         _ = stateMachine.toggleHidden()
-        applyCurrentState(notifyToggle: true)
+        applyCurrentState(notifyToggle: true, shouldRefreshFloatingBar: true)
     }
 
     public func toggleAllIcons() {
         guard configuration.isEnabled else { return }
         _ = stateMachine.toggleAll(useAlwaysHiddenSection: configuration.useAlwaysHiddenSection)
-        applyCurrentState(notifyToggle: true)
+        applyCurrentState(notifyToggle: true, shouldRefreshFloatingBar: true)
     }
 
     public func collapseNow() {
         let previous = stateMachine.state
         _ = stateMachine.collapse()
-        applyCurrentState(notifyToggle: previous != stateMachine.state)
+        applyCurrentState(notifyToggle: previous != stateMachine.state, shouldRefreshFloatingBar: true)
     }
 
     public func requestScreenRecordingPermission() {
@@ -199,12 +215,16 @@ public final class MenuBarHiderUtility: OrviosUtility {
         let previous = stateMachine.state
         let next = stateMachine.expandFromHover()
         guard next != previous else { return }
-        applyCurrentState(notifyToggle: true)
+        applyCurrentState(notifyToggle: true, shouldRefreshFloatingBar: true)
     }
 
     private func handleAutoRehideDue() {
+        if separatorController.isUserInteractingWithMenuBar {
+            applyCurrentState(notifyToggle: false, shouldRefreshFloatingBar: false)
+            return
+        }
         guard stateMachine.evaluateAutoRehide(now: Date()) else { return }
-        applyCurrentState(notifyToggle: true)
+        applyCurrentState(notifyToggle: true, shouldRefreshFloatingBar: true)
     }
 
     private func handleConfigurationChange(
@@ -219,14 +239,23 @@ public final class MenuBarHiderUtility: OrviosUtility {
         if !newValue.isEnabled {
             _ = stateMachine.collapse()
             revealState = .collapsed
+            dividerOrderWarning = nil
             floatingBarController.dismiss()
             separatorController.stop()
             onStateChange?()
             return
         }
 
+        var suppressAutoRehide = false
         if !oldValue.isEnabled && newValue.isEnabled {
-            _ = stateMachine.collapse()
+            if !defaults.bool(forKey: Self.hasCompletedFirstEnableKey) {
+                defaults.set(true, forKey: Self.hasCompletedFirstEnableKey)
+                // Start expanded on first enable so dividers are visible for ⌘-dragging.
+                _ = stateMachine.expandForSetup(useAlwaysHiddenSection: newValue.useAlwaysHiddenSection)
+                suppressAutoRehide = true
+            } else {
+                _ = stateMachine.collapse()
+            }
         }
 
         if newValue.useAlwaysHiddenSection != oldValue.useAlwaysHiddenSection {
@@ -239,42 +268,77 @@ public final class MenuBarHiderUtility: OrviosUtility {
             hasScreenRecordingPermission = CGPreflightScreenCaptureAccess()
         }
 
+        let shouldRefreshFloatingBar = newValue.isEnabled != oldValue.isEnabled
+            || newValue.useAlwaysHiddenSection != oldValue.useAlwaysHiddenSection
+            || newValue.useFloatingBarForNotch != oldValue.useFloatingBarForNotch
+
         if isStarted {
-            applyCurrentState(notifyToggle: false)
+            applyCurrentState(
+                notifyToggle: false,
+                shouldRefreshFloatingBar: shouldRefreshFloatingBar,
+                suppressAutoRehide: suppressAutoRehide
+            )
         } else {
             revealState = stateMachine.state
             onStateChange?()
         }
     }
 
-    private func applyCurrentState(notifyToggle: Bool) {
+    private func applyCurrentState(
+        notifyToggle: Bool,
+        shouldRefreshFloatingBar: Bool,
+        suppressAutoRehide: Bool = false
+    ) {
         let currentState = stateMachine.state
         revealState = currentState
 
         guard configuration.isEnabled else {
+            dividerOrderWarning = nil
             floatingBarController.dismiss()
             separatorController.stop()
             onStateChange?()
             return
         }
 
-        let deadline = stateMachine.scheduleAutoRehide(now: Date(), config: configuration)
+        let deadline: Date?
+        if suppressAutoRehide {
+            stateMachine.clearAutoRehideDeadline()
+            deadline = nil
+        } else {
+            deadline = stateMachine.scheduleAutoRehide(now: Date(), config: configuration)
+        }
+
         if isStarted {
-            separatorController.apply(
+            let orderStatus = separatorController.apply(
                 state: currentState,
                 configuration: configuration,
                 autoRehideDeadline: deadline
             )
 
-            if currentState.isExpanded && configuration.useFloatingBarForNotch {
-                let granted = CGPreflightScreenCaptureAccess()
-                hasScreenRecordingPermission = granted
-                if granted {
-                    floatingBarController.showMenuBarPreview(
-                        toggleButtonScreenRect: separatorController.toggleButtonScreenRect
-                    )
-                } else {
-                    floatingBarController.dismiss()
+            switch orderStatus {
+            case .valid:
+                dividerOrderWarning = nil
+            case .hiddenDividerRightOfToggle:
+                dividerOrderWarning = "Divider is right of the toggle icon — hold ⌘ and drag it to the left before collapsing."
+                if stateMachine.state == .collapsed {
+                    _ = stateMachine.expandForSetup(useAlwaysHiddenSection: configuration.useAlwaysHiddenSection)
+                    revealState = stateMachine.state
+                }
+            case .alwaysHiddenDividerRightOfHidden:
+                dividerOrderWarning = "Always-Hidden divider must stay to the left of the main divider — hold ⌘ and drag it left."
+            }
+
+            if revealState.isExpanded && configuration.useFloatingBarForNotch {
+                if shouldRefreshFloatingBar {
+                    let granted = CGPreflightScreenCaptureAccess()
+                    hasScreenRecordingPermission = granted
+                    if granted {
+                        floatingBarController.showMenuBarPreview(
+                            toggleButtonScreenRect: separatorController.toggleButtonScreenRect
+                        )
+                    } else {
+                        floatingBarController.dismiss()
+                    }
                 }
             } else {
                 floatingBarController.dismiss()
@@ -283,7 +347,7 @@ public final class MenuBarHiderUtility: OrviosUtility {
 
         onStateChange?()
         if notifyToggle {
-            onStateToggled?(currentState)
+            onStateToggled?(revealState)
         }
     }
 

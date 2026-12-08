@@ -161,7 +161,8 @@ public struct ForceClickPopoverView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 if utility.sessionMiddleClickCount > 0 {
-                    Text("\(utility.sessionMiddleClickCount) clicks")
+                    let count = utility.sessionMiddleClickCount
+                    Text("\(count) \(count == 1 ? "click" : "clicks")")
                         .font(.system(size: 11, design: .rounded))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)

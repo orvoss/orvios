@@ -510,4 +510,63 @@ final class KeyRemapsTests: XCTestCase {
         XCTAssertEqual(partial.customMappings.first?.source, .isoSection)
         XCTAssertEqual(partial.customMappings.first?.destination, .graveAccent)
     }
+
+    func testHasAnyActivePresetAndPresetCollisionDetection() {
+        var config = KeyRemapsConfiguration(
+            customMappings: [
+                CustomKeyMapping(source: .isoSection, destination: .graveAccent, isEnabled: true)
+            ]
+        )
+
+        // Custom-only config has active remaps, but NO active presets.
+        XCTAssertTrue(config.hasAnyActiveRemap)
+        XCTAssertFalse(config.hasAnyActivePreset)
+        XCTAssertNil(config.conflictingPresetName(for: .capsLock))
+        XCTAssertNil(config.conflictingPresetName(for: .isoSection))
+
+        config.capsLockPreset = .hyperKey
+        XCTAssertTrue(config.hasAnyActivePreset)
+        XCTAssertEqual(config.conflictingPresetName(for: .capsLock), CapsLockPreset.hyperKey.displayName)
+
+        config.swapFnAndLeftControl = true
+        XCTAssertEqual(config.conflictingPresetName(for: .fnGlobe), KeyRemapQuickPreset.swapFnAndLeftControl.displayName)
+        XCTAssertEqual(config.conflictingPresetName(for: .leftControl), KeyRemapQuickPreset.swapFnAndLeftControl.displayName)
+
+        config.rightCommandPreset = .forwardDelete
+        config.rightOptionPreset = .rightControl
+        XCTAssertEqual(config.conflictingPresetName(for: .rightCommand), RightCommandPreset.forwardDelete.displayName)
+        XCTAssertEqual(config.conflictingPresetName(for: .rightOption), RightOptionPreset.rightControl.displayName)
+        XCTAssertNil(config.conflictingPresetName(for: .isoSection))
+    }
+
+    func testSanitizeOriginalSnapshotStripsCrashPoisonedHyperAndLeftoverMappings() {
+        let poisonedSnapshot = [
+            HIDKeyMappingPair(source: .capsLock, destination: .f18),
+            HIDKeyMappingPair(source: .fnGlobe, destination: .leftControl),
+            HIDKeyMappingPair(source: .isoSection, destination: .graveAccent)
+        ]
+
+        // Even without a persisted marker, an orphaned CapsLock -> F18 Hyper bridge is always stripped.
+        let withoutMarker = HIDKeyMappingCompiler.sanitizeOriginalSnapshot(poisonedSnapshot)
+        XCTAssertEqual(
+            withoutMarker,
+            [
+                HIDKeyMappingPair(source: .fnGlobe, destination: .leftControl),
+                HIDKeyMappingPair(source: .isoSection, destination: .graveAccent)
+            ]
+        )
+
+        // With crash-leftover mappings persisted from an unclean exit, those mappings are stripped
+        // while unrelated pre-existing user mappings are preserved.
+        let withMarker = HIDKeyMappingCompiler.sanitizeOriginalSnapshot(
+            poisonedSnapshot,
+            previouslyAppliedByOrvios: [
+                HIDKeyMappingPair(source: .fnGlobe, destination: .leftControl)
+            ]
+        )
+        XCTAssertEqual(
+            withMarker,
+            [HIDKeyMappingPair(source: .isoSection, destination: .graveAccent)]
+        )
+    }
 }

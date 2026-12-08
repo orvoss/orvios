@@ -52,6 +52,14 @@ public struct ScreenCaptureToolsConfiguration: Codable, Equatable, Sendable {
         min(max(count, minColorHistoryCount), maxColorHistoryCount)
     }
 
+    /// `true` when both OCR and Color Picker are assigned the exact same non-nil shortcut.
+    public var hasDuplicateShortcuts: Bool {
+        guard let ocrShortcut, let colorPickerShortcut else {
+            return false
+        }
+        return ocrShortcut == colorPickerShortcut
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.isEnabled = try container.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true

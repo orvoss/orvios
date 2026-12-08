@@ -28,15 +28,32 @@ public final class DisplayControlUtility: OrviosUtility {
     public var configuration: DisplayControlConfiguration {
         didSet {
             guard configuration != oldValue else { return }
-            persistConfiguration()
-            if !configuration.isEnabled {
-                softwareDimming.restoreAll()
+            if isUpdatingProfileOnly {
+                scheduleDebouncedPersistConfiguration()
+                return
+            }
+
+            persistConfigurationImmediately()
+
+            if configuration.isEnabled != oldValue.isEnabled {
+                if !configuration.isEnabled {
+                    softwareDimming.restoreAll()
+                } else {
+                    reapplySoftwareDimmingForActiveDisplays()
+                }
             }
             if configuration.enableSoftwareDimmingFallback != oldValue.enableSoftwareDimmingFallback {
                 reapplyFallbackModes()
             }
-            reconcileMediaKeyTap()
-            reconcileBuiltInSyncTask()
+            if configuration.isEnabled != oldValue.isEnabled
+                || configuration.interceptBrightnessKeys != oldValue.interceptBrightnessKeys
+                || configuration.interceptVolumeKeys != oldValue.interceptVolumeKeys {
+                reconcileMediaKeyTap()
+            }
+            if configuration.isEnabled != oldValue.isEnabled
+                || configuration.syncWithBuiltInDisplay != oldValue.syncWithBuiltInDisplay {
+                reconcileBuiltInSyncTask()
+            }
             onStateChange?()
         }
     }
@@ -58,13 +75,31 @@ public final class DisplayControlUtility: OrviosUtility {
     @ObservationIgnored
     private let builtInReader = BuiltInBrightnessReader()
     @ObservationIgnored
+    private let displayInfoReader = CoreDisplayInfoReader()
+    @ObservationIgnored
     private var debounceScheduler = DDCDebounceScheduler(minimumIntervalSeconds: 0.04)
     @ObservationIgnored
     private var pendingFlushTasks: [DDCDebounceScheduler.Key: Task<Void, Never>] = [:]
     @ObservationIgnored
     private nonisolated(unsafe) var builtInSyncTask: Task<Void, Never>?
     @ObservationIgnored
+    private nonisolated(unsafe) var persistConfigTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var reconfigDebounceTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var screenSleepObserver: NSObjectProtocol?
+    @ObservationIgnored
+    private nonisolated(unsafe) var screenWakeObserver: NSObjectProtocol?
+    @ObservationIgnored
+    private var cachedBuiltInDisplayID: CGDirectDisplayID?
+    @ObservationIgnored
     private var lastBuiltInBrightness: Double?
+    @ObservationIgnored
+    private var screensAreAsleep: Bool = false
+    @ObservationIgnored
+    private var isUpdatingProfileOnly: Bool = false
+    @ObservationIgnored
+    private var probeGeneration: UInt64 = 0
     @ObservationIgnored
     private var isStarted: Bool = false
     @ObservationIgnored
@@ -76,7 +111,13 @@ public final class DisplayControlUtility: OrviosUtility {
     }
 
     public var healthState: UtilityHealthState {
-        configuration.isEnabled ? .active : .disabled
+        guard configuration.isEnabled else {
+            return .disabled
+        }
+        if configuration.interceptsAnyMediaKey && !permissionManager.isTrusted {
+            return .needsPermission("Accessibility access needed for media keys")
+        }
+        return .active
     }
 
     public var menuBarTitle: String? {
@@ -126,6 +167,14 @@ public final class DisplayControlUtility: OrviosUtility {
 
     deinit {
         builtInSyncTask?.cancel()
+        persistConfigTask?.cancel()
+        reconfigDebounceTask?.cancel()
+        if let screenSleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(screenSleepObserver)
+        }
+        if let screenWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(screenWakeObserver)
+        }
         if hasDisplayReconfigCallback {
             CGDisplayRemoveReconfigurationCallback(
                 Self.displayReconfigurationCallback,
@@ -137,7 +186,9 @@ public final class DisplayControlUtility: OrviosUtility {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        screensAreAsleep = false
         installDisplayReconfigCallback()
+        installScreenSleepObservers()
         refreshDisplays()
         reconcileMediaKeyTap()
         reconcileBuiltInSyncTask()
@@ -146,8 +197,13 @@ public final class DisplayControlUtility: OrviosUtility {
 
     public func stop() {
         isStarted = false
+        probeGeneration &+= 1
+        flushPendingConfigurationPersistence()
+        reconfigDebounceTask?.cancel()
+        reconfigDebounceTask = nil
         stopBuiltInSyncTask()
         cancelAllPendingFlushes()
+        removeScreenSleepObservers()
         removeDisplayReconfigCallback()
         mediaKeyTap.stop()
         osdController.cleanup()
@@ -168,21 +224,33 @@ public final class DisplayControlUtility: OrviosUtility {
 
     /// Re-enumerates connected external displays and probes DDC/CI support asynchronously.
     public func refreshDisplays() {
-        let enumerated = Self.enumerateExternalDisplays(savedProfiles: configuration.savedProfiles, allowSoftware: configuration.enableSoftwareDimmingFallback)
-        externalDisplays = enumerated
-        isProbingDisplays = !enumerated.isEmpty
+        reconfigDebounceTask?.cancel()
+        reconfigDebounceTask = nil
+        cancelAllPendingFlushes()
+
+        probeGeneration &+= 1
+        let generation = probeGeneration
+
+        let enumeration = Self.enumerateDisplays(
+            savedProfiles: configuration.savedProfiles,
+            allowSoftware: configuration.enableSoftwareDimmingFallback,
+            infoReader: displayInfoReader
+        )
+        cachedBuiltInDisplayID = enumeration.builtInDisplayID
+        externalDisplays = enumeration.externalDisplays
+        isProbingDisplays = !enumeration.externalDisplays.isEmpty
         reconcileBuiltInSyncTask()
         onStateChange?()
 
-        guard !enumerated.isEmpty else {
+        guard !enumeration.externalDisplays.isEmpty else {
             softwareDimming.restoreAll()
             return
         }
 
-        let descriptors = enumerated.map { (id: $0.id, vendor: $0.vendorNumber, model: $0.modelNumber, serial: $0.serialNumber) }
-        ddcTransport.probeDisplays(descriptors) { [weak self] probeResults in
+        ddcTransport.probeDisplays(enumeration.identities) { [weak self] probeResults in
             Task { @MainActor [weak self] in
-                self?.applyProbeResults(probeResults)
+                guard let self, self.isStarted, self.probeGeneration == generation else { return }
+                self.applyProbeResults(probeResults)
             }
         }
     }
@@ -233,16 +301,22 @@ public final class DisplayControlUtility: OrviosUtility {
     public func setVolume(_ value: Double, for displayID: CGDirectDisplayID, showOSD: Bool = false) {
         let clamped = min(max(value, 0), 1)
         guard let index = externalDisplays.firstIndex(where: { $0.id == displayID }) else { return }
+        let wasMuted = externalDisplays[index].isMuted
+        let shouldUnmute = DisplayControlEngine.shouldUnmuteOnVolumeChange(wasMuted: wasMuted, newVolume: clamped)
         externalDisplays[index].volume = clamped
-        if clamped > 0.005 {
+        if shouldUnmute {
             externalDisplays[index].isMuted = false
         }
         saveProfile(for: externalDisplays[index])
 
         let display = externalDisplays[index]
-        if display.supportsDDC {
+        if display.supportsDDC && display.supportsAudioVolume {
             let raw = DisplayControlEngine.rawVCPValue(fromNormalized: clamped, maxRaw: display.maxVolumeRaw)
             scheduleDDCWrite(displayID: display.id, vcpCode: .audioVolume, value: raw)
+            if shouldUnmute {
+                // MCCS 0x8D Audio Mute: 2 = unmuted
+                ddcTransport.writeVCP(displayID: display.id, vcpCode: .audioMute, value: 2)
+            }
         }
 
         if showOSD && configuration.showOSD {
@@ -264,7 +338,7 @@ public final class DisplayControlUtility: OrviosUtility {
         saveProfile(for: externalDisplays[index])
 
         let display = externalDisplays[index]
-        if display.supportsDDC {
+        if display.supportsDDC && display.supportsAudioVolume {
             let targetRaw: UInt16 = nextMuted
                 ? 0
                 : DisplayControlEngine.rawVCPValue(fromNormalized: display.volume, maxRaw: display.maxVolumeRaw)
@@ -323,7 +397,7 @@ public final class DisplayControlUtility: OrviosUtility {
 
         case .volumeUp, .volumeDown:
             guard configuration.interceptVolumeKeys else { return false }
-            let targets = targetExternalDisplays().filter(\.supportsDDC)
+            let targets = targetExternalDisplays().filter { $0.supportsDDC && $0.supportsAudioVolume }
             guard !targets.isEmpty else { return false }
             let increasing = (event.kind == .volumeUp)
             for display in targets {
@@ -339,7 +413,7 @@ public final class DisplayControlUtility: OrviosUtility {
 
         case .volumeMute:
             guard configuration.interceptVolumeKeys else { return false }
-            let targets = targetExternalDisplays().filter(\.supportsDDC)
+            let targets = targetExternalDisplays().filter { $0.supportsDDC && $0.supportsAudioVolume }
             guard !targets.isEmpty else { return false }
             for display in targets {
                 toggleMute(for: display.id, showOSD: true)
@@ -377,7 +451,9 @@ public final class DisplayControlUtility: OrviosUtility {
             guard let result = results[id] else { continue }
 
             externalDisplays[index].supportsDDC = result.supportsDDC
+            externalDisplays[index].supportsAudioVolume = result.supportsDDC && result.supportsAudioVolume
             if result.supportsDDC {
+                softwareDimming.restore(displayID: id)
                 externalDisplays[index].controlMode = .ddcHardware
                 if let b = result.brightness {
                     externalDisplays[index].maxBrightnessRaw = max(1, b.maxValue)
@@ -387,14 +463,19 @@ public final class DisplayControlUtility: OrviosUtility {
                     externalDisplays[index].maxContrastRaw = max(1, c.maxValue)
                     externalDisplays[index].contrast = c.normalizedFraction
                 }
-                if let v = result.volume {
+                if result.supportsAudioVolume, let v = result.volume {
                     externalDisplays[index].maxVolumeRaw = max(1, v.maxValue)
                     externalDisplays[index].volume = v.normalizedFraction
+                }
+                if let muted = DisplayControlEngine.isMuted(fromAudioMuteReply: result.audioMute) {
+                    externalDisplays[index].isMuted = muted
                 }
             } else {
                 externalDisplays[index].controlMode = configuration.enableSoftwareDimmingFallback ? .softwareGamma : .unavailable
                 if configuration.isEnabled && configuration.enableSoftwareDimmingFallback {
                     softwareDimming.applyBrightness(externalDisplays[index].brightness, to: id)
+                } else {
+                    softwareDimming.restore(displayID: id)
                 }
             }
         }
@@ -405,8 +486,20 @@ public final class DisplayControlUtility: OrviosUtility {
         for index in externalDisplays.indices where !externalDisplays[index].supportsDDC {
             externalDisplays[index].controlMode = configuration.enableSoftwareDimmingFallback ? .softwareGamma : .unavailable
         }
-        if !configuration.enableSoftwareDimmingFallback {
+        if configuration.enableSoftwareDimmingFallback {
+            reapplySoftwareDimmingForActiveDisplays()
+        } else {
             softwareDimming.restoreAll()
+        }
+    }
+
+    private func reapplySoftwareDimmingForActiveDisplays() {
+        guard configuration.isEnabled, configuration.enableSoftwareDimmingFallback else {
+            softwareDimming.restoreAll()
+            return
+        }
+        for display in externalDisplays where display.controlMode == .softwareGamma {
+            softwareDimming.applyBrightness(display.brightness, to: display.id)
         }
     }
 
@@ -450,8 +543,9 @@ public final class DisplayControlUtility: OrviosUtility {
     // MARK: - Built-in Display Sync
 
     private func reconcileBuiltInSyncTask() {
-        let builtInID = Self.findBuiltInDisplayID()
+        let builtInID = cachedBuiltInDisplayID
         let shouldRun = isStarted
+            && !screensAreAsleep
             && configuration.isEnabled
             && configuration.syncWithBuiltInDisplay
             && !externalDisplays.isEmpty
@@ -523,38 +617,93 @@ public final class DisplayControlUtility: OrviosUtility {
         )
     }
 
+    private func installScreenSleepObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        if screenSleepObserver == nil {
+            screenSleepObserver = center.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.screensAreAsleep = true
+                    self.reconcileBuiltInSyncTask()
+                }
+            }
+        }
+        if screenWakeObserver == nil {
+            screenWakeObserver = center.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.screensAreAsleep = false
+                    self.reconcileBuiltInSyncTask()
+                    self.reapplySoftwareDimmingForActiveDisplays()
+                }
+            }
+        }
+    }
+
+    private func removeScreenSleepObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        if let screenSleepObserver {
+            center.removeObserver(screenSleepObserver)
+            self.screenSleepObserver = nil
+        }
+        if let screenWakeObserver {
+            center.removeObserver(screenWakeObserver)
+            self.screenWakeObserver = nil
+        }
+    }
+
+    private func scheduleDisplayRefresh() {
+        guard isStarted else { return }
+        reconfigDebounceTask?.cancel()
+        reconfigDebounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled, let self, self.isStarted else { return }
+            self.reconfigDebounceTask = nil
+            self.refreshDisplays()
+        }
+    }
+
     private nonisolated static let displayReconfigurationCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
         guard let userInfo else { return }
-        // Ignore beginConfigurationFlag; refresh once macOS finishes reconfiguring displays.
+        // Ignore beginConfigurationFlag; coalesce reconfiguration bursts once macOS settles.
         if flags.contains(.beginConfigurationFlag) { return }
         let utility = Unmanaged<DisplayControlUtility>.fromOpaque(userInfo).takeUnretainedValue()
         Task { @MainActor in
-            utility.refreshDisplays()
+            utility.scheduleDisplayRefresh()
         }
     }
 
     // MARK: - Display Enumeration & Persistence
 
-    private static func findBuiltInDisplayID() -> CGDirectDisplayID? {
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetActiveDisplayList(count, &ids, &count) == .success else { return nil }
-        return ids.first { CGDisplayIsBuiltin($0) != 0 }
+    private struct DisplayEnumeration {
+        let builtInDisplayID: CGDirectDisplayID?
+        let externalDisplays: [ExternalDisplayState]
+        let identities: [DDCDisplayIdentity]
     }
 
-    private static func enumerateExternalDisplays(
+    private static func enumerateDisplays(
         savedProfiles: [String: SavedDisplayProfile],
-        allowSoftware: Bool
-    ) -> [ExternalDisplayState] {
+        allowSoftware: Bool,
+        infoReader: CoreDisplayInfoReader
+    ) -> DisplayEnumeration {
         var count: UInt32 = 0
         guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else {
-            return []
+            return DisplayEnumeration(builtInDisplayID: nil, externalDisplays: [], identities: [])
         }
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         guard CGGetActiveDisplayList(count, &ids, &count) == .success else {
-            return []
+            return DisplayEnumeration(builtInDisplayID: nil, externalDisplays: [], identities: [])
         }
+
+        let builtInID = ids.first { CGDisplayIsBuiltin($0) != 0 }
 
         let screenNamesByID: [CGDirectDisplayID: String] = Dictionary(
             uniqueKeysWithValues: NSScreen.screens.compactMap { screen in
@@ -565,16 +714,27 @@ public final class DisplayControlUtility: OrviosUtility {
             }
         )
 
-        var result: [ExternalDisplayState] = []
+        var displays: [ExternalDisplayState] = []
+        var identities: [DDCDisplayIdentity] = []
         for id in ids where CGDisplayIsBuiltin(id) == 0 {
             let vendor = CGDisplayVendorNumber(id)
             let model = CGDisplayModelNumber(id)
             let serial = CGDisplaySerialNumber(id)
-            let name = screenNamesByID[id] ?? "External Display \(result.count + 1)"
-            let key = ExternalDisplayState.makeProfileKey(vendor: vendor, model: model, serial: serial, name: name)
-            let saved = savedProfiles[key] ?? SavedDisplayProfile()
+            let unitNumber = CGDisplayUnitNumber(id)
+            let name = screenNamesByID[id] ?? "External Display \(displays.count + 1)"
+            let metadata = infoReader.readIdentityMetadata(for: id)
+            let key = ExternalDisplayState.makeProfileKey(
+                vendor: vendor,
+                model: model,
+                serial: serial,
+                name: name,
+                location: metadata.location
+            )
+            let saved = savedProfiles[key]
+                ?? savedProfiles[ExternalDisplayState.makeProfileKey(vendor: vendor, model: model, serial: serial, name: name)]
+                ?? SavedDisplayProfile()
 
-            result.append(
+            displays.append(
                 ExternalDisplayState(
                     id: id,
                     profileKey: key,
@@ -583,6 +743,7 @@ public final class DisplayControlUtility: OrviosUtility {
                     modelNumber: model,
                     serialNumber: serial,
                     supportsDDC: false,
+                    supportsAudioVolume: false,
                     controlMode: allowSoftware ? .softwareGamma : .unavailable,
                     brightness: saved.brightness,
                     contrast: saved.contrast,
@@ -590,17 +751,58 @@ public final class DisplayControlUtility: OrviosUtility {
                     isMuted: saved.isMuted
                 )
             )
+            identities.append(
+                DDCDisplayIdentity(
+                    displayID: id,
+                    vendorNumber: vendor,
+                    modelNumber: model,
+                    serialNumber: serial,
+                    unitNumber: unitNumber,
+                    name: name,
+                    location: metadata.location,
+                    edid: metadata.edid
+                )
+            )
         }
-        return result
+        return DisplayEnumeration(
+            builtInDisplayID: builtInID,
+            externalDisplays: displays,
+            identities: identities
+        )
     }
 
     private func saveProfile(for display: ExternalDisplayState) {
+        isUpdatingProfileOnly = true
+        defer { isUpdatingProfileOnly = false }
         configuration.savedProfiles[display.profileKey] = SavedDisplayProfile(
             brightness: display.brightness,
             contrast: display.contrast,
             volume: display.volume,
             isMuted: display.isMuted
         )
+    }
+
+    private func scheduleDebouncedPersistConfiguration() {
+        persistConfigTask?.cancel()
+        persistConfigTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            self.persistConfigTask = nil
+            self.persistConfiguration()
+        }
+    }
+
+    private func persistConfigurationImmediately() {
+        persistConfigTask?.cancel()
+        persistConfigTask = nil
+        persistConfiguration()
+    }
+
+    private func flushPendingConfigurationPersistence() {
+        guard persistConfigTask != nil else { return }
+        persistConfigTask?.cancel()
+        persistConfigTask = nil
+        persistConfiguration()
     }
 
     private func persistConfiguration() {

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit
 import Observation
 import OrviosCore
 import SwiftUI
@@ -42,15 +43,21 @@ public final class KeyRemapsUtility: OrviosUtility {
     @ObservationIgnored
     private let defaults: UserDefaults
     @ObservationIgnored
-    private let driver = HIDKeyRemapDriver()
+    private let driver: HIDKeyRemapDriver
     @ObservationIgnored
     private let hyperEventTap: HyperKeyEventTap
     @ObservationIgnored
     private let hotkeyManager = GlobalHotkeyManager()
     @ObservationIgnored
+    private nonisolated(unsafe) let keyboardHotplugMonitor = HIDKeyboardHotplugMonitor()
+    @ObservationIgnored
     private var isStarted: Bool = false
     @ObservationIgnored
-    private nonisolated(unsafe) var wakeObserver: NSObjectProtocol?
+    private var isReconcilingRuntime: Bool = false
+    @ObservationIgnored
+    private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
+    @ObservationIgnored
+    private nonisolated(unsafe) var lockStateObserver: NSObjectProtocol?
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -130,6 +137,7 @@ public final class KeyRemapsUtility: OrviosUtility {
         self.defaults = defaults
         let loaded = Self.loadConfiguration(from: defaults)
         self.configuration = loaded
+        self.driver = HIDKeyRemapDriver(defaults: defaults)
         self.activeBackend = driver.preferredBackend
         self.hyperEventTap = HyperKeyEventTap(
             tapForEscapeEnabled: loaded.hyperTapForEscape,
@@ -139,7 +147,21 @@ public final class KeyRemapsUtility: OrviosUtility {
         self.hyperEventTap.onTapRunningChanged = { [weak self] running in
             guard let self else { return }
             self.isHyperTapRunning = running
+            if !running && self.isStarted && !self.isReconcilingRuntime
+                && self.configuration.isEnabled && self.configuration.capsLockPreset == .hyperKey {
+                // Immediately strip CapsLock → F18 hardware mapping so Caps Lock never gets stuck
+                // emitting dead F18 when the Hyper event tap dies mid-session.
+                self.applyHardwareMappings(includeHyperHardwareMapping: false)
+            }
             self.onStateChange?()
+        }
+
+        self.keyboardHotplugMonitor.onKeyboardsChanged = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isStarted, self.configuration.isEnabled else { return }
+                self.reconcileRuntime()
+                self.onStateChange?()
+            }
         }
 
         self.hotkeyManager.onHotKeyPressed = { [weak self] in
@@ -150,16 +172,23 @@ public final class KeyRemapsUtility: OrviosUtility {
     }
 
     deinit {
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        keyboardHotplugMonitor.stop()
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            workspaceCenter.removeObserver(observer)
+        }
+        if let lockStateObserver {
+            NotificationCenter.default.removeObserver(lockStateObserver)
         }
     }
 
     public func start() {
         guard !isStarted else { return }
         isStarted = true
-        installWakeObserver()
+        installWorkspaceObservers()
+        installLockStateObserver()
         reconcileHotkey()
+        reconcileHotplugMonitor()
         reconcileRuntime()
         if configuration.requiresEventTap && !permissionManager.isTrusted {
             permissionManager.startPollingIfNeeded()
@@ -169,7 +198,9 @@ public final class KeyRemapsUtility: OrviosUtility {
 
     public func stop() {
         isStarted = false
-        removeWakeObserver()
+        removeWorkspaceObservers()
+        removeLockStateObserver()
+        keyboardHotplugMonitor.stop()
         hotkeyManager.unregister()
         hyperEventTap.stop()
         isHyperTapRunning = false
@@ -185,6 +216,8 @@ public final class KeyRemapsUtility: OrviosUtility {
         _ = permissionManager.refresh()
         if isStarted {
             reconcileRuntime()
+        } else {
+            detectedKeyboards = driver.detectKeyboards()
         }
         onStateChange?()
     }
@@ -323,6 +356,10 @@ public final class KeyRemapsUtility: OrviosUtility {
             permissionManager.startPollingIfNeeded()
         }
 
+        if newValue.isEnabled != oldValue.isEnabled {
+            reconcileHotplugMonitor()
+        }
+
         if isStarted {
             reconcileRuntime()
         } else {
@@ -337,6 +374,8 @@ public final class KeyRemapsUtility: OrviosUtility {
 
     private func reconcileRuntime() {
         guard isStarted else { return }
+        isReconcilingRuntime = true
+        defer { isReconcilingRuntime = false }
 
         guard configuration.isEnabled else {
             hyperEventTap.stop()
@@ -351,7 +390,7 @@ public final class KeyRemapsUtility: OrviosUtility {
         }
 
         // 1. Reconcile dual-role Hyper Key CGEventTap first so Caps Lock is only remapped to F18
-        // in hardware when the event tap is actively running to intercept it.
+        // in hardware when the event tap is actively running and enabled to intercept it.
         if configuration.requiresEventTap {
             hyperEventTap.updateSettings(
                 isActive: permissionManager.isTrusted,
@@ -370,9 +409,13 @@ public final class KeyRemapsUtility: OrviosUtility {
         }
 
         // 2. Compile hardware HID mappings and apply (or restore if empty).
+        applyHardwareMappings(includeHyperHardwareMapping: isHyperTapRunning)
+    }
+
+    private func applyHardwareMappings(includeHyperHardwareMapping: Bool) {
         let mappings = HIDKeyMappingCompiler.compile(
             configuration: configuration,
-            includeHyperHardwareMapping: isHyperTapRunning
+            includeHyperHardwareMapping: includeHyperHardwareMapping
         )
         compiledMappings = mappings
 
@@ -392,6 +435,14 @@ public final class KeyRemapsUtility: OrviosUtility {
         lastApplyError = applyResult.errorMessage
     }
 
+    private func reconcileHotplugMonitor() {
+        if isStarted && configuration.isEnabled {
+            keyboardHotplugMonitor.start()
+        } else {
+            keyboardHotplugMonitor.stop()
+        }
+    }
+
     private func reconcileHotkey() {
         guard isStarted else {
             hotkeyManager.unregister()
@@ -402,9 +453,11 @@ public final class KeyRemapsUtility: OrviosUtility {
         hotkeyRegistrationFailed = !succeeded && configuration.toggleShortcut != nil
     }
 
-    private func installWakeObserver() {
-        guard wakeObserver == nil else { return }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+    private func installWorkspaceObservers() {
+        guard workspaceObservers.isEmpty else { return }
+        let center = NSWorkspace.shared.notificationCenter
+
+        let wakeObserver = center.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
@@ -415,12 +468,47 @@ public final class KeyRemapsUtility: OrviosUtility {
                 self.onStateChange?()
             }
         }
+
+        let sessionObserver = center.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isStarted, self.configuration.isEnabled else { return }
+                self.reconcileRuntime()
+                self.onStateChange?()
+            }
+        }
+
+        workspaceObservers = [wakeObserver, sessionObserver]
     }
 
-    private func removeWakeObserver() {
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
+    private func removeWorkspaceObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            center.removeObserver(observer)
+        }
+        workspaceObservers.removeAll()
+    }
+
+    private func installLockStateObserver() {
+        guard lockStateObserver == nil else { return }
+        lockStateObserver = NotificationCenter.default.addObserver(
+            forName: KeyboardLockUtility.lockStateDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.hyperEventTap.resetState()
+            }
+        }
+    }
+
+    private func removeLockStateObserver() {
+        if let lockStateObserver {
+            NotificationCenter.default.removeObserver(lockStateObserver)
+            self.lockStateObserver = nil
         }
     }
 
@@ -437,5 +525,131 @@ public final class KeyRemapsUtility: OrviosUtility {
             return KeyRemapsConfiguration()
         }
         return decoded
+    }
+}
+
+/// Zero-permission, event-driven IORegistry watcher for HID keyboard attach/detach events so
+/// newly connected USB and Bluetooth keyboards receive hardware remaps automatically.
+private final class HIDKeyboardHotplugMonitor {
+    var onKeyboardsChanged: (() -> Void)?
+
+    private var notificationPort: IONotificationPortRef?
+    private var runLoopSource: CFRunLoopSource?
+    private var matchedIterator: io_iterator_t = 0
+    private var terminatedIterator: io_iterator_t = 0
+    private var debounceWorkItem: DispatchWorkItem?
+
+    deinit {
+        stop()
+    }
+
+    func start() {
+        assert(Thread.isMainThread, "HIDKeyboardHotplugMonitor.start() must be called on the main thread.")
+        guard notificationPort == nil else { return }
+
+        guard let port = IONotificationPortCreate(kIOMainPortDefault) else {
+            return
+        }
+        notificationPort = port
+        let source = IONotificationPortGetRunLoopSource(port).takeUnretainedValue()
+        runLoopSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+
+        let context = Unmanaged.passUnretained(self).toOpaque()
+
+        if let matchDict = Self.keyboardMatchingDictionary() {
+            var iter: io_iterator_t = 0
+            let status = IOServiceAddMatchingNotification(
+                port,
+                kIOMatchedNotification,
+                matchDict,
+                Self.deviceNotificationCallback,
+                context,
+                &iter
+            )
+            if status == KERN_SUCCESS {
+                matchedIterator = iter
+                Self.drainIterator(iter)
+            }
+        }
+
+        if let termDict = Self.keyboardMatchingDictionary() {
+            var iter: io_iterator_t = 0
+            let status = IOServiceAddMatchingNotification(
+                port,
+                kIOTerminatedNotification,
+                termDict,
+                Self.deviceNotificationCallback,
+                context,
+                &iter
+            )
+            if status == KERN_SUCCESS {
+                terminatedIterator = iter
+                Self.drainIterator(iter)
+            }
+        }
+    }
+
+    func stop() {
+        debounceWorkItem?.cancel()
+        debounceWorkItem = nil
+
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            runLoopSource = nil
+        }
+        if matchedIterator != 0 {
+            IOObjectRelease(matchedIterator)
+            matchedIterator = 0
+        }
+        if terminatedIterator != 0 {
+            IOObjectRelease(terminatedIterator)
+            terminatedIterator = 0
+        }
+        if let port = notificationPort {
+            IONotificationPortDestroy(port)
+            notificationPort = nil
+        }
+    }
+
+    private func scheduleDebouncedNotification() {
+        debounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.debounceWorkItem = nil
+            self.onKeyboardsChanged?()
+        }
+        debounceWorkItem = work
+        // Wait briefly for IOHIDEventSystemClient to finish publishing the newly attached keyboard.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+    }
+
+    private static func keyboardMatchingDictionary() -> CFMutableDictionary? {
+        guard let raw = IOServiceMatching("IOHIDDevice") else {
+            return nil
+        }
+        let dict = raw as NSMutableDictionary
+        dict["IOPropertyMatch"] = [
+            HIDKeyMappingCompiler.hidPrimaryUsagePageKey: HIDKeyMappingCompiler.keyboardUsagePage,
+            HIDKeyMappingCompiler.hidPrimaryUsageKey: HIDKeyMappingCompiler.keyboardUsage
+        ]
+        return dict as CFMutableDictionary
+    }
+
+    private static func drainIterator(_ iterator: io_iterator_t) {
+        while true {
+            let service = IOIteratorNext(iterator)
+            guard service != 0 else { break }
+            IOObjectRelease(service)
+        }
+    }
+
+    private static let deviceNotificationCallback: IOServiceMatchingCallback = { refCon, iterator in
+        HIDKeyboardHotplugMonitor.drainIterator(iterator)
+        guard let refCon else { return }
+        let monitor = Unmanaged<HIDKeyboardHotplugMonitor>.fromOpaque(refCon).takeUnretainedValue()
+        DispatchQueue.main.async { [weak monitor] in
+            monitor?.scheduleDebouncedNotification()
+        }
     }
 }

@@ -162,6 +162,16 @@ public struct KeyboardLockSettingsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
+            if utility.configuration.lockScope == .builtInOnly
+                && utility.hardwareSnapshot.hasAmbiguousBuiltInClassification {
+                Label(
+                    "Your external keyboard shares the same macOS keyboard type ID as the built-in keyboard, so Built-In Only cannot reliably distinguish them. Use All Keyboards for guaranteed cleaning protection.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
+
             Picker("Auto-Unlock Timer", selection: $utility.configuration.autoUnlockSeconds) {
                 ForEach(autoUnlockPickerOptions, id: \.self) { seconds in
                     Text(KeyboardLockConfiguration.formatAutoUnlockLongLabel(seconds)).tag(seconds)

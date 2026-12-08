@@ -140,8 +140,8 @@ public struct DisplayControlPopoverView: View {
                 )
             }
 
-            // Speaker volume slider (DDC displays only)
-            if display.supportsDDC {
+            // Speaker volume slider (DDC displays with audio volume VCP support only)
+            if display.supportsDDC && display.supportsAudioVolume {
                 HStack(spacing: 8) {
                     Button {
                         utility.toggleMute(for: display.id, showOSD: false)

@@ -17,6 +17,7 @@ public struct ForceClickSettingsView: View {
             statusSection
             UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             behaviorSection
+            shortcutSection
             excludedAppsSection
             diagnosticsSection
         }
@@ -179,14 +180,19 @@ public struct ForceClickSettingsView: View {
                         get: { utility.configuration.dragTolerancePoints },
                         set: { utility.configuration.setDragTolerance($0) }
                     ),
-                    in: 2...24,
+                    in: ForceClickConfiguration.minDragTolerancePoints...ForceClickConfiguration.maxDragTolerancePoints,
                     step: 1
                 )
                 Text("Allows tiny finger movement during a hard press while ignoring intentional drags.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+        .disabled(!utility.isEnabled)
+    }
 
+    private var shortcutSection: some View {
+        Section("Shortcut") {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -211,7 +217,6 @@ public struct ForceClickSettingsView: View {
                 }
             }
         }
-        .disabled(!utility.isEnabled)
     }
 
     private var excludedAppsSection: some View {

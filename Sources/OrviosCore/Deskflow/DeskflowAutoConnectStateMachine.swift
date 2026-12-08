@@ -35,6 +35,8 @@ public enum DeskflowAutoConnectStatus: Equatable, Sendable {
     case needsLocationPermission
     /// Connected to a trusted Wi-Fi network; Deskflow is running or starting.
     case connectedTrusted(ssid: String)
+    /// Connected to a trusted Wi-Fi network, but auto-starting Deskflow failed.
+    case startFailed(ssid: String)
     /// Connected to a trusted Wi-Fi network, but the user manually stopped Deskflow.
     /// Auto-start stays suppressed until leaving and rejoining a trusted network.
     case suppressedManualStop(ssid: String)
@@ -88,9 +90,19 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
     public private(set) var manualStartOverride: Bool = false
 
     private var triggeredTrustedSSID: String?
+    private var failedTrustedSSID: String?
     private var wasSharingActiveOnLastEval: Bool = false
 
     public init() {}
+
+    /// Records that an automatic start attempt on `ssid` failed (launch error or immediate exit)
+    /// so the UI reports the failure instead of green "Auto-connected" without tight retry loops.
+    public mutating func recordAutoStartFailed(ssid: String) {
+        let normalized = Self.normalizedSSID(ssid)
+        failedTrustedSSID = normalized
+        triggeredTrustedSSID = normalized
+        wasSharingActiveOnLastEval = false
+    }
 
     /// Records an explicit user Start action so automation respects user intent.
     public mutating func recordManualStart(
@@ -99,6 +111,7 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
     ) {
         pendingQuitDeadline = nil
         suppressedTrustedSSID = nil
+        failedTrustedSSID = nil
 
         if let normalized = Self.normalizedSSID(observation.ssid),
            config.matchesTrustedWiFiSSID(observation.ssid) {
@@ -118,6 +131,7 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
     ) {
         pendingQuitDeadline = nil
         manualStartOverride = false
+        failedTrustedSSID = nil
         wasSharingActiveOnLastEval = false
 
         if let normalized = Self.normalizedSSID(observation.ssid),
@@ -143,6 +157,7 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
             suppressedTrustedSSID = nil
             manualStartOverride = false
             triggeredTrustedSSID = nil
+            failedTrustedSSID = nil
             wasSharingActiveOnLastEval = isSharingActive
             return DeskflowAutoConnectEvaluation(
                 status: .disabled,
@@ -155,6 +170,7 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
             pendingQuitDeadline = nil
             suppressedTrustedSSID = nil
             triggeredTrustedSSID = nil
+            failedTrustedSSID = nil
             if !isSharingActive {
                 manualStartOverride = false
             }
@@ -190,9 +206,13 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
             if triggeredTrustedSSID != normalized {
                 triggeredTrustedSSID = nil
             }
+            if failedTrustedSSID != normalized {
+                failedTrustedSSID = nil
+            }
 
             if isSharingActive {
                 suppressedTrustedSSID = nil
+                failedTrustedSSID = nil
                 triggeredTrustedSSID = normalized
                 wasSharingActiveOnLastEval = true
                 return DeskflowAutoConnectEvaluation(
@@ -206,6 +226,15 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
                 wasSharingActiveOnLastEval = false
                 return DeskflowAutoConnectEvaluation(
                     status: .suppressedManualStop(ssid: cleanedSSID),
+                    action: .none,
+                    nextDeadline: nil
+                )
+            }
+
+            if failedTrustedSSID == normalized {
+                wasSharingActiveOnLastEval = false
+                return DeskflowAutoConnectEvaluation(
+                    status: .startFailed(ssid: cleanedSSID),
                     action: .none,
                     nextDeadline: nil
                 )
@@ -244,6 +273,7 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
         let currentSSID = Self.trimmedNonEmpty(observation.ssid)
         suppressedTrustedSSID = nil
         triggeredTrustedSSID = nil
+        failedTrustedSSID = nil
 
         if !isSharingActive {
             pendingQuitDeadline = nil
@@ -325,6 +355,8 @@ public struct DeskflowAutoConnectStateMachine: Equatable, Sendable {
             return "Location permission needed to read Wi-Fi name"
         case .connectedTrusted(let ssid):
             return "Auto-connected on \(ssid)"
+        case .startFailed(let ssid):
+            return "Auto-start failed on \(ssid)"
         case .suppressedManualStop(let ssid):
             return "Paused on \(ssid) (stopped manually)"
         case .pendingQuit(let currentSSID, let quitAt, _):

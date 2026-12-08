@@ -13,9 +13,15 @@ public enum AudioControlPolicy {
     public static func evaluateInputOverride(
         currentInput: AudioDeviceInfo?,
         availableInputs: [AudioDeviceInfo],
-        config: AudioControlConfiguration
+        config: AudioControlConfiguration,
+        manuallyAllowedInputUID: String? = nil
     ) -> AudioInputOverrideDecision {
         guard config.isEnabled else {
+            return .noChange
+        }
+
+        if let manuallyAllowedInputUID,
+           currentInput?.uid == manuallyAllowedInputUID {
             return .noChange
         }
 
@@ -57,7 +63,7 @@ public enum AudioControlPolicy {
     /// 1. User-selected preferred input UID (if present and non-Bluetooth)
     /// 2. Built-in microphone
     /// 3. External wired hardware mic (USB / Thunderbolt / PCI)
-    /// 4. Any other non-Bluetooth input (including virtual/aggregate as last resort)
+    /// 4. Any other non-Bluetooth input (Continuity Camera / virtual / aggregate as last resort)
     public static func bestNonBluetoothInput(
         in availableInputs: [AudioDeviceInfo],
         preferredUID: String?
@@ -74,7 +80,9 @@ public enum AudioControlPolicy {
             return builtIn
         }
 
-        if let hardware = nonBluetooth.first(where: { !$0.transportType.isVirtualOrAggregate }) {
+        if let hardware = nonBluetooth.first(where: {
+            !$0.transportType.isVirtualOrAggregate && $0.transportType != .continuityCamera
+        }) {
             return hardware
         }
 
@@ -82,20 +90,47 @@ public enum AudioControlPolicy {
     }
 
     /// Returns `true` when audio output transitioned from headphones or a Bluetooth headset
-    /// back to built-in Mac speakers and the user enabled the headphone-unplug mute guard.
+    /// back to built-in Mac speakers due to an actual unplug/disconnect (not a manual output switch)
+    /// and the user enabled the headphone-unplug mute guard.
     public static func shouldAutoMuteOutputOnChange(
         previousOutput: AudioDeviceInfo?,
         newOutput: AudioDeviceInfo?,
+        availableOutputs: [AudioDeviceInfo]? = nil,
         config: AudioControlConfiguration
     ) -> Bool {
         guard config.isEnabled, config.muteOutputOnHeadphonesUnplug else {
             return false
         }
-        guard let previousOutput, let newOutput, previousOutput.uid != newOutput.uid else {
+        guard let previousOutput, let newOutput, newOutput.isBuiltInSpeaker else {
             return false
         }
+
+        // Case 1: Shared-UID built-in output switched its data source from wired 3.5mm headphones
+        // ('hdpn') to internal speakers ('ispk') when headphones were physically unplugged.
+        if previousOutput.uid == newOutput.uid {
+            let wasHeadphoneSource = previousOutput.outputDataSource == AudioDeviceInfo.headphoneDataSourceFourCC
+                || previousOutput.isHeadphoneOutput
+            let isInternalSpeakerSource = newOutput.outputDataSource == AudioDeviceInfo.internalSpeakerDataSourceFourCC
+                || (!newOutput.isHeadphoneOutput && newOutput.isBuiltInSpeaker)
+            return wasHeadphoneSource && isInternalSpeakerSource
+        }
+
+        // Case 2: Separate-UID headphones or Bluetooth headset switched to built-in speakers.
         let wasPersonalHeadphones = previousOutput.isHeadphoneOutput || previousOutput.transportType.isBluetooth
-        return wasPersonalHeadphones && newOutput.isBuiltInSpeaker
+        guard wasPersonalHeadphones else {
+            return false
+        }
+
+        // Only mute if the previous headphone/Bluetooth device actually disconnected.
+        // If it is still available, the user manually switched outputs (e.g. in Control Center).
+        if let availableOutputs {
+            let previousStillConnected = availableOutputs.contains { $0.uid == previousOutput.uid }
+            if previousStillConnected {
+                return false
+            }
+        }
+
+        return true
     }
 
     /// Sorts audio devices consistently: built-in first, then USB/hardware, Bluetooth, HDMI, virtual,

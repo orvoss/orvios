@@ -316,6 +316,20 @@ public struct KeyboardLockPopoverView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
+
+            if utility.configuration.lockScope == .builtInOnly
+                && utility.hardwareSnapshot.hasAmbiguousBuiltInClassification {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text("Built-in and external keyboards share the same macOS type ID; use All Keyboards for guaranteed protection.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
         .disabled(!utility.isEnabled)
         .opacity(utility.isEnabled ? 1.0 : 0.55)
@@ -339,31 +353,47 @@ public struct KeyboardLockPopoverView: View {
     // MARK: - Footer
 
     private var footerRow: some View {
-        HStack {
-            if let shortcut = utility.configuration.toggleHotkey {
-                Text(shortcut.displayString)
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.primary.opacity(0.06))
-                    )
-            } else if let reason = utility.lastUnlockReason, reason.isFailsafe {
-                Text(reason.displayMessage)
+        VStack(alignment: .leading, spacing: 6) {
+            if utility.hotkeyRegistrationFailed {
+                Text("Toggle shortcut is already in use by another app.")
                     .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            Spacer()
-
-            Button("Settings…") {
-                openSettings()
+            if !utility.isLocked, let reason = utility.lastUnlockReason, reason.isFailsafe {
+                HStack(spacing: 5) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Text(reason.displayMessage)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
-            .buttonStyle(.link)
-            .font(.system(size: 11.5))
+
+            HStack {
+                if let shortcut = utility.configuration.toggleHotkey {
+                    Text(shortcut.displayString)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.primary.opacity(0.06))
+                        )
+                }
+
+                Spacer()
+
+                Button("Settings…") {
+                    openSettings()
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11.5))
+            }
         }
     }
 

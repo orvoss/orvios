@@ -421,12 +421,33 @@ public struct KeyRemapsConfiguration: Equatable, Codable, Sendable {
         isEnabled && capsLockPreset == .hyperKey
     }
 
-    public var hasAnyActiveRemap: Bool {
+    public var hasAnyActivePreset: Bool {
         capsLockPreset != .none
             || swapFnAndLeftControl
             || rightCommandPreset != .none
             || rightOptionPreset != .none
+    }
+
+    public var hasAnyActiveRemap: Bool {
+        hasAnyActivePreset
             || customMappings.contains(where: { $0.isEnabled && $0.source != $0.destination })
+    }
+
+    /// Returns the display name of the active preset that overrides `source`, or `nil` if no preset uses `source`.
+    public func conflictingPresetName(for source: HIDKeyCode) -> String? {
+        if source == .capsLock && capsLockPreset != .none {
+            return capsLockPreset.displayName
+        }
+        if swapFnAndLeftControl && (source == .fnGlobe || source == .leftControl) {
+            return KeyRemapQuickPreset.swapFnAndLeftControl.displayName
+        }
+        if source == .rightCommand && rightCommandPreset != .none {
+            return rightCommandPreset.displayName
+        }
+        if source == .rightOption && rightOptionPreset != .none {
+            return rightOptionPreset.displayName
+        }
+        return nil
     }
 
     // MARK: - Preset Helpers (with Caps Lock mutual exclusion)

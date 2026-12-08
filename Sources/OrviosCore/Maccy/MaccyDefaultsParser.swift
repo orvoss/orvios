@@ -169,7 +169,11 @@ public enum MaccyDefaultsParser {
         if carbonModifiers & carbonShift != 0 { modifiers.insert(.shift) }
         if carbonModifiers & carbonOption != 0 { modifiers.insert(.option) }
         if carbonModifiers & carbonControl != 0 { modifiers.insert(.control) }
-        return GlobalHotkey(keyCode: UInt32(carbonKeyCode), modifiers: modifiers)
+        let hotkey = GlobalHotkey(keyCode: UInt32(carbonKeyCode), modifiers: modifiers)
+        guard hotkey.isValidGlobalShortcut else {
+            return nil
+        }
+        return hotkey
     }
 
     /// Inverse of the modifier conversion, mainly useful for diagnostics and tests.

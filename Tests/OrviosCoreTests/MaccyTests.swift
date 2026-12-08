@@ -383,4 +383,32 @@ final class MaccyTests: XCTestCase {
         XCTAssertNotEqual(MaccyPreferencesAccess.readable, .permissionDenied)
         XCTAssertNotEqual(MaccyPreferencesAccess.permissionDenied, .unavailable)
     }
+
+    func testRejectsShortcutsWithoutPrimaryModifier() {
+        // Bare key (0 modifiers) and Shift-only (512) are not valid global shortcuts.
+        XCTAssertNil(MaccyDefaultsParser.hotkey(carbonKeyCode: 8, carbonModifiers: 0))
+        XCTAssertNil(MaccyDefaultsParser.hotkey(carbonKeyCode: 8, carbonModifiers: 512))
+        XCTAssertNil(MaccyDefaultsParser.parseShortcut(json: #"{"carbonKeyCode": 8, "carbonModifiers": 0}"#))
+        XCTAssertNil(MaccyDefaultsParser.parseShortcut(json: #"{"carbonKeyCode": 8, "carbonModifiers": 512}"#))
+    }
+
+    func testDetectsTriggerShortcutConflictWithEffectivePopupShortcut() {
+        let detected = GlobalHotkey(keyCode: 9, modifiers: [.option, .command])
+        var config = MaccyConfiguration()
+        XCTAssertFalse(config.hasTriggerShortcutConflict(detected: detected))
+
+        config.orviosTriggerShortcut = detected
+        XCTAssertTrue(config.hasTriggerShortcutConflict(detected: detected))
+        XCTAssertFalse(config.hasTriggerShortcutConflict(detected: nil))
+
+        // Matches factory default when detected is nil.
+        config.orviosTriggerShortcut = MaccyDefaultsParser.defaultPopupShortcut
+        XCTAssertTrue(config.hasTriggerShortcutConflict(detected: nil))
+
+        // Matches custom popup shortcut override.
+        let custom = GlobalHotkey(keyCode: 11, modifiers: [.control, .command])
+        config.customPopupShortcut = custom
+        config.orviosTriggerShortcut = custom
+        XCTAssertTrue(config.hasTriggerShortcutConflict(detected: detected))
+    }
 }

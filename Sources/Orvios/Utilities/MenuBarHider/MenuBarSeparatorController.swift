@@ -12,6 +12,8 @@ public final class MenuBarSeparatorController: NSObject {
 
     private static let toggleItemLength: CGFloat = 20
     private static let hoverExpandDebounceMs: UInt64 = 180
+    private static let hiddenDividerImage: NSImage = makeDividerImage(isAlwaysHidden: false)
+    private static let alwaysHiddenDividerImage: NSImage = makeDividerImage(isAlwaysHidden: true)
 
     public var onToggleHidden: (() -> Void)?
     public var onToggleAll: (() -> Void)?
@@ -40,6 +42,21 @@ public final class MenuBarSeparatorController: NSObject {
         return buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
     }
 
+    /// `true` while the pointer is in the menu bar / floating bar, or the user is holding `⌘` or dragging.
+    public var isUserInteractingWithMenuBar: Bool {
+        let mouseLocation = NSEvent.mouseLocation
+        if Self.isPointInMenuBar(mouseLocation) {
+            return true
+        }
+        if NSEvent.modifierFlags.contains(.command) || NSEvent.pressedMouseButtons != 0 {
+            return true
+        }
+        if shouldIgnoreOutsideClick?(mouseLocation) == true {
+            return true
+        }
+        return false
+    }
+
     public override init() {
         super.init()
     }
@@ -53,31 +70,37 @@ public final class MenuBarSeparatorController: NSObject {
     }
 
     /// Synchronizes status items, divider widths, auto-rehide timer, and click-outside monitor
-    /// with the latest reveal state and configuration.
+    /// with the latest reveal state and configuration. Validates left-to-right divider X-order before
+    /// expanding spacers to 10,000pt so an out-of-order divider can never lock out controls.
+    @discardableResult
     public func apply(
         state: MenuBarRevealState,
         configuration: MenuBarHiderConfiguration,
         autoRehideDeadline: Date?
-    ) {
+    ) -> MenuBarDividerOrderStatus {
         currentState = state
         currentConfiguration = configuration
 
         guard configuration.isEnabled else {
             stop()
-            return
+            return .valid
         }
 
         ensurePrimaryStatusItems()
         reconcileAlwaysHiddenDivider(enabled: configuration.useAlwaysHiddenSection)
 
-        updateToggleItem(state: state, configuration: configuration)
+        let orderStatus = validateCurrentDividerOrder(useAlwaysHiddenSection: configuration.useAlwaysHiddenSection)
+        let effectiveState: MenuBarRevealState = (orderStatus == .hiddenDividerRightOfToggle && state == .collapsed)
+            ? (configuration.useAlwaysHiddenSection ? .expandedAll : .expandedHidden)
+            : state
+        currentState = effectiveState
 
-        let lengths = MenuBarDividerLengths(
-            hidden: MenuBarHiderStateMachine.hiddenDividerLength(for: state),
-            alwaysHidden: MenuBarHiderStateMachine.alwaysHiddenDividerLength(
-                for: state,
-                useAlwaysHiddenSection: configuration.useAlwaysHiddenSection
-            )
+        updateToggleItem(state: effectiveState, configuration: configuration)
+
+        let lengths = MenuBarHiderStateMachine.safeDividerLengths(
+            for: effectiveState,
+            useAlwaysHiddenSection: configuration.useAlwaysHiddenSection,
+            orderStatus: orderStatus
         )
 
         if let hiddenDividerItem {
@@ -96,10 +119,13 @@ public final class MenuBarSeparatorController: NSObject {
             )
         }
 
-        reconcileAutoRehideTask(deadline: autoRehideDeadline)
+        reconcileAutoRehideTask(deadline: orderStatus == .hiddenDividerRightOfToggle ? nil : autoRehideDeadline)
         reconcileClickOutsideMonitor(
-            shouldMonitor: state.isExpanded && configuration.rehideOnClickOutside
+            shouldMonitor: effectiveState.isExpanded
+                && configuration.rehideOnClickOutside
+                && orderStatus != .hiddenDividerRightOfToggle
         )
+        return orderStatus
     }
 
     /// Removes all Menu Bar Hider status items and cancels active timers and monitors.
@@ -143,8 +169,7 @@ public final class MenuBarSeparatorController: NSObject {
         }
 
         if hiddenDividerItem == nil {
-            let initialLength = CGFloat(MenuBarHiderStateMachine.hiddenDividerLength(for: currentState))
-            let item = NSStatusBar.system.statusItem(withLength: initialLength)
+            let item = NSStatusBar.system.statusItem(withLength: CGFloat(MenuBarHiderStateMachine.compactDividerLength))
             item.autosaveName = Self.hiddenDividerAutosaveName
             if let button = item.button {
                 button.action = nil
@@ -158,13 +183,7 @@ public final class MenuBarSeparatorController: NSObject {
     private func reconcileAlwaysHiddenDivider(enabled: Bool) {
         if enabled {
             guard alwaysHiddenDividerItem == nil else { return }
-            let initialLength = CGFloat(
-                MenuBarHiderStateMachine.alwaysHiddenDividerLength(
-                    for: currentState,
-                    useAlwaysHiddenSection: true
-                ) ?? MenuBarHiderStateMachine.collapsedSpacerLength
-            )
-            let item = NSStatusBar.system.statusItem(withLength: initialLength)
+            let item = NSStatusBar.system.statusItem(withLength: CGFloat(MenuBarHiderStateMachine.compactDividerLength))
             item.autosaveName = Self.alwaysHiddenDividerAutosaveName
             if let button = item.button {
                 button.action = nil
@@ -176,6 +195,36 @@ public final class MenuBarSeparatorController: NSObject {
             NSStatusBar.system.removeStatusItem(existing)
             alwaysHiddenDividerItem = nil
         }
+    }
+
+    private func validateCurrentDividerOrder(useAlwaysHiddenSection: Bool) -> MenuBarDividerOrderStatus {
+        let referenceScreen = toggleItem?.button?.window?.screen
+        let toggleMinX = Self.screenMinX(for: toggleItem, matchingScreen: referenceScreen)
+        let hiddenMinX = Self.screenMinX(for: hiddenDividerItem, matchingScreen: referenceScreen)
+        let alwaysHiddenMinX = useAlwaysHiddenSection
+            ? Self.screenMinX(for: alwaysHiddenDividerItem, matchingScreen: referenceScreen)
+            : nil
+
+        return MenuBarHiderStateMachine.validateDividerOrder(
+            toggleMinX: toggleMinX,
+            hiddenDividerMinX: hiddenMinX,
+            alwaysHiddenDividerMinX: alwaysHiddenMinX,
+            useAlwaysHiddenSection: useAlwaysHiddenSection
+        )
+    }
+
+    private static func screenMinX(for item: NSStatusItem?, matchingScreen: NSScreen?) -> Double? {
+        guard let button = item?.button,
+              let window = button.window,
+              window.frame.width > 0
+        else {
+            return nil
+        }
+        if let matchingScreen, let itemScreen = window.screen, itemScreen !== matchingScreen {
+            return nil
+        }
+        let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+        return Double(rect.minX)
     }
 
     private func updateToggleItem(
@@ -243,7 +292,7 @@ public final class MenuBarSeparatorController: NSObject {
             button.title = ""
             button.toolTip = nil
         } else {
-            button.image = Self.makeDividerImage(isAlwaysHidden: isAlwaysHidden)
+            button.image = isAlwaysHidden ? Self.alwaysHiddenDividerImage : Self.hiddenDividerImage
             button.title = ""
             button.imagePosition = .imageOnly
             button.toolTip = isAlwaysHidden
@@ -403,6 +452,19 @@ public final class MenuBarSeparatorController: NSObject {
         autoRehideTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(delaySeconds))
             guard !Task.isCancelled, let self else { return }
+
+            // Defer auto-rehide while the user is interacting with the menu bar,
+            // holding ⌘ to rearrange icons, or actively dragging.
+            while !Task.isCancelled && self.isUserInteractingWithMenuBar {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled else { return }
+                if !self.isUserInteractingWithMenuBar {
+                    // Brief grace period after leaving the menu bar / releasing ⌘.
+                    try? await Task.sleep(for: .milliseconds(1_500))
+                }
+            }
+
+            guard !Task.isCancelled else { return }
             self.autoRehideTask = nil
             self.onAutoRehideDue?()
         }
@@ -426,6 +488,10 @@ public final class MenuBarSeparatorController: NSObject {
                           self.currentState.isExpanded,
                           self.currentConfiguration.rehideOnClickOutside
                     else { return }
+
+                    if NSEvent.modifierFlags.contains(.command) {
+                        return
+                    }
 
                     let mouseLocation = NSEvent.mouseLocation
                     if Self.isPointInMenuBar(mouseLocation) {
@@ -454,6 +520,7 @@ public final class MenuBarSeparatorController: NSObject {
             guard point.x >= screen.frame.minX && point.x <= screen.frame.maxX else { continue }
             let menuBarHeight = max(
                 NSStatusBar.system.thickness,
+                screen.safeAreaInsets.top,
                 screen.frame.maxY - screen.visibleFrame.maxY
             )
             if point.y >= screen.frame.maxY - menuBarHeight && point.y <= screen.frame.maxY {

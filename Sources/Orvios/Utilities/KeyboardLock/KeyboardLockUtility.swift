@@ -10,6 +10,9 @@ public final class KeyboardLockUtility: OrviosUtility {
     private static let configStorageKey = "orvios.keyboardLock.configuration"
     private nonisolated static let screenLockedNotification = Notification.Name("com.apple.screenIsLocked")
     private nonisolated static let accessibilityChangedNotification = Notification.Name("com.apple.accessibility.api")
+    /// Posted on `NotificationCenter.default` whenever Keyboard Clean Lock engages or disengages
+    /// so companion input utilities (e.g. `KeyRemapsUtility`'s Hyper Key tap) can reset in-flight state.
+    public nonisolated static let lockStateDidChangeNotification = Notification.Name("orvios.keyboardLock.lockStateDidChange")
 
     public let descriptor = UtilityDescriptor(
         id: "keyboard-lock",
@@ -62,6 +65,10 @@ public final class KeyboardLockUtility: OrviosUtility {
     private nonisolated(unsafe) var distributedObservers: [NSObjectProtocol] = []
     @ObservationIgnored
     private nonisolated(unsafe) var countdownTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var hudCoalesceTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var lastHUDBlockedUpdateUptime: TimeInterval = 0
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -133,21 +140,24 @@ public final class KeyboardLockUtility: OrviosUtility {
 
         self.eventTap.setCallbacks(
             onBlockedKeystroke: { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.handleBlockedKeystroke()
-                }
+                self?.handleBlockedKeystroke()
             },
             onToggleHotkeyPressed: { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.unlockKeyboard(reason: .hotkey)
-                }
+                self?.unlockKeyboard(reason: .hotkey)
             },
-            onTapRunningChanged: nil
+            onTapRunningChanged: { [weak self] running in
+                guard let self else { return }
+                if !running && self.isLocked {
+                    self.lastErrorMessage = "Keyboard event tap stopped unexpectedly."
+                    self.unlockKeyboard(reason: .tapFailed)
+                }
+            }
         )
     }
 
     deinit {
         countdownTask?.cancel()
+        hudCoalesceTask?.cancel()
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         for observer in workspaceObservers {
             workspaceCenter.removeObserver(observer)
@@ -174,6 +184,7 @@ public final class KeyboardLockUtility: OrviosUtility {
         isStarted = false
         unlockKeyboard(reason: .appTermination)
         stopCountdownTask()
+        cancelHUDCoalesceTask()
         removeFailsafeObservers()
         hotkeyManager.unregister()
         eventTap.stop()
@@ -212,7 +223,7 @@ public final class KeyboardLockUtility: OrviosUtility {
 
     // MARK: - Lock / Unlock Actions
 
-    public func lockKeyboard() {
+    public func lockKeyboard(triggeredByHotkey: Bool = false) {
         guard configuration.isEnabled else { return }
         guard !isLocked else { return }
 
@@ -231,7 +242,8 @@ public final class KeyboardLockUtility: OrviosUtility {
             isLocked: true,
             scope: configuration.lockScope,
             hardwareSnapshot: latestHardware,
-            toggleHotkey: configuration.toggleHotkey
+            toggleHotkey: configuration.toggleHotkey,
+            lockedViaHotkey: triggeredByHotkey
         )
 
         guard eventTap.start() else {
@@ -248,11 +260,19 @@ public final class KeyboardLockUtility: OrviosUtility {
         blockedEventCount = 0
         remainingSeconds = stateMachine.remainingSeconds(at: now)
         lastUnlockReason = nil
+        lastHUDBlockedUpdateUptime = 0
+        cancelHUDCoalesceTask()
 
         if configuration.showFloatingHUD {
             NotificationCenter.default.post(name: .orviosRequestDismissPopover, object: nil)
             updateHUD(now: now)
         }
+
+        NotificationCenter.default.post(
+            name: Self.lockStateDidChangeNotification,
+            object: nil,
+            userInfo: ["isLocked": true]
+        )
 
         reconcileCountdownTask()
         onStateChange?()
@@ -271,6 +291,7 @@ public final class KeyboardLockUtility: OrviosUtility {
         eventTap.setLocked(false)
         eventTap.stop()
         stopCountdownTask()
+        cancelHUDCoalesceTask()
         hudController.hide(animated: reason != .appTermination)
 
         let didUnlock = stateMachine.unlock(reason: reason)
@@ -280,6 +301,11 @@ public final class KeyboardLockUtility: OrviosUtility {
 
         if didUnlock {
             lastUnlockReason = reason
+            NotificationCenter.default.post(
+                name: Self.lockStateDidChangeNotification,
+                object: nil,
+                userInfo: ["isLocked": false]
+            )
             onStateChange?()
             onLockStateChanged?(false, reason.displayMessage)
         }
@@ -318,7 +344,7 @@ public final class KeyboardLockUtility: OrviosUtility {
         if isLocked {
             unlockKeyboard(reason: .hotkey)
         } else {
-            lockKeyboard()
+            lockKeyboard(triggeredByHotkey: true)
         }
     }
 
@@ -326,10 +352,26 @@ public final class KeyboardLockUtility: OrviosUtility {
         guard isLocked else { return }
         let updated = stateMachine.recordBlockedEvent()
         blockedEventCount = updated
-        if configuration.showFloatingHUD {
+        guard configuration.showFloatingHUD else { return }
+
+        // Coalesce HUD updates to ~10Hz during rapid keyboard wiping so we never flood
+        // MainActor, StatusBarController, or BoringNotchBridge on every keystroke.
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let elapsed = nowUptime - lastHUDBlockedUpdateUptime
+        if elapsed >= 0.1 {
+            cancelHUDCoalesceTask()
+            lastHUDBlockedUpdateUptime = nowUptime
             updateHUD(now: Date())
+        } else if hudCoalesceTask == nil {
+            let remainingMs = max(10, Int(((0.1 - elapsed) * 1000.0).rounded()))
+            hudCoalesceTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(remainingMs))
+                guard !Task.isCancelled, let self, self.isLocked else { return }
+                self.hudCoalesceTask = nil
+                self.lastHUDBlockedUpdateUptime = ProcessInfo.processInfo.systemUptime
+                self.updateHUD(now: Date())
+            }
         }
-        onStateChange?()
     }
 
     private func handleConfigurationChange(
@@ -352,10 +394,19 @@ public final class KeyboardLockUtility: OrviosUtility {
         }
 
         if isLocked {
+            if newValue.autoUnlockSeconds != oldValue.autoUnlockSeconds {
+                let now = Date()
+                _ = stateMachine.updateAutoUnlock(seconds: newValue.autoUnlockSeconds, now: now)
+                remainingSeconds = stateMachine.remainingSeconds(at: now)
+                stopCountdownTask()
+                reconcileCountdownTask()
+            }
+
             eventTap.updateScope(newValue.lockScope, toggleHotkey: newValue.toggleHotkey)
             if newValue.showFloatingHUD {
                 updateHUD(now: Date())
             } else {
+                cancelHUDCoalesceTask()
                 hudController.hide(animated: true)
             }
         }
@@ -373,7 +424,8 @@ public final class KeyboardLockUtility: OrviosUtility {
             blockedEventCount: blockedEventCount,
             showBlockedKeyCount: configuration.showBlockedKeyCount,
             showHardwareKeyNote: configuration.showHardwareKeyNote,
-            lockScope: configuration.lockScope
+            lockScope: configuration.lockScope,
+            unlockShortcutDisplay: configuration.toggleHotkey?.displayString
         )
     }
 
@@ -410,11 +462,17 @@ public final class KeyboardLockUtility: OrviosUtility {
             eventTap.setLocked(false)
             eventTap.stop()
             stopCountdownTask()
+            cancelHUDCoalesceTask()
             hudController.hide(animated: true)
             isLocked = false
             blockedEventCount = 0
             remainingSeconds = nil
             lastUnlockReason = .autoUnlockTimer
+            NotificationCenter.default.post(
+                name: Self.lockStateDidChangeNotification,
+                object: nil,
+                userInfo: ["isLocked": false]
+            )
             onStateChange?()
             onLockStateChanged?(false, KeyboardUnlockReason.autoUnlockTimer.displayMessage)
 
@@ -433,6 +491,11 @@ public final class KeyboardLockUtility: OrviosUtility {
     private func stopCountdownTask() {
         countdownTask?.cancel()
         countdownTask = nil
+    }
+
+    private func cancelHUDCoalesceTask() {
+        hudCoalesceTask?.cancel()
+        hudCoalesceTask = nil
     }
 
     private func installFailsafeObservers() {

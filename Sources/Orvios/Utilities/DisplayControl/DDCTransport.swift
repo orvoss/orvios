@@ -28,9 +28,27 @@ public final class DDCTransport: @unchecked Sendable {
         let serviceObject: AnyObject
     }
 
+    private struct WriteKey: Hashable {
+        let displayID: CGDirectDisplayID
+        let vcpCode: DDCVCPCode
+    }
+
+    private struct PendingWrite {
+        let value: UInt16
+        let completion: (@Sendable (Bool) -> Void)?
+    }
+
     private let queue = DispatchQueue(label: "com.orvios.ddc.transport", qos: .userInitiated)
     private let avSymbols: AVServiceSymbols?
     private var appleSiliconEndpoints: [CGDirectDisplayID: AppleSiliconEndpoint] = [:]
+    #if arch(x86_64)
+    private var intelDisplayLocations: [CGDirectDisplayID: String] = [:]
+    #endif
+
+    private let pendingWritesLock = NSLock()
+    private var pendingWrites: [WriteKey: PendingWrite] = [:]
+    private var pendingWriteOrder: [WriteKey] = []
+    private var isWriteDrainScheduled: Bool = false
 
     public init() {
         self.avSymbols = Self.loadAVServiceSymbols()
@@ -39,51 +57,133 @@ public final class DDCTransport: @unchecked Sendable {
     /// Rebuilds the mapping between external `CGDirectDisplayID`s and underlying hardware I2C services,
     /// then probes DDC/CI capability for each display.
     public func probeDisplays(
-        _ displays: [(id: CGDirectDisplayID, vendor: UInt32, model: UInt32, serial: UInt32)],
+        _ displays: [DDCDisplayIdentity],
         completion: @escaping @Sendable ([CGDirectDisplayID: DDCDisplayProbeResult]) -> Void
     ) {
         queue.async { [weak self] in
             guard let self else { return }
             self.rebuildAppleSiliconEndpoints(for: displays)
+            #if arch(x86_64)
+            self.intelDisplayLocations = Dictionary(
+                uniqueKeysWithValues: displays.compactMap { display in
+                    guard let location = display.location, !location.isEmpty else { return nil }
+                    return (display.displayID, location)
+                }
+            )
+            #endif
 
             var results: [CGDirectDisplayID: DDCDisplayProbeResult] = [:]
             for display in displays {
-                let brightnessReply = self.readVCPBlocking(displayID: display.id, vcpCode: .brightness)
+                let brightnessReply = self.readVCPBlocking(displayID: display.displayID, vcpCode: .brightness)
                 let contrastReply = brightnessReply != nil
-                    ? self.readVCPBlocking(displayID: display.id, vcpCode: .contrast)
+                    ? self.readVCPBlocking(displayID: display.displayID, vcpCode: .contrast)
                     : nil
                 let volumeReply = brightnessReply != nil
-                    ? self.readVCPBlocking(displayID: display.id, vcpCode: .audioVolume)
+                    ? self.readVCPBlocking(displayID: display.displayID, vcpCode: .audioVolume)
+                    : nil
+                let supportsAudio = DisplayControlEngine.supportsAudioVolume(volumeReply: volumeReply)
+                let audioMuteReply = supportsAudio
+                    ? self.readVCPBlocking(displayID: display.displayID, vcpCode: .audioMute)
                     : nil
 
-                results[display.id] = DDCDisplayProbeResult(
+                results[display.displayID] = DDCDisplayProbeResult(
                     supportsDDC: brightnessReply != nil,
+                    supportsAudioVolume: supportsAudio,
                     brightness: brightnessReply,
                     contrast: contrastReply,
-                    volume: volumeReply
+                    volume: volumeReply,
+                    audioMute: audioMuteReply
                 )
             }
             completion(results)
         }
     }
 
-    /// Asynchronously writes a DDC/CI VCP value on the serial I2C queue.
+    /// Asynchronously writes a DDC/CI VCP value on the serial I2C queue, coalescing pending writes
+    /// per `(displayID, vcpCode)` so latest values win and rapid input never builds an unbounded backlog.
     public func writeVCP(
         displayID: CGDirectDisplayID,
         vcpCode: DDCVCPCode,
         value: UInt16,
         completion: (@Sendable (Bool) -> Void)? = nil
     ) {
-        queue.async { [weak self] in
-            let ok = self?.writeVCPBlocking(displayID: displayID, vcpCode: vcpCode, value: value) ?? false
-            completion?(ok)
+        let key = WriteKey(displayID: displayID, vcpCode: vcpCode)
+        var supersededCompletion: (@Sendable (Bool) -> Void)?
+        var shouldDispatchDrain = false
+
+        pendingWritesLock.lock()
+        if let existing = pendingWrites[key] {
+            supersededCompletion = existing.completion
+        } else {
+            pendingWriteOrder.append(key)
+        }
+        pendingWrites[key] = PendingWrite(value: value, completion: completion)
+        if !isWriteDrainScheduled {
+            isWriteDrainScheduled = true
+            shouldDispatchDrain = true
+        }
+        pendingWritesLock.unlock()
+
+        supersededCompletion?(false)
+
+        if shouldDispatchDrain {
+            queue.async { [weak self] in
+                self?.drainPendingWrites()
+            }
         }
     }
 
-    /// Clears cached hardware handles (e.g. on stop).
+    /// Clears cached hardware handles and drops any queued writes (e.g. on stop).
     public func reset() {
+        var droppedCompletions: [@Sendable (Bool) -> Void] = []
+        pendingWritesLock.lock()
+        for entry in pendingWrites.values {
+            if let completion = entry.completion {
+                droppedCompletions.append(completion)
+            }
+        }
+        pendingWrites.removeAll()
+        pendingWriteOrder.removeAll()
+        pendingWritesLock.unlock()
+
+        for completion in droppedCompletions {
+            completion(false)
+        }
+
         queue.async { [weak self] in
-            self?.appleSiliconEndpoints.removeAll()
+            guard let self else { return }
+            self.appleSiliconEndpoints.removeAll()
+            #if arch(x86_64)
+            self.intelDisplayLocations.removeAll()
+            #endif
+        }
+    }
+
+    private func drainPendingWrites() {
+        while true {
+            var nextKey: WriteKey?
+            var nextEntry: PendingWrite?
+
+            pendingWritesLock.lock()
+            while !pendingWriteOrder.isEmpty {
+                let candidateKey = pendingWriteOrder.removeFirst()
+                if let candidateEntry = pendingWrites.removeValue(forKey: candidateKey) {
+                    nextKey = candidateKey
+                    nextEntry = candidateEntry
+                    break
+                }
+            }
+            if nextKey == nil {
+                isWriteDrainScheduled = false
+                pendingWritesLock.unlock()
+                return
+            }
+            pendingWritesLock.unlock()
+
+            if let key = nextKey, let entry = nextEntry {
+                let ok = writeVCPBlocking(displayID: key.displayID, vcpCode: key.vcpCode, value: entry.value)
+                entry.completion?(ok)
+            }
         }
     }
 
@@ -194,9 +294,7 @@ public final class DDCTransport: @unchecked Sendable {
         )
     }
 
-    private func rebuildAppleSiliconEndpoints(
-        for displays: [(id: CGDirectDisplayID, vendor: UInt32, model: UInt32, serial: UInt32)]
-    ) {
+    private func rebuildAppleSiliconEndpoints(for displays: [DDCDisplayIdentity]) {
         appleSiliconEndpoints.removeAll()
         guard let symbols = avSymbols, !displays.isEmpty else { return }
 
@@ -208,7 +306,9 @@ public final class DDCTransport: @unchecked Sendable {
         }
         defer { IOObjectRelease(iterator) }
 
-        var discoveredServices: [(object: AnyObject, vendor: UInt32?, product: UInt32?)] = []
+        var serviceObjects: [AnyObject] = []
+        var serviceDescriptors: [DDCHardwareServiceDescriptor] = []
+
         while true {
             let service = IOIteratorNext(iterator)
             guard service != 0 else { break }
@@ -240,36 +340,57 @@ public final class DDCTransport: @unchecked Sendable {
             let productAttrs = attrs?["ProductAttributes"] as? [String: Any]
             let vendor = (productAttrs?["LegacyManufacturerID"] as? NSNumber)?.uint32Value
             let product = (productAttrs?["ProductID"] as? NSNumber)?.uint32Value
+            let productName = productAttrs?["ProductName"] as? String
 
-            discoveredServices.append((object: obj, vendor: vendor, product: product))
-        }
+            let edidData = (IORegistryEntrySearchCFProperty(
+                service,
+                kIOServicePlane,
+                "EDID" as CFString,
+                kCFAllocatorDefault,
+                IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+            ) as? Data)
 
-        var usedIndices: Set<Int> = []
-        // First pass: match by vendor + product ID when DisplayAttributes exposes them.
-        for display in displays {
-            if let idx = discoveredServices.indices.first(where: { idx in
-                !usedIndices.contains(idx)
-                    && discoveredServices[idx].vendor == display.vendor
-                    && discoveredServices[idx].product == display.model
-            }) {
-                usedIndices.insert(idx)
-                appleSiliconEndpoints[display.id] = AppleSiliconEndpoint(
-                    displayID: display.id,
-                    serviceObject: discoveredServices[idx].object
+            let attrSerial = (productAttrs?["SerialNumber"] as? NSNumber)?.uint32Value
+            let serial: UInt32? = (attrSerial != nil && attrSerial != 0)
+                ? attrSerial
+                : edidData.flatMap { DisplayControlEngine.extractSerialNumber(fromEDID: $0) }
+
+            let registryPath = Self.registryPath(for: service)
+
+            let index = serviceObjects.count
+            serviceObjects.append(obj)
+            serviceDescriptors.append(
+                DDCHardwareServiceDescriptor(
+                    index: index,
+                    vendorNumber: vendor,
+                    modelNumber: product,
+                    serialNumber: serial,
+                    productName: productName,
+                    registryPath: registryPath,
+                    edid: edidData
                 )
-            }
+            )
         }
 
-        // Second pass: assign any remaining external services in enumeration order.
-        for display in displays where appleSiliconEndpoints[display.id] == nil {
-            if let idx = discoveredServices.indices.first(where: { !usedIndices.contains($0) }) {
-                usedIndices.insert(idx)
-                appleSiliconEndpoints[display.id] = AppleSiliconEndpoint(
-                    displayID: display.id,
-                    serviceObject: discoveredServices[idx].object
-                )
-            }
+        let matched = DisplayControlEngine.matchHardwareServices(
+            displays: displays,
+            services: serviceDescriptors
+        )
+        for (displayID, serviceIndex) in matched where serviceIndex < serviceObjects.count {
+            appleSiliconEndpoints[displayID] = AppleSiliconEndpoint(
+                displayID: displayID,
+                serviceObject: serviceObjects[serviceIndex]
+            )
         }
+    }
+
+    private static func registryPath(for service: io_registry_entry_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 512)
+        guard IORegistryEntryGetPath(service, kIOServicePlane, &buffer) == KERN_SUCCESS else {
+            return nil
+        }
+        let path = String(cString: buffer)
+        return path.isEmpty ? nil : path
     }
 
     // MARK: - Intel IOFramebuffer / IOI2CInterface
@@ -279,6 +400,7 @@ public final class DDCTransport: @unchecked Sendable {
         let targetVendor = CGDisplayVendorNumber(displayID)
         let targetModel = CGDisplayModelNumber(displayID)
         let targetSerial = CGDisplaySerialNumber(displayID)
+        let targetLocation = intelDisplayLocations[displayID]
 
         var iterator: io_iterator_t = 0
         guard let matching = IOServiceMatching("IOFramebuffer"),
@@ -287,6 +409,8 @@ public final class DDCTransport: @unchecked Sendable {
             return nil
         }
         defer { IOObjectRelease(iterator) }
+
+        var fallbackMatch: io_service_t?
 
         while true {
             let service = IOIteratorNext(iterator)
@@ -297,13 +421,31 @@ public final class DDCTransport: @unchecked Sendable {
             let vendor = (info?[kDisplayVendorID] as? NSNumber)?.uint32Value ?? 0
             let model = (info?[kDisplayProductID] as? NSNumber)?.uint32Value ?? 0
             let serial = (info?[kDisplaySerialNumber] as? NSNumber)?.uint32Value ?? 0
+            let serviceLocation = (info?["IODisplayLocation"] as? String) ?? Self.registryPath(for: service)
 
-            if vendor == targetVendor && model == targetModel && (targetSerial == 0 || serial == targetSerial) {
+            if let targetLocation, let serviceLocation,
+               DisplayControlEngine.locationsMatch(targetLocation, serviceLocation) {
+                if let fallback = fallbackMatch {
+                    IOObjectRelease(fallback)
+                }
                 return service
+            }
+
+            if vendor == targetVendor && model == targetModel {
+                if targetSerial != 0 && serial == targetSerial {
+                    if let fallback = fallbackMatch {
+                        IOObjectRelease(fallback)
+                    }
+                    return service
+                }
+                if targetSerial == 0 && fallbackMatch == nil {
+                    fallbackMatch = service
+                    continue
+                }
             }
             IOObjectRelease(service)
         }
-        return nil
+        return fallbackMatch
     }
 
     private func writeIntelI2C(displayID: CGDirectDisplayID, payload: [UInt8]) -> Bool {
@@ -414,9 +556,40 @@ public final class DDCTransport: @unchecked Sendable {
 
 public struct DDCDisplayProbeResult: Sendable {
     public let supportsDDC: Bool
+    public let supportsAudioVolume: Bool
     public let brightness: DDCReadReply?
     public let contrast: DDCReadReply?
     public let volume: DDCReadReply?
+    public let audioMute: DDCReadReply?
+}
+
+/// Safely reads per-display metadata (`IODisplayLocation`, `IODisplayEDID`) via runtime
+/// `CoreDisplay_DisplayCreateInfoDictionary` lookup without linking private frameworks.
+public final class CoreDisplayInfoReader: @unchecked Sendable {
+    private typealias CreateInfoDictFn = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
+
+    private let createInfoDictFn: CreateInfoDictFn?
+
+    public init() {
+        if let handle = dlopen("/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_LAZY),
+           let sym = dlsym(handle, "CoreDisplay_DisplayCreateInfoDictionary") {
+            self.createInfoDictFn = unsafeBitCast(sym, to: CreateInfoDictFn.self)
+        } else {
+            self.createInfoDictFn = nil
+        }
+    }
+
+    public func readIdentityMetadata(for displayID: CGDirectDisplayID) -> (location: String?, edid: Data?) {
+        guard let fn = createInfoDictFn,
+              let unmanaged = fn(displayID)
+        else {
+            return (nil, nil)
+        }
+        let dict = unmanaged.takeRetainedValue() as? [String: Any]
+        let location = dict?["IODisplayLocation"] as? String
+        let edid = dict?["IODisplayEDID"] as? Data
+        return (location, edid)
+    }
 }
 
 /// Safely reads built-in MacBook display brightness via runtime `DisplayServicesGetBrightness`

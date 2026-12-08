@@ -114,14 +114,119 @@ public struct KeyboardHardwareSnapshot: Equatable, Sendable {
         if matchesExternal && !matchesBuiltIn {
             return false
         }
-        if matchesBuiltIn {
-            return true
+        if matchesBuiltIn && matchesExternal {
+            // Both built-in and external keyboards share this KeyboardType ID; macOS CGEvents
+            // cannot distinguish which physical keyboard produced the event.
+            return nil
         }
         if !builtInKeyboardTypeIDs.isEmpty {
             return false
         }
 
         return nil
+    }
+
+    /// True when both built-in and external keyboards are connected and share at least one
+    /// `KeyboardType` ID (or lack distinguishing type IDs), so `.builtInOnly` cannot reliably
+    /// separate built-in keystrokes from external ones.
+    public var hasAmbiguousBuiltInClassification: Bool {
+        guard hasBuiltInKeyboard && hasExternalKeyboard else {
+            return false
+        }
+        if builtInKeyboardTypeIDs.isEmpty {
+            return true
+        }
+        return !builtInKeyboardTypeIDs.isDisjoint(with: externalKeyboardTypeIDs)
+    }
+}
+
+/// Platform-independent modifier bitmask tracked across `flagsChanged` events during a lock session.
+public struct KeyboardLockModifierFlags: OptionSet, Equatable, Hashable, Sendable {
+    public let rawValue: UInt8
+
+    public init(rawValue: UInt8) {
+        self.rawValue = rawValue
+    }
+
+    public static let capsLock = KeyboardLockModifierFlags(rawValue: 1 << 0)
+    public static let shift    = KeyboardLockModifierFlags(rawValue: 1 << 1)
+    public static let control  = KeyboardLockModifierFlags(rawValue: 1 << 2)
+    public static let option   = KeyboardLockModifierFlags(rawValue: 1 << 3)
+    public static let command  = KeyboardLockModifierFlags(rawValue: 1 << 4)
+    public static let fn       = KeyboardLockModifierFlags(rawValue: 1 << 5)
+}
+
+/// Decision produced by `KeyboardLockInputReleaseTracker` for a `flagsChanged` event.
+public struct KeyboardLockFlagsEvaluation: Equatable, Sendable {
+    /// True when this `flagsChanged` event only releases modifier(s) that were already held when
+    /// lock started (e.g. from pressing the Global Toggle Shortcut) and should pass through so
+    /// macOS does not end up with stuck modifiers.
+    public let shouldPassThroughRelease: Bool
+    /// True only on a `0 → 1` press transition of at least one modifier key.
+    public let shouldCountAsBlockedPress: Bool
+
+    public init(shouldPassThroughRelease: Bool, shouldCountAsBlockedPress: Bool) {
+        self.shouldPassThroughRelease = shouldPassThroughRelease
+        self.shouldCountAsBlockedPress = shouldCountAsBlockedPress
+    }
+}
+
+/// Tracks keys and modifier flags that were already held at the moment Keyboard Clean Lock engaged
+/// so their release events pass through cleanly (preventing stuck modifiers) and counts only
+/// `0 → 1` modifier transitions as blocked keystrokes.
+public struct KeyboardLockInputReleaseTracker: Equatable, Sendable {
+    public private(set) var previousModifiers: KeyboardLockModifierFlags
+    public private(set) var pendingReleaseModifiers: KeyboardLockModifierFlags
+    public private(set) var pendingReleaseKeyCodes: Set<UInt32>
+
+    public init(
+        initialModifiers: KeyboardLockModifierFlags = [],
+        initialHeldKeyCodes: Set<UInt32> = []
+    ) {
+        self.previousModifiers = initialModifiers
+        self.pendingReleaseModifiers = initialModifiers
+        self.pendingReleaseKeyCodes = initialHeldKeyCodes
+    }
+
+    /// Returns `true` if `keyCode` was held when lock started and its `keyUp` should pass through.
+    public mutating func consumePendingKeyUpIfNeeded(keyCode: UInt32) -> Bool {
+        pendingReleaseKeyCodes.remove(keyCode) != nil
+    }
+
+    /// Evaluates a `flagsChanged` event, updating modifier transition tracking and determining
+    /// whether to pass through a pending lock-hotkey release or count a `0 → 1` press.
+    public mutating func evaluateFlagsChanged(
+        currentModifiers: KeyboardLockModifierFlags
+    ) -> KeyboardLockFlagsEvaluation {
+        let newlyPressed = currentModifiers.subtracting(previousModifiers)
+        let newlyReleased = previousModifiers.subtracting(currentModifiers)
+        previousModifiers = currentModifiers
+
+        let releasedPending = newlyReleased.intersection(pendingReleaseModifiers)
+        if !releasedPending.isEmpty {
+            pendingReleaseModifiers.subtract(releasedPending)
+        }
+
+        if newlyPressed.isEmpty && !releasedPending.isEmpty {
+            return KeyboardLockFlagsEvaluation(
+                shouldPassThroughRelease: true,
+                shouldCountAsBlockedPress: false
+            )
+        }
+
+        return KeyboardLockFlagsEvaluation(
+            shouldPassThroughRelease: false,
+            shouldCountAsBlockedPress: !newlyPressed.isEmpty
+        )
+    }
+
+    public mutating func reset(
+        initialModifiers: KeyboardLockModifierFlags = [],
+        initialHeldKeyCodes: Set<UInt32> = []
+    ) {
+        previousModifiers = initialModifiers
+        pendingReleaseModifiers = initialModifiers
+        pendingReleaseKeyCodes = initialHeldKeyCodes
     }
 }
 
@@ -199,6 +304,19 @@ public struct KeyboardLockStateMachine: Equatable, Sendable {
         state = .unlocked
         lastUnlockReason = reason
         return true
+    }
+
+    /// Updates the auto-unlock deadline for an active lock session relative to `now`
+    /// (`0` disables auto-unlock and switches the active session to manual unlock).
+    @discardableResult
+    public mutating func updateAutoUnlock(seconds: Int, now: Date) -> KeyboardLockState {
+        guard case .locked(let startedAt, _, let count) = state else {
+            return state
+        }
+        let clamped = KeyboardLockConfiguration.clampAutoUnlockSeconds(seconds)
+        let deadline: Date? = clamped > 0 ? now.addingTimeInterval(TimeInterval(clamped)) : nil
+        state = .locked(startedAt: startedAt, autoUnlockAt: deadline, blockedEventCount: count)
+        return state
     }
 
     /// Evaluates the auto-unlock deadline at `now`, transitioning to `.unlocked` when expired.

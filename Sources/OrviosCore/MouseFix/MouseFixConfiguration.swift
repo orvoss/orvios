@@ -308,20 +308,24 @@ public struct MouseFixConfiguration: Equatable, Codable, Sendable {
         binding(for: button, trigger: .doubleClick) != nil
     }
 
-    public func resolvedScrollModifierAction(for modifiers: MouseModifierFlags) -> ScrollModifierAction {
+    public func resolvedScrollModifier(for modifiers: MouseModifierFlags) -> (action: ScrollModifierAction, triggerModifiers: MouseModifierFlags) {
         if modifiers.contains(.command), commandScrollAction != .none {
-            return commandScrollAction
+            return (commandScrollAction, .command)
         }
         if modifiers.contains(.option), optionScrollAction != .none {
-            return optionScrollAction
+            return (optionScrollAction, .option)
         }
         if modifiers.contains(.control), controlScrollAction != .none {
-            return controlScrollAction
+            return (controlScrollAction, .control)
         }
         if modifiers.contains(.shift), shiftScrollAction != .none {
-            return shiftScrollAction
+            return (shiftScrollAction, .shift)
         }
-        return .none
+        return (.none, [])
+    }
+
+    public func resolvedScrollModifierAction(for modifiers: MouseModifierFlags) -> ScrollModifierAction {
+        resolvedScrollModifier(for: modifiers).action
     }
 
     // MARK: - Excluded Applications

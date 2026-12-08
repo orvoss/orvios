@@ -28,6 +28,14 @@ public struct MenuBarDividerLengths: Equatable, Sendable {
     }
 }
 
+/// Result of validating left-to-right menu bar ordering of Menu Bar Hider status items
+/// before expanding spacer dividers to 10,000pt.
+public enum MenuBarDividerOrderStatus: Equatable, Sendable {
+    case valid
+    case hiddenDividerRightOfToggle
+    case alwaysHiddenDividerRightOfHidden
+}
+
 /// Pure, deterministic state machine governing Menu Bar Hider reveal transitions,
 /// divider spacer widths, and auto-rehide deadlines.
 public struct MenuBarHiderStateMachine: Equatable, Sendable {
@@ -92,7 +100,69 @@ public struct MenuBarHiderStateMachine: Equatable, Sendable {
         )
     }
 
+    /// Validates that status items are ordered left-to-right as:
+    /// `[alwaysHiddenDivider (optional)] < [hiddenDivider] < [toggle]`.
+    /// Prevents expanding a 10,000pt spacer to the right of the toggle (which would lock out
+    /// both the toggle button and Orvios itself).
+    public static func validateDividerOrder(
+        toggleMinX: Double?,
+        hiddenDividerMinX: Double?,
+        alwaysHiddenDividerMinX: Double?,
+        useAlwaysHiddenSection: Bool
+    ) -> MenuBarDividerOrderStatus {
+        if let hiddenX = hiddenDividerMinX, let toggleX = toggleMinX, hiddenX >= toggleX {
+            return .hiddenDividerRightOfToggle
+        }
+        if useAlwaysHiddenSection, let alwaysX = alwaysHiddenDividerMinX {
+            if let hiddenX = hiddenDividerMinX, alwaysX >= hiddenX {
+                return .alwaysHiddenDividerRightOfHidden
+            }
+            if let toggleX = toggleMinX, alwaysX >= toggleX {
+                return .alwaysHiddenDividerRightOfHidden
+            }
+        }
+        return .valid
+    }
+
+    /// Computes divider lengths clamped safely to `compactDividerLength` whenever the corresponding
+    /// divider is out of order, refusing to expand a 10,000pt spacer that could lock out controls.
+    public static func safeDividerLengths(
+        for state: MenuBarRevealState,
+        useAlwaysHiddenSection: Bool,
+        orderStatus: MenuBarDividerOrderStatus
+    ) -> MenuBarDividerLengths {
+        let desiredHidden = hiddenDividerLength(for: state)
+        let desiredAlwaysHidden = alwaysHiddenDividerLength(
+            for: state,
+            useAlwaysHiddenSection: useAlwaysHiddenSection
+        )
+
+        switch orderStatus {
+        case .valid:
+            return MenuBarDividerLengths(hidden: desiredHidden, alwaysHidden: desiredAlwaysHidden)
+        case .hiddenDividerRightOfToggle:
+            return MenuBarDividerLengths(
+                hidden: compactDividerLength,
+                alwaysHidden: useAlwaysHiddenSection ? compactDividerLength : nil
+            )
+        case .alwaysHiddenDividerRightOfHidden:
+            return MenuBarDividerLengths(
+                hidden: desiredHidden,
+                alwaysHidden: useAlwaysHiddenSection ? compactDividerLength : nil
+            )
+        }
+    }
+
     // MARK: - Transitions
+
+    /// Expands dividers for initial setup (e.g. first enable) so dividers are immediately visible
+    /// for `⌘`-dragging icons into place.
+    @discardableResult
+    public mutating func expandForSetup(useAlwaysHiddenSection: Bool) -> MenuBarRevealState {
+        state = useAlwaysHiddenSection ? .expandedAll : .expandedHidden
+        scheduledAutoRehideDeadline = nil
+        return state
+    }
 
     /// Toggles between collapsed and showing the primary hidden icons.
     /// Calling this from either `.expandedHidden` or `.expandedAll` collapses back to `.collapsed`.

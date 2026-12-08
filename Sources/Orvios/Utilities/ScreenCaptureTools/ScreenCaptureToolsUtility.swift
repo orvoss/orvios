@@ -26,7 +26,26 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
 
     public var configuration: ScreenCaptureToolsConfiguration {
         didSet {
-            guard configuration != oldValue else { return }
+            guard !isRevertingShortcut, configuration != oldValue else { return }
+
+            if configuration.hasDuplicateShortcuts {
+                isRevertingShortcut = true
+                if configuration.ocrShortcut != oldValue.ocrShortcut {
+                    configuration.ocrShortcut = oldValue.ocrShortcut
+                } else if configuration.colorPickerShortcut != oldValue.colorPickerShortcut {
+                    configuration.colorPickerShortcut = oldValue.colorPickerShortcut
+                }
+                isRevertingShortcut = false
+                duplicateShortcutWarning = "OCR and Color Picker cannot use the same shortcut."
+                onStateChange?()
+                return
+            }
+
+            if configuration.ocrShortcut != oldValue.ocrShortcut
+                || configuration.colorPickerShortcut != oldValue.colorPickerShortcut {
+                duplicateShortcutWarning = nil
+            }
+
             persistConfiguration()
 
             if configuration.maxColorHistoryCount != oldValue.maxColorHistoryCount {
@@ -54,6 +73,7 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
     public private(set) var hasScreenRecordingPermission: Bool
     public private(set) var ocrHotkeyRegistrationFailed: Bool = false
     public private(set) var colorPickerHotkeyRegistrationFailed: Bool = false
+    public private(set) var duplicateShortcutWarning: String?
 
     private var colorHistoryStore: ColorHistoryStore
 
@@ -71,6 +91,10 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
     private let toastController = CaptureToastController()
     @ObservationIgnored
     private var isStarted: Bool = false
+    @ObservationIgnored
+    private var isRevertingShortcut: Bool = false
+    @ObservationIgnored
+    private var captureSessionID: UInt64 = 0
     @ObservationIgnored
     private nonisolated(unsafe) var activeTask: Task<Void, Never>?
 
@@ -184,9 +208,11 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
         hasScreenRecordingPermission = permitted
         if !permitted {
             let granted = ScreenOCRService.requestScreenRecordingPermission()
+                || ScreenOCRService.hasScreenRecordingPermission
             hasScreenRecordingPermission = granted
             if !granted {
                 lastErrorMessage = ScreenOCRError.permissionDenied.localizedDescription
+                openScreenRecordingSettings()
                 if configuration.showConfirmationToast {
                     toastController.show(
                         .text(
@@ -202,6 +228,8 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
             }
         }
 
+        captureSessionID &+= 1
+        let sessionID = captureSessionID
         isCapturing = true
         onStateChange?()
 
@@ -209,18 +237,25 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
         activeTask = Task { @MainActor [weak self] in
             // Allow the menu bar popover to finish closing before displaying the capture overlay.
             try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled, let self, self.configuration.isEnabled else {
-                self?.finishCaptureState()
+            guard !Task.isCancelled,
+                  let self,
+                  self.configuration.isEnabled,
+                  self.captureSessionID == sessionID
+            else {
+                self?.finishCaptureStateIfCurrent(sessionID: sessionID)
                 return
             }
 
             self.overlayController.beginSelection { [weak self] selection in
-                guard let self else { return }
+                guard let self,
+                      self.configuration.isEnabled,
+                      self.captureSessionID == sessionID
+                else { return }
                 guard let selection else {
-                    self.finishCaptureState()
+                    self.finishCaptureStateIfCurrent(sessionID: sessionID)
                     return
                 }
-                self.runOCR(for: selection)
+                self.runOCR(for: selection, sessionID: sessionID)
             }
         }
     }
@@ -232,19 +267,28 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
         lastErrorMessage = nil
         NotificationCenter.default.post(name: .orviosRequestDismissPopover, object: nil)
 
+        captureSessionID &+= 1
+        let sessionID = captureSessionID
         isCapturing = true
         onStateChange?()
 
         activeTask?.cancel()
         activeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(80))
-            guard !Task.isCancelled, let self, self.configuration.isEnabled else {
-                self?.finishCaptureState()
+            guard !Task.isCancelled,
+                  let self,
+                  self.configuration.isEnabled,
+                  self.captureSessionID == sessionID
+            else {
+                self?.finishCaptureStateIfCurrent(sessionID: sessionID)
                 return
             }
 
             self.eyedropperService.pickColor { [weak self] pickedColor in
-                guard let self else { return }
+                guard let self,
+                      self.configuration.isEnabled,
+                      self.captureSessionID == sessionID
+                else { return }
                 self.activeTask = nil
                 self.isCapturing = false
 
@@ -312,9 +356,14 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
 
     public func requestScreenRecordingPermission() {
         let granted = ScreenOCRService.requestScreenRecordingPermission()
+            || ScreenOCRService.hasScreenRecordingPermission
         hasScreenRecordingPermission = granted
-        if granted && lastErrorMessage == ScreenOCRError.permissionDenied.localizedDescription {
-            lastErrorMessage = nil
+        if granted {
+            if lastErrorMessage == ScreenOCRError.permissionDenied.localizedDescription {
+                lastErrorMessage = nil
+            }
+        } else {
+            openScreenRecordingSettings()
         }
         onStateChange?()
     }
@@ -325,14 +374,16 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
 
     // MARK: - Private
 
-    private func runOCR(for selection: ScreenRegionSelection) {
+    private func runOCR(for selection: ScreenRegionSelection, sessionID: UInt64) {
         let configSnapshot = configuration
         activeTask?.cancel()
         activeTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.activeTask = nil
-                self.finishCaptureState()
+                if self.captureSessionID == sessionID {
+                    self.activeTask = nil
+                    self.finishCaptureStateIfCurrent(sessionID: sessionID)
+                }
             }
 
             do {
@@ -340,7 +391,10 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
                     selection: selection,
                     usesLanguageCorrection: configSnapshot.ocrUsesLanguageCorrection
                 )
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      self.configuration.isEnabled,
+                      self.captureSessionID == sessionID
+                else { return }
 
                 let processed = OCRTextPostProcessor.process(
                     lines: rawLines,
@@ -381,7 +435,10 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
                 }
                 self.onClipboardCopied?("Text Copied", snippet, "text.viewfinder")
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled,
+                      self.configuration.isEnabled,
+                      self.captureSessionID == sessionID
+                else { return }
                 self.hasScreenRecordingPermission = ScreenOCRService.hasScreenRecordingPermission
                 let message = error.localizedDescription
                 self.lastErrorMessage = message
@@ -400,15 +457,18 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
     }
 
     private func cancelActiveCapture() {
+        captureSessionID &+= 1
         activeTask?.cancel()
         activeTask = nil
         overlayController.cancel()
+        eyedropperService.cancel()
         if isCapturing {
             isCapturing = false
         }
     }
 
-    private func finishCaptureState() {
+    private func finishCaptureStateIfCurrent(sessionID: UInt64) {
+        guard captureSessionID == sessionID else { return }
         isCapturing = false
         onStateChange?()
     }
@@ -427,8 +487,14 @@ public final class ScreenCaptureToolsUtility: OrviosUtility {
         ocrHotkeyRegistrationFailed = !ocrSucceeded && ocrShortcut != nil
 
         let colorShortcut = configuration.isEnabled ? configuration.colorPickerShortcut : nil
-        let colorSucceeded = colorPickerHotkeyManager.register(colorShortcut)
-        colorPickerHotkeyRegistrationFailed = !colorSucceeded && colorShortcut != nil
+        if let ocrShortcut, let colorShortcut, ocrShortcut == colorShortcut {
+            colorPickerHotkeyManager.unregister()
+            colorPickerHotkeyRegistrationFailed = true
+            duplicateShortcutWarning = "OCR and Color Picker cannot use the same shortcut."
+        } else {
+            let colorSucceeded = colorPickerHotkeyManager.register(colorShortcut)
+            colorPickerHotkeyRegistrationFailed = !colorSucceeded && colorShortcut != nil
+        }
     }
 
     private func persistConfiguration() {

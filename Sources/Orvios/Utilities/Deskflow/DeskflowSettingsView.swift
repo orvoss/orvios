@@ -327,7 +327,7 @@ public struct DeskflowSettingsView: View {
                         .foregroundStyle(.secondary)
 
                     if utility.configuration.trustedWiFiSSIDs.isEmpty {
-                        Text("No trusted networks added yet. Add a Wi-Fi name such as ThinAir below.")
+                        Text("No trusted networks added yet. Add your home or office Wi-Fi name below.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -357,7 +357,7 @@ public struct DeskflowSettingsView: View {
 
                     HStack(spacing: 6) {
                         TextField(
-                            "Wi-Fi network name (e.g. ThinAir)",
+                            "Wi-Fi network name (e.g. Home Wi-Fi)",
                             text: $newTrustedSSID
                         )
                         .onSubmit {
@@ -506,7 +506,7 @@ public struct DeskflowSettingsView: View {
         switch utility.autoConnectStatus {
         case .connectedTrusted:
             return .green
-        case .needsLocationPermission, .pendingQuit:
+        case .startFailed, .needsLocationPermission, .pendingQuit:
             return .orange
         case .disabled, .noTrustedNetworks, .suppressedManualStop, .idleOffNetwork, .runningManualOverride:
             return .secondary
@@ -533,8 +533,7 @@ public struct DeskflowSettingsView: View {
         Binding(
             get: { utility.configuration[keyPath: keyPath] ?? "" },
             set: { newValue in
-                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                utility.configuration[keyPath: keyPath] = trimmed.isEmpty ? nil : trimmed
+                utility.configuration[keyPath: keyPath] = newValue.isEmpty ? nil : newValue
             }
         )
     }

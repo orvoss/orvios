@@ -166,6 +166,15 @@ public struct MaccyPopoverView: View {
                 .controlSize(.small)
                 .disabled(isResetting)
 
+                if !utility.permissionManager.didUpdateSinceLastTrust {
+                    Button(isResetting ? "Resetting…" : "Reset Entry") {
+                        utility.resetAndRequestAccessibilityPermission()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isResetting)
+                }
+
                 Button("Check") {
                     utility.refreshPermissions()
                 }
@@ -287,17 +296,45 @@ public struct MaccyPopoverView: View {
     }
 
     private var quickControls: some View {
-        Toggle(isOn: $utility.configuration.openMaccyOnTileClick) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Open Maccy Directly on Click")
-                    .font(.system(size: 12))
-                Text("Option-click or right-click still opens these controls")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $utility.configuration.openMaccyOnTileClick) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Open Maccy Directly on Click")
+                        .font(.system(size: 12))
+                    Text("Option-click or right-click still opens these controls")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .toggleStyle(.checkbox)
+            .disabled(!utility.isEnabled)
+
+            if !utility.isMaccySandboxed && !utility.isMaccyPreferencesBlocked {
+                Toggle(isOn: Binding(
+                    get: { utility.maccyPreferences.ignoreEvents },
+                    set: { utility.setMaccyClipboardCapturePaused($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Pause Clipboard Capture")
+                            .font(.system(size: 12))
+                        Text("Temporarily stop Maccy from recording copied items")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .toggleStyle(.checkbox)
+                .disabled(!utility.isEnabled)
+            } else if utility.maccyPreferences.ignoreEvents {
+                HStack(spacing: 5) {
+                    Image(systemName: "pause.circle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.system(size: 11))
+                    Text("Clipboard capture is paused in Maccy")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
-        .toggleStyle(.checkbox)
-        .disabled(!utility.isEnabled)
     }
 
     // MARK: - Menu Bar Icon

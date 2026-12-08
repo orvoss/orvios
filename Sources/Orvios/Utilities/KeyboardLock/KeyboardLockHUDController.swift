@@ -12,6 +12,7 @@ private final class KeyboardLockHUDModel {
     var showBlockedKeyCount: Bool = true
     var showHardwareKeyNote: Bool = true
     var lockScope: KeyboardLockScope = .allKeyboards
+    var unlockShortcutDisplay: String?
 }
 
 /// Floating, mouse-clickable translucent macOS HUD displayed while Keyboard Clean Lock is active.
@@ -28,6 +29,7 @@ public final class KeyboardLockHUDController {
 
     private let model = KeyboardLockHUDModel()
     private var panel: KeyboardLockHUDPanel?
+    private var visibilityToken: UInt64 = 0
 
     public var isVisible: Bool {
         panel?.isVisible == true
@@ -40,8 +42,10 @@ public final class KeyboardLockHUDController {
         blockedEventCount: Int,
         showBlockedKeyCount: Bool,
         showHardwareKeyNote: Bool,
-        lockScope: KeyboardLockScope
+        lockScope: KeyboardLockScope,
+        unlockShortcutDisplay: String? = nil
     ) {
+        visibilityToken &+= 1
         let noteVisibilityChanged = model.showHardwareKeyNote != showHardwareKeyNote
 
         model.remainingCountdownText = remainingCountdownText
@@ -49,6 +53,7 @@ public final class KeyboardLockHUDController {
         model.showBlockedKeyCount = showBlockedKeyCount
         model.showHardwareKeyNote = showHardwareKeyNote
         model.lockScope = lockScope
+        model.unlockShortcutDisplay = unlockShortcutDisplay
 
         let targetPanel = ensurePanel()
         let desiredSize = panelSize(showHardwareKeyNote: showHardwareKeyNote)
@@ -56,6 +61,12 @@ public final class KeyboardLockHUDController {
         if !targetPanel.isVisible || targetPanel.alphaValue < 0.99 {
             if let frame = preferredPanelFrame(size: desiredSize) {
                 targetPanel.setFrame(frame, display: true)
+            }
+            // Cancel any in-flight fade-out animation immediately so a rapid unlock → re-lock
+            // never lets a stale fade-out hide the HUD.
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                targetPanel.animator().alphaValue = 1
             }
             targetPanel.alphaValue = 1
             targetPanel.orderFrontRegardless()
@@ -70,6 +81,8 @@ public final class KeyboardLockHUDController {
     }
 
     public func hide(animated: Bool = true) {
+        visibilityToken &+= 1
+        let hideToken = visibilityToken
         guard let panel, panel.isVisible else { return }
         if animated {
             NSAnimationContext.runAnimationGroup({ context in
@@ -77,17 +90,22 @@ public final class KeyboardLockHUDController {
                 panel.animator().alphaValue = 0
             }, completionHandler: {
                 Task { @MainActor [weak self] in
-                    guard let self, self.panel?.alphaValue == 0 else { return }
+                    guard let self, self.visibilityToken == hideToken else { return }
                     self.panel?.orderOut(nil)
                 }
             })
         } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().alphaValue = 0
+            }
             panel.alphaValue = 0
             panel.orderOut(nil)
         }
     }
 
     public func cleanup() {
+        visibilityToken &+= 1
         panel?.orderOut(nil)
         panel?.close()
         panel = nil
@@ -222,21 +240,30 @@ private struct KeyboardLockHUDView: View {
 
                 Spacer(minLength: 6)
 
-                Button {
-                    onUnlock()
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "lock.open.fill")
-                            .font(.system(size: 11.5, weight: .semibold))
-                        Text("Unlock Keyboard")
-                            .font(.system(size: 12, weight: .semibold))
+                VStack(alignment: .trailing, spacing: 3) {
+                    Button {
+                        onUnlock()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "lock.open.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("Unlock Keyboard")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+
+                    if let shortcut = model.unlockShortcutDisplay {
+                        Text("or press \(shortcut)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.small)
             }
 
             if model.showHardwareKeyNote {

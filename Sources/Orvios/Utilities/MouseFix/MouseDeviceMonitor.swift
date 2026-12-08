@@ -37,7 +37,7 @@ public final class MouseDeviceMonitor {
 
             let context = Unmanaged.passUnretained(self).toOpaque()
 
-            if let matchDict = IOServiceMatching("IOHIDDevice") {
+            if let matchDict = Self.mouseMatchingDictionary() {
                 var iter: io_iterator_t = 0
                 let status = IOServiceAddMatchingNotification(
                     port,
@@ -53,7 +53,7 @@ public final class MouseDeviceMonitor {
                 }
             }
 
-            if let termDict = IOServiceMatching("IOHIDDevice") {
+            if let termDict = Self.mouseMatchingDictionary() {
                 var iter: io_iterator_t = 0
                 let status = IOServiceAddMatchingNotification(
                     port,
@@ -176,6 +176,20 @@ public final class MouseDeviceMonitor {
         }
 
         return results.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Builds an IORegistry matching dictionary restricted to HID mouse devices
+    /// (Generic Desktop 0x01 / Mouse 0x02) so unrelated HID devices never wake this monitor.
+    private static func mouseMatchingDictionary() -> CFMutableDictionary? {
+        guard let raw = IOServiceMatching("IOHIDDevice") else {
+            return nil
+        }
+        let dict = raw as NSMutableDictionary
+        dict["IOPropertyMatch"] = [
+            "PrimaryUsagePage": 1,
+            "PrimaryUsage": 2
+        ]
+        return dict as CFMutableDictionary
     }
 
     private static func isMouseDevice(_ service: io_service_t) -> Bool {

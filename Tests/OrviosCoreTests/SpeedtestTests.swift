@@ -184,9 +184,30 @@ final class SpeedtestTests: XCTestCase {
         calculator.record(bytesReceived: 1_000_000, at: 1.0)
         XCTAssertGreaterThan(calculator.currentBitsPerSecond, 0)
 
+        // Periodic stall ticks decay live speed smoothly before reaching zero past the window.
+        calculator.record(bytesReceived: 1_000_000, at: 1.5)
+        XCTAssertLessThan(calculator.currentBitsPerSecond, 8_000_000)
+
         // Ten seconds pass with no new bytes.
         calculator.record(bytesReceived: 1_000_000, at: 11.0)
         XCTAssertEqual(calculator.currentBitsPerSecond, 0, accuracy: 0.000_001)
+    }
+
+    func testMeasuredBytesMatchesAverageWindowExcludingBaseline() {
+        var calculator = SpeedtestThroughputCalculator(windowSeconds: 1.0)
+        // Baseline chunk of 64 KB arrives at t=0, followed by 2 MB over 2 seconds.
+        calculator.record(bytesReceived: 64_000, at: 0)
+        XCTAssertEqual(calculator.totalBytesReceived, 64_000)
+        XCTAssertEqual(calculator.measuredBytes, 0)
+
+        calculator.record(bytesReceived: 2_064_000, at: 2.0)
+        XCTAssertEqual(calculator.totalBytesReceived, 2_064_000)
+        XCTAssertEqual(calculator.measuredBytes, 2_000_000)
+        XCTAssertEqual(
+            Double(calculator.measuredBytes) * 8 / calculator.elapsedSeconds,
+            calculator.averageBitsPerSecond,
+            accuracy: 0.01
+        )
     }
 
     func testProgressIsClampedToUnitRange() {

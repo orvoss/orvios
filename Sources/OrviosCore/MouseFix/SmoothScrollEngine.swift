@@ -44,7 +44,7 @@ public enum ScrollIngestDecision: Equatable, Sendable {
     /// Do not touch the incoming event; let macOS deliver it untouched.
     case passThrough
     /// Swallow the raw discrete event and emit an immediate transformed event (when smoothing is `.off`).
-    case emitImmediate(deltaY: Int32, deltaX: Int32, stripShiftModifier: Bool)
+    case emitImmediate(deltaY: Int32, deltaX: Int32, stripModifiers: MouseModifierFlags)
     /// Swallow the raw discrete event and run the display-synced smooth animation loop.
     case animateSmoothly
     /// Swallow the raw discrete event and emit a zoom step (`steps > 0` zooms in, `< 0` zooms out).
@@ -64,18 +64,22 @@ public struct SmoothScrollFrame: Equatable, Sendable {
     public let pixelDeltaY: Int32
     public let pixelDeltaX: Int32
     public let phase: SyntheticScrollPhase
-    public let stripShiftModifier: Bool
+    public let stripModifiers: MouseModifierFlags
+
+    public var stripShiftModifier: Bool {
+        stripModifiers.contains(.shift)
+    }
 
     public init(
         pixelDeltaY: Int32,
         pixelDeltaX: Int32,
         phase: SyntheticScrollPhase,
-        stripShiftModifier: Bool = false
+        stripModifiers: MouseModifierFlags = []
     ) {
         self.pixelDeltaY = pixelDeltaY
         self.pixelDeltaX = pixelDeltaX
         self.phase = phase
-        self.stripShiftModifier = stripShiftModifier
+        self.stripModifiers = stripModifiers
     }
 }
 
@@ -99,7 +103,7 @@ public struct SmoothScrollEngine: Sendable {
     private var lastDirectionX: Double = 0
     private var consecutiveRapidTicks: Int = 0
     private var hasEmittedBeganPhase: Bool = false
-    private var activeStripShiftModifier: Bool = false
+    private var activeStripModifiers: MouseModifierFlags = []
 
     // Drag-to-scroll velocity tracking for coasting momentum on release
     private var dragVelocityX: Double = 0
@@ -125,7 +129,7 @@ public struct SmoothScrollEngine: Sendable {
         lastDirectionX = 0
         consecutiveRapidTicks = 0
         hasEmittedBeganPhase = false
-        activeStripShiftModifier = false
+        activeStripModifiers = []
         dragVelocityX = 0
         dragVelocityY = 0
         isDragCoasting = false
@@ -151,7 +155,7 @@ public struct SmoothScrollEngine: Sendable {
             return .passThrough
         }
 
-        let modifierAction = configuration.resolvedScrollModifierAction(for: input.modifiers)
+        let (modifierAction, triggerModifiers) = configuration.resolvedScrollModifier(for: input.modifiers)
 
         // Zoom modifier takes precedence over scrolling.
         if modifierAction == .zoom {
@@ -163,23 +167,24 @@ public struct SmoothScrollEngine: Sendable {
 
         var transformedY = input.deltaY
         var transformedX = input.deltaX
-        var stripShift = false
+
+        // Apply vertical direction reversal first so converting vertical wheel motion to
+        // horizontal (e.g. Shift+Scroll) respects both vertical and horizontal reversal toggles
+        // independently without swallowing `reverseHorizontalScroll`.
+        if configuration.reverseScrollDirection {
+            transformedY = -transformedY
+        }
 
         if modifierAction == .horizontalScroll && transformedY != 0 && transformedX == 0 {
             transformedX = transformedY
             transformedY = 0
-            stripShift = input.modifiers.contains(.shift)
         }
 
-        if configuration.reverseScrollDirection {
-            transformedY = -transformedY
-        }
         if configuration.reverseHorizontalScroll {
             transformedX = -transformedX
-        } else if modifierAction == .horizontalScroll && configuration.reverseScrollDirection {
-            // Keep Shift+Scroll horizontal direction natural when vertical reverse is on.
-            transformedX = -transformedX
         }
+
+        let stripModifiers: MouseModifierFlags = modifierAction != .none ? triggerModifiers : []
 
         var scale = configuration.scrollSpeedMultiplier
         switch modifierAction {
@@ -197,7 +202,7 @@ public struct SmoothScrollEngine: Sendable {
             let outX = Int32((transformedX * scale).rounded(.towardZero))
             let clampedY: Int32 = (transformedY != 0 && outY == 0) ? (transformedY > 0 ? 1 : -1) : outY
             let clampedX: Int32 = (transformedX != 0 && outX == 0) ? (transformedX > 0 ? 1 : -1) : outX
-            return .emitImmediate(deltaY: clampedY, deltaX: clampedX, stripShiftModifier: stripShift)
+            return .emitImmediate(deltaY: clampedY, deltaX: clampedX, stripModifiers: stripModifiers)
         }
 
         // Direction reversal immediately cancels opposing residual momentum so scrolling feels crisp.
@@ -223,7 +228,7 @@ public struct SmoothScrollEngine: Sendable {
         let pixelsPerUnit = Self.basePixelsPerLine * scale * accelMultiplier
         remainingY += transformedY * pixelsPerUnit
         remainingX += transformedX * pixelsPerUnit
-        activeStripShiftModifier = stripShift
+        activeStripModifiers = stripModifiers
         isDragCoasting = false
 
         return .animateSmoothly
@@ -305,8 +310,8 @@ public struct SmoothScrollEngine: Sendable {
             subpixelY = 0
             subpixelX = 0
             isDragCoasting = false
-            let stripShift = activeStripShiftModifier
-            activeStripShiftModifier = false
+            let stripMods = activeStripModifiers
+            activeStripModifiers = []
 
             if hasEmittedBeganPhase {
                 hasEmittedBeganPhase = false
@@ -314,7 +319,7 @@ public struct SmoothScrollEngine: Sendable {
                     pixelDeltaY: finalY,
                     pixelDeltaX: finalX,
                     phase: .ended,
-                    stripShiftModifier: stripShift
+                    stripModifiers: stripMods
                 )
             }
             return nil
@@ -346,7 +351,7 @@ public struct SmoothScrollEngine: Sendable {
             pixelDeltaY: emitY,
             pixelDeltaX: emitX,
             phase: phase,
-            stripShiftModifier: activeStripShiftModifier
+            stripModifiers: activeStripModifiers
         )
     }
 

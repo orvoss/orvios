@@ -18,6 +18,7 @@ public final class CaptureToastController {
     private static let fadeOutDuration: TimeInterval = 0.24
 
     private var panel: NSPanel?
+    private var hostingView: NSHostingView<CaptureToastView>?
     private nonisolated(unsafe) var dismissTask: Task<Void, Never>?
 
     public init() {}
@@ -31,15 +32,26 @@ public final class CaptureToastController {
         dismissTask = nil
 
         let toastPanel = ensurePanel()
-        let hostingView = NSHostingView(rootView: CaptureToastView(content: content))
-        let fittingSize = hostingView.fittingSize
+        let rootView = CaptureToastView(content: content)
+        let hosting: NSHostingView<CaptureToastView>
+        if let existing = hostingView {
+            existing.rootView = rootView
+            hosting = existing
+        } else {
+            let created = NSHostingView(rootView: rootView)
+            toastPanel.contentView = created
+            hostingView = created
+            hosting = created
+        }
+
+        hosting.layoutSubtreeIfNeeded()
+        let fittingSize = hosting.fittingSize
         let size = NSSize(
             width: max(180, min(fittingSize.width, 360)),
             height: max(40, fittingSize.height)
         )
-        hostingView.frame = NSRect(origin: .zero, size: size)
+        hosting.frame = NSRect(origin: .zero, size: size)
 
-        toastPanel.contentView = hostingView
         toastPanel.setFrame(frameForToast(size: size), display: true)
         toastPanel.alphaValue = 0
         toastPanel.orderFrontRegardless()
@@ -69,7 +81,6 @@ public final class CaptureToastController {
         dismissTask?.cancel()
         dismissTask = nil
         panel?.orderOut(nil)
-        panel?.contentView = nil
     }
 
     // MARK: - Private

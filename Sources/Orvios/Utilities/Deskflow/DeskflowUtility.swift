@@ -91,6 +91,10 @@ public final class DeskflowUtility: OrviosUtility {
     private nonisolated(unsafe) var autoQuitDeadlineTask: Task<Void, Never>?
     @ObservationIgnored
     private var scheduledQuitDeadline: Date?
+    /// Brief post-wake grace window so `autoQuitDeadlineTask` never fires while Wi-Fi is still
+    /// re-associating right after macOS wakes from sleep.
+    @ObservationIgnored
+    private var wakeGraceUntil: Date?
     @ObservationIgnored
     private nonisolated(unsafe) var workspaceCenter: NotificationCenter?
     @ObservationIgnored
@@ -177,10 +181,14 @@ public final class DeskflowUtility: OrviosUtility {
             self?.toggleSharing()
         }
 
-        self.bridge.onManagedCoreExited = { [weak self] exitCode in
+        self.bridge.onManagedCoreExited = { [weak self] exitCode, stderrDetail in
             guard let self else { return }
             if exitCode != 0 {
-                self.lastActionMessage = "deskflow-core exited with status \(exitCode)."
+                if let stderrDetail, !stderrDetail.isEmpty {
+                    self.lastActionMessage = "deskflow-core exited (\(exitCode)): \(stderrDetail)"
+                } else {
+                    self.lastActionMessage = "deskflow-core exited with status \(exitCode)."
+                }
             }
             self.refreshStatus()
         }
@@ -190,6 +198,15 @@ public final class DeskflowUtility: OrviosUtility {
             self.currentWiFiObservation = observation
             self.locationAuthorization = authorization
             self.evaluateAutoConnect()
+        }
+
+        self.networkMonitor.onDidWake = { [weak self] in
+            guard let self else { return }
+            let graceDeadline = Date().addingTimeInterval(8)
+            self.wakeGraceUntil = graceDeadline
+            if let existing = self.scheduledQuitDeadline, existing < graceDeadline {
+                self.reconcileAutoQuitDeadline(existing)
+            }
         }
     }
 
@@ -560,8 +577,11 @@ public final class DeskflowUtility: OrviosUtility {
             let started = await utility.performStart()
             let updated = await utility.bridge.refreshSnapshot()
             utility.snapshot = updated
+            if !started || !updated.isSharingActive {
+                utility.autoConnectStateMachine.recordAutoStartFailed(ssid: reasonSSID)
+            }
             utility.evaluateAutoConnect(allowActions: false)
-            if started {
+            if started && updated.isSharingActive {
                 utility.onSharingToggled?(true, "Connected on \(reasonSSID)")
             }
         }
@@ -587,16 +607,32 @@ public final class DeskflowUtility: OrviosUtility {
             cancelAutoQuitDeadline()
             return
         }
-        if scheduledQuitDeadline == deadline, autoQuitDeadlineTask != nil {
+        let effectiveFireDate: Date
+        if let wakeGraceUntil, wakeGraceUntil > deadline {
+            effectiveFireDate = wakeGraceUntil
+        } else {
+            effectiveFireDate = deadline
+        }
+        if scheduledQuitDeadline == effectiveFireDate, autoQuitDeadlineTask != nil {
             return
         }
         cancelAutoQuitDeadline()
-        scheduledQuitDeadline = deadline
+        scheduledQuitDeadline = effectiveFireDate
 
         autoQuitDeadlineTask = Task { @MainActor [weak self] in
-            let delay = max(0.25, deadline.timeIntervalSinceNow)
+            let delay = max(0.25, effectiveFireDate.timeIntervalSinceNow)
             try? await Task.sleep(for: .seconds(delay))
             guard !Task.isCancelled, let self else { return }
+
+            // If macOS just woke while we were sleeping, wait for Wi-Fi re-association before probing.
+            if let wakeGraceUntil = self.wakeGraceUntil {
+                let extra = wakeGraceUntil.timeIntervalSinceNow
+                if extra > 0.1 {
+                    try? await Task.sleep(for: .seconds(extra))
+                    guard !Task.isCancelled else { return }
+                }
+            }
+
             self.scheduledQuitDeadline = nil
             self.autoQuitDeadlineTask = nil
 
@@ -657,7 +693,11 @@ public final class DeskflowUtility: OrviosUtility {
                     try? await Task.sleep(for: .milliseconds(250))
                     if !bridge.isManagedCoreRunning {
                         if lastActionMessage == nil {
-                            lastActionMessage = "deskflow-core exited immediately. Check your Deskflow settings."
+                            if let stderrLine = bridge.lastCoreStderrLine, !stderrLine.isEmpty {
+                                lastActionMessage = "deskflow-core exited immediately: \(stderrLine)"
+                            } else {
+                                lastActionMessage = "deskflow-core exited immediately. Check your Deskflow settings."
+                            }
                         }
                         return false
                     }

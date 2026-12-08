@@ -104,9 +104,22 @@ public struct MouseButtonGestureStateMachine: Sendable {
     }
 
     private static let dragToScrollActivationDistance: Double = 4.0
+    /// Movement distance (points) beyond which a pending click-and-hold timer is cancelled so
+    /// intentional drags never accidentally fire a hold action mid-motion.
+    public static let holdCancelJitterDistance: Double = 6.0
 
     public private(set) var phase: Phase = .idle
     private var nextToken: UInt64 = 1
+
+    /// True while a mouse button press/gesture is actively held down in-flight.
+    public var hasActivePress: Bool {
+        switch phase {
+        case .pressed, .dragScrolling, .dragTriggered, .holdTriggered, .immediateTriggered:
+            return true
+        case .idle, .awaitingSecondClick:
+            return false
+        }
+    }
 
     /// True only while an active button press needs `.otherMouseDragged` events.
     /// Allows `MouseFixEventTap` to keep the drag tap completely disabled at idle.
@@ -140,6 +153,12 @@ public struct MouseButtonGestureStateMachine: Sendable {
             )
 
         case .buttonDown(let button, let location, let timestamp):
+            // Never clobber an in-flight button press/gesture when a second extra button is pressed
+            // simultaneously — pass it through so timers, drag-scroll, and buttonUp pairs stay balanced.
+            if hasActivePress {
+                return .passThrough
+            }
+
             guard configuration.isEnabled,
                   configuration.buttonRemappingEnabled,
                   !configuration.isBundleExcluded(frontmostBundleIdentifier),
@@ -263,6 +282,11 @@ public struct MouseButtonGestureStateMachine: Sendable {
                     }
                 }
 
+                // Once drag movement exceeds tiny hand jitter, cancel any pending hold timer so
+                // dragging does not unexpectedly trigger a Click & Hold action mid-drag.
+                let shouldCancelHold = existingHoldToken != nil && distance > Self.holdCancelJitterDistance
+                let updatedHoldToken: UInt64? = shouldCancelHold ? nil : existingHoldToken
+
                 // Update last location while staying in `.pressed`.
                 phase = .pressed(
                     button: activeButton,
@@ -270,10 +294,13 @@ public struct MouseButtonGestureStateMachine: Sendable {
                     lastLocation: location,
                     downTimestamp: downTimestamp,
                     lastMoveTimestamp: timestamp,
-                    holdToken: existingHoldToken,
+                    holdToken: updatedHoldToken,
                     isSecondClickCandidate: isSecondClickCandidate
                 )
-                return .consume
+                return MouseButtonDecision(
+                    consumeOriginalEvent: true,
+                    cancelHoldTimer: shouldCancelHold
+                )
 
             case .dragScrolling(let activeButton, let lastLocation, let lastTimestamp):
                 guard activeButton == button else {

@@ -129,13 +129,16 @@ public enum BuiltInKeyboardDetector {
     }
 
     private static func readKeyboardTypeID(_ service: io_service_t) -> Int64? {
-        if let subinterface = (readProperty(service, key: "SubinterfaceID") as? NSNumber)?.int64Value,
-           subinterface > 0 {
-            return subinterface
-        }
+        // Prefer `KeyboardType` because `CGEventField.keyboardEventKeyboardType` reports the HID
+        // service's KeyboardType (e.g. ANSI/ISO/JIS/internal ID), falling back to `SubinterfaceID`
+        // only when `KeyboardType` is absent.
         if let keyboardType = (readProperty(service, key: "KeyboardType") as? NSNumber)?.int64Value,
            keyboardType > 0 {
             return keyboardType
+        }
+        if let subinterface = (readProperty(service, key: "SubinterfaceID") as? NSNumber)?.int64Value,
+           subinterface > 0 {
+            return subinterface
         }
         return nil
     }

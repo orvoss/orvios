@@ -46,6 +46,11 @@ public struct MouseFixSettingsView: View {
                         Text(accessibilityStatusSubtitle)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        if let resetError = utility.permissionManager.lastResetError {
+                            Text(resetError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
                     }
                 } icon: {
                     Image(systemName: utility.permissionManager.isTrusted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
@@ -55,19 +60,26 @@ public struct MouseFixSettingsView: View {
                 Spacer()
 
                 if !utility.permissionManager.isTrusted {
+                    let isResetting = utility.permissionManager.isResettingPermission
+                    let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
+                        ? (isResetting ? "Resetting…" : "Reset & Grant")
+                        : "Grant Access"
+
                     HStack(spacing: 6) {
-                        Button(utility.permissionManager.didUpdateSinceLastTrust ? "Reset & Grant" : "Grant Access") {
+                        Button(primaryTitle) {
                             utility.requestAccessibilityPermission()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .disabled(isResetting)
 
                         if !utility.permissionManager.didUpdateSinceLastTrust {
-                            Button("Reset Entry") {
+                            Button(isResetting ? "Resetting…" : "Reset Entry") {
                                 utility.resetAndRequestAccessibilityPermission()
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
+                            .disabled(isResetting)
                         }
                     }
                 } else {
@@ -114,9 +126,9 @@ public struct MouseFixSettingsView: View {
             return "Granted — orvios can smooth scrolling and remap mouse buttons."
         }
         if utility.permissionManager.didUpdateSinceLastTrust {
-            return "macOS kept a stale Accessibility entry from the previous build. Click Reset & Grant to clear it."
+            return "macOS kept a stale Accessibility entry from a previous build. Click Reset & Grant (requires admin authorization) to clear it and re-enable orvios."
         }
-        return "Required to intercept mouse wheel scrolling and extra mouse buttons."
+        return "Required to intercept mouse wheel scrolling and extra mouse buttons. If already toggled on in Settings, click Reset Entry."
     }
 
     // MARK: - Scrolling
@@ -585,7 +597,7 @@ public struct MouseFixSettingsView: View {
             HStack {
                 Text("Session Activity")
                 Spacer()
-                Text("\(utility.sessionScrollCount) scrolls · \(utility.sessionActionCount) gestures")
+                Text("\(utility.sessionScrollCount) \(utility.sessionScrollCount == 1 ? "scroll" : "scrolls") · \(utility.sessionActionCount) \(utility.sessionActionCount == 1 ? "gesture" : "gestures")")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                 if utility.sessionScrollCount > 0 || utility.sessionActionCount > 0 {

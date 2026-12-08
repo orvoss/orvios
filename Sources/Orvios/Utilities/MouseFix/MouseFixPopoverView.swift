@@ -76,26 +76,40 @@ public struct MouseFixPopoverView: View {
                 }
                 Text(
                     utility.permissionManager.didUpdateSinceLastTrust
-                        ? "macOS kept a stale Accessibility entry from the previous build. Click below to clear it and re-enable orvios."
-                        : "Allow orvios in Accessibility settings so it can smooth mouse scrolling and remap mouse buttons."
+                        ? "macOS kept a stale Accessibility entry from a previous build. Click below (requires admin authorization) to clear it and re-enable orvios."
+                        : "Allow orvios in Accessibility settings so it can smooth mouse scrolling and remap mouse buttons. If it already looks enabled, use Reset Entry."
                 )
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+                if let resetError = utility.permissionManager.lastResetError {
+                    Text(resetError)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 HStack(spacing: 6) {
-                    Button(utility.permissionManager.didUpdateSinceLastTrust ? "Reset & Grant" : "Grant Access") {
+                    let isResetting = utility.permissionManager.isResettingPermission
+                    let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
+                        ? (isResetting ? "Resetting…" : "Reset & Grant")
+                        : "Grant Access"
+
+                    Button(primaryTitle) {
                         utility.requestAccessibilityPermission()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
+                    .disabled(isResetting)
 
                     if !utility.permissionManager.didUpdateSinceLastTrust {
-                        Button("Reset Entry") {
+                        Button(isResetting ? "Resetting…" : "Reset Entry") {
                             utility.resetAndRequestAccessibilityPermission()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(isResetting)
                     }
 
                     Button("Check") {
@@ -103,6 +117,7 @@ public struct MouseFixPopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(isResetting)
                 }
             }
             .padding(10)
@@ -145,7 +160,8 @@ public struct MouseFixPopoverView: View {
                     .truncationMode(.tail)
                 Spacer()
                 if utility.sessionActionCount > 0 {
-                    Text("\(utility.sessionActionCount) gestures")
+                    let count = utility.sessionActionCount
+                    Text("\(count) \(count == 1 ? "gesture" : "gestures")")
                         .font(.system(size: 11, design: .rounded))
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 6)
@@ -225,7 +241,7 @@ public struct MouseFixPopoverView: View {
                         get: { utility.configuration.scrollSpeedMultiplier },
                         set: { utility.configuration.scrollSpeedMultiplier = MouseFixConfiguration.clampScrollSpeed($0) }
                     ),
-                    in: 0.25...3.0,
+                    in: MouseFixConfiguration.minScrollSpeed...MouseFixConfiguration.maxScrollSpeed,
                     step: 0.05
                 )
                 .controlSize(.small)

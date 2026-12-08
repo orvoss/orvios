@@ -232,7 +232,11 @@ public struct MaccySettingsView: View {
                     )
                 }
 
-                if utility.hotkeyRegistrationFailed {
+                if utility.hasConflictingTriggerShortcut {
+                    Text("This shortcut matches Maccy's own popup shortcut (\(utility.effectiveShortcut.displayString)), which would cause a loop. Choose a different combination.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else if utility.hotkeyRegistrationFailed {
                     Text("This shortcut is already in use by macOS or another app. Choose a different combination.")
                         .font(.caption)
                         .foregroundStyle(.orange)
@@ -272,6 +276,19 @@ public struct MaccySettingsView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Hide Maccy's Menu Bar Icon")
                         Text("Maccy keeps working in the background and orvios opens it for you.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .disabled(!utility.isInstalled)
+
+                Toggle(isOn: Binding(
+                    get: { utility.maccyPreferences.ignoreEvents },
+                    set: { utility.setMaccyClipboardCapturePaused($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Pause Clipboard Capture")
+                        Text("Temporarily stop Maccy from recording new clipboard entries.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

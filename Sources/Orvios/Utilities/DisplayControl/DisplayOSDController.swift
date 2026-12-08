@@ -14,9 +14,14 @@ public final class DisplayOSDController {
     }
 
     private var panel: NSPanel?
-    private var dismissTask: Task<Void, Never>?
+    private var hostingView: NSHostingView<DisplayOSDView>?
+    private nonisolated(unsafe) var dismissTask: Task<Void, Never>?
 
     public init() {}
+
+    deinit {
+        dismissTask?.cancel()
+    }
 
     public func show(
         symbolName: String,
@@ -52,12 +57,21 @@ public final class DisplayOSDController {
 
         let targetPanel = ensurePanel(frame: frame)
         targetPanel.setFrame(frame, display: true)
-        targetPanel.contentView = NSHostingView(rootView: DisplayOSDView(
+        let osdView = DisplayOSDView(
             symbolName: payload.symbolName,
             title: payload.title,
             value: payload.value,
             isMuted: payload.isMuted
-        ))
+        )
+        if let existingHosting = hostingView {
+            existingHosting.rootView = osdView
+            existingHosting.frame = NSRect(origin: .zero, size: frame.size)
+        } else {
+            let newHosting = NSHostingView(rootView: osdView)
+            newHosting.frame = NSRect(origin: .zero, size: frame.size)
+            targetPanel.contentView = newHosting
+            hostingView = newHosting
+        }
         targetPanel.alphaValue = 1
         targetPanel.orderFrontRegardless()
 
@@ -80,8 +94,10 @@ public final class DisplayOSDController {
         dismissTask?.cancel()
         dismissTask = nil
         panel?.orderOut(nil)
+        panel?.contentView = nil
         panel?.close()
         panel = nil
+        hostingView = nil
     }
 
     private func ensurePanel(frame: NSRect) -> NSPanel {
