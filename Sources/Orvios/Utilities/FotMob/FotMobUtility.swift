@@ -239,7 +239,8 @@ public final class FotMobUtility: OrviosUtility {
         guard let teamID = FotMobParser.parseTeamID(from: input) else {
             return false
         }
-        selectTeam(id: teamID)
+        let knownTeam = FotMobTeamSearchResult.popularTeams.first { $0.id == teamID }
+        selectTeam(id: teamID, name: knownTeam?.name, shortName: knownTeam?.shortName)
         return true
     }
 

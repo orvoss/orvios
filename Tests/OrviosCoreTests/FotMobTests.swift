@@ -33,6 +33,10 @@ final class FotMobTests: XCTestCase {
             FotMobParser.parseTeamID(from: "https://www.fotmob.com/api/teams?id=10260"),
             10260
         )
+        XCTAssertEqual(
+            FotMobParser.parseTeamID(from: "https://www.fotmob.com/api/data/teams?id=10260"),
+            10260
+        )
     }
 
     func testParseTeamIDRejectsInvalidInputs() {
@@ -345,6 +349,104 @@ final class FotMobTests: XCTestCase {
         }
     }
 
+    func testParseTeamSnapshotFromNextDataHTMLPayload() throws {
+        let now = Self.isoDate("2026-12-08T01:50:00Z")
+        let html = """
+        <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"/></head><body>
+        <script id="__NEXT_DATA__" type="application/json" crossorigin="anonymous">
+        {
+          "props": {
+            "pageProps": {
+              "fallback": {
+                "team-10260": {
+                  "details": {
+                    "id": 10260,
+                    "name": "Manchester United",
+                    "shortName": "Man United",
+                    "country": "ENG",
+                    "teamColor": "#C70101"
+                  },
+                  "fixtures": {
+                    "allFixtures": {
+                      "lastMatch": {
+                        "id": 5795551,
+                        "pageUrl": "/matches/coventry-city-vs-manchester-united/2yo9qe#5795551",
+                        "home": { "id": 10260, "name": "Man United", "score": 3 },
+                        "away": { "id": 8669, "name": "Coventry", "score": 1 },
+                        "notStarted": false,
+                        "tournament": { "name": "Premier League", "leagueId": 47 },
+                        "status": {
+                          "utcTime": "2026-12-05T16:35:00.000Z",
+                          "finished": true,
+                          "started": true,
+                          "cancelled": false,
+                          "scoreStr": "3 - 1",
+                          "reason": { "short": "FT", "long": "Full-Time" }
+                        }
+                      },
+                      "nextMatch": {
+                        "id": 6106292,
+                        "pageUrl": "/matches/manchester-united-vs-rb-leipzig/86k1lsb#6106292",
+                        "home": { "id": 10260, "name": "Man United", "score": 0 },
+                        "away": { "id": 178475, "name": "RB Leipzig", "score": 0 },
+                        "notStarted": true,
+                        "tournament": { "name": "Champions League", "leagueId": 42 },
+                        "status": {
+                          "utcTime": "2026-12-08T20:00:00.000Z",
+                          "started": false,
+                          "cancelled": false,
+                          "finished": false
+                        }
+                      },
+                      "fixtures": []
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "page": "/teams/[...params]"
+        }
+        </script>
+        </body></html>
+        """
+
+        let snapshot = try FotMobParser.parseTeamSnapshot(from: Data(html.utf8), now: now)
+        XCTAssertEqual(snapshot.team.id, 10260)
+        XCTAssertEqual(snapshot.team.name, "Manchester United")
+        XCTAssertEqual(snapshot.team.shortName, "Man United")
+        XCTAssertEqual(snapshot.team.country, "ENG")
+        XCTAssertEqual(snapshot.team.primaryColorHex, "#C70101")
+        XCTAssertFalse(snapshot.isLive)
+
+        let last = try XCTUnwrap(snapshot.lastCompletedMatch)
+        XCTAssertEqual(last.id, "5795551")
+        XCTAssertEqual(last.home.score, 3)
+        XCTAssertEqual(last.away.score, 1)
+        XCTAssertEqual(last.outcome(forTeamID: 10260), .win)
+
+        let next = try XCTUnwrap(snapshot.nextMatch)
+        XCTAssertEqual(next.id, "6106292")
+        XCTAssertEqual(next.status, .scheduled)
+        XCTAssertNil(next.home.score)
+        XCTAssertNil(next.away.score)
+        XCTAssertEqual(next.tournamentName, "Champions League")
+    }
+
+    func testParseTeamSnapshotFromNextDataNullTeamThrowsTeamNotFound() {
+        let html = """
+        <!DOCTYPE html><html><body>
+        <script id="__NEXT_DATA__" type="application/json" crossorigin="anonymous">
+        {"props":{"pageProps":{"fallback":{"team-999999999":null}}},"page":"/teams/[...params]"}
+        </script>
+        </body></html>
+        """
+
+        XCTAssertThrowsError(try FotMobParser.parseTeamSnapshot(from: Data(html.utf8))) { error in
+            XCTAssertEqual(error as? FotMobError, .teamNotFound)
+        }
+    }
+
     // MARK: - Search Suggestions Parsing
 
     func testParseSearchSuggestionsModernGroupedFormat() throws {
@@ -423,6 +525,60 @@ final class FotMobTests: XCTestCase {
         XCTAssertEqual(results[0].id, 8633)
         XCTAssertEqual(results[0].name, "Real Madrid")
         XCTAssertEqual(results[0].country, "ESP")
+    }
+
+    func testParseSearchSuggestionsDataAPIMixedAllGroupFormat() throws {
+        let json = """
+        [
+          {
+            "title": { "key": "all", "value": "All" },
+            "suggestions": [
+              {
+                "type": "team",
+                "id": "10260",
+                "score": 300998,
+                "name": "Manchester United",
+                "leagueId": 47,
+                "leagueName": "Premier League"
+              },
+              {
+                "type": "match",
+                "id": "6106292",
+                "leagueName": "Champions League",
+                "homeTeamId": "10260",
+                "homeTeamName": "Manchester United",
+                "awayTeamId": "178475",
+                "awayTeamName": "RB Leipzig"
+              }
+            ]
+          },
+          {
+            "title": { "key": "teams", "value": "Teams" },
+            "suggestions": [
+              {
+                "type": "team",
+                "id": "10260",
+                "name": "Manchester United",
+                "leagueName": "Premier League"
+              },
+              {
+                "type": "team",
+                "id": "954396",
+                "name": "Manchester United (W)",
+                "leagueName": "WSL"
+              }
+            ]
+          }
+        ]
+        """
+
+        let results = try FotMobParser.parseSearchResults(from: Data(json.utf8))
+        XCTAssertEqual(results.count, 2)
+        XCTAssertEqual(results[0].id, 10260)
+        XCTAssertEqual(results[0].name, "Manchester United")
+        XCTAssertEqual(results[0].leagueName, "Premier League")
+        XCTAssertEqual(results[1].id, 954396)
+        XCTAssertEqual(results[1].name, "Manchester United (W)")
     }
 
     // MARK: - Score String & Countdown Formatting
@@ -710,12 +866,12 @@ final class FotMobTests: XCTestCase {
 
         XCTAssertEqual(
             FotMobEndpoints.teamDataURL(teamID: 8650)?.absoluteString,
-            "https://www.fotmob.com/api/teams?id=8650"
+            "https://www.fotmob.com/teams/8650/fixtures"
         )
         XCTAssertNil(FotMobEndpoints.teamDataURL(teamID: 0))
         XCTAssertEqual(
             FotMobEndpoints.searchSuggestURL(query: "Real Madrid")?.absoluteString,
-            "https://www.fotmob.com/api/search/suggest?term=Real%20Madrid"
+            "https://www.fotmob.com/api/data/search/suggest?term=Real%20Madrid"
         )
         XCTAssertNil(FotMobEndpoints.searchSuggestURL(query: "   "))
         XCTAssertFalse(FotMobTeamSearchResult.popularTeams.isEmpty)

@@ -29,15 +29,13 @@ public enum FotMobError: Error, LocalizedError, Equatable, Sendable {
 
 /// Endpoint builders for FotMob API and web deep-links.
 public enum FotMobEndpoints {
+    /// Public FotMob team fixtures page containing SSR `__NEXT_DATA__` team and fixture JSON.
     public static func teamDataURL(teamID: Int) -> URL? {
         guard teamID > 0 else { return nil }
         var components = URLComponents()
         components.scheme = "https"
         components.host = "www.fotmob.com"
-        components.path = "/api/teams"
-        components.queryItems = [
-            URLQueryItem(name: "id", value: String(teamID))
-        ]
+        components.path = "/teams/\(teamID)/fixtures"
         return components.url
     }
 
@@ -47,7 +45,7 @@ public enum FotMobEndpoints {
         var components = URLComponents()
         components.scheme = "https"
         components.host = "www.fotmob.com"
-        components.path = "/api/search/suggest"
+        components.path = "/api/data/search/suggest"
         components.queryItems = [
             URLQueryItem(name: "term", value: trimmed)
         ]

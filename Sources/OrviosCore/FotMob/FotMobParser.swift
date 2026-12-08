@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreFoundation)
+import CoreFoundation
+#endif
 
 /// Pure-Swift parser, matcher, and formatter for FotMob API payloads and team inputs.
 public enum FotMobParser {
@@ -64,12 +67,10 @@ public enum FotMobParser {
 
     // MARK: - Team Payload Parsing
 
-    /// Parses a FotMob `/api/teams?id=<id>` JSON payload into a `FotMobTeamSnapshot`.
+    /// Parses either a direct FotMob team JSON payload or a FotMob team HTML page
+    /// containing Next.js `__NEXT_DATA__` into a `FotMobTeamSnapshot`.
     public static func parseTeamSnapshot(from data: Data, now: Date = Date()) throws -> FotMobTeamSnapshot {
-        let root = try decodeJSONValue(from: data)
-        guard case .object(let dict) = root else {
-            throw FotMobError.decodingError("Expected a JSON object for team response.")
-        }
+        let dict = try decodeTeamPayloadDictionary(from: data)
 
         let team = try parseTeamDetails(from: dict)
         let dateParser = DateParser()
@@ -417,8 +418,11 @@ public enum FotMobParser {
         let shortName = details["shortName"]?.stringValue
         let country = details["country"]?.stringValue ?? details["countryCode"]?.stringValue
         let primaryColorHex = details["primaryColor"]?.stringValue
+            ?? details["teamColor"]?.stringValue
             ?? details["teamColors"]?.objectValue?["darkMode"]?.stringValue
             ?? details["teamColors"]?.objectValue?["lightMode"]?.stringValue
+            ?? root["overview"]?.objectValue?["teamColors"]?.objectValue?["darkMode"]?.stringValue
+            ?? root["overview"]?.objectValue?["teamColors"]?.objectValue?["lightMode"]?.stringValue
 
         return FotMobTeam(
             id: id,
@@ -445,10 +449,16 @@ public enum FotMobParser {
         }
 
         let statusDict = dict["status"]?.objectValue
-        let scoreFromString = parseScoreString(statusDict?["scoreStr"]?.stringValue)
+        let (status, reasonShort) = parseMatchStatus(
+            statusDict: statusDict,
+            notStartedFlag: dict["notStarted"]?.boolValue
+        )
 
-        let homeScore = homeDict["score"]?.intValue ?? scoreFromString?.home
-        let awayScore = awayDict["score"]?.intValue ?? scoreFromString?.away
+        let includeScores = status.isLive || status.isFinished
+        let scoreFromString = includeScores ? parseScoreString(statusDict?["scoreStr"]?.stringValue) : nil
+
+        let homeScore = includeScores ? (homeDict["score"]?.intValue ?? scoreFromString?.home) : nil
+        let awayScore = includeScores ? (awayDict["score"]?.intValue ?? scoreFromString?.away) : nil
 
         let home = FotMobMatchSide(
             id: homeID,
@@ -471,11 +481,6 @@ public enum FotMobParser {
             ?? dict["lname"]?.stringValue
 
         let pagePath = dict["pageUrl"]?.stringValue
-
-        let (status, reasonShort) = parseMatchStatus(
-            statusDict: statusDict,
-            notStartedFlag: dict["notStarted"]?.boolValue
-        )
 
         return FotMobMatch(
             id: id,
@@ -605,9 +610,151 @@ public enum FotMobParser {
         )
     }
 
+    private static func decodeTeamPayloadDictionary(from data: Data) throws -> [String: JSONValue] {
+        let jsonData: Data
+        if startsLikeJSON(data) {
+            jsonData = data
+        } else if let extracted = extractNextDataJSON(from: data) {
+            jsonData = extracted
+        } else {
+            jsonData = data
+        }
+
+        let rawObject: Any
+        do {
+            rawObject = try JSONSerialization.jsonObject(with: jsonData, options: [.fragmentsAllowed])
+        } catch {
+            throw FotMobError.decodingError("Invalid JSON from FotMob.")
+        }
+
+        guard let rootDict = rawObject as? [String: Any] else {
+            throw FotMobError.decodingError("Expected a JSON object for team response.")
+        }
+
+        let teamDict: [String: Any]
+        if let props = rootDict["props"] as? [String: Any] {
+            let page = rootDict["page"] as? String
+            guard let pageProps = props["pageProps"] as? [String: Any],
+                  let fallback = pageProps["fallback"] as? [String: Any]
+            else {
+                if page == "/404" {
+                    throw FotMobError.teamNotFound
+                }
+                throw FotMobError.decodingError("Missing team data in FotMob page response.")
+            }
+
+            if let teamKey = fallback.keys.sorted().first(where: { $0.hasPrefix("team-") }) {
+                guard let teamValue = fallback[teamKey] else {
+                    throw FotMobError.teamNotFound
+                }
+                if teamValue is NSNull {
+                    throw FotMobError.teamNotFound
+                }
+                guard let resolved = teamValue as? [String: Any] else {
+                    throw FotMobError.decodingError("Unexpected team payload in FotMob page data.")
+                }
+                teamDict = resolved
+            } else if page == "/404" {
+                throw FotMobError.teamNotFound
+            } else {
+                throw FotMobError.decodingError("Missing team data in FotMob page response.")
+            }
+        } else {
+            teamDict = rootDict
+        }
+
+        return extractRelevantTeamFields(from: teamDict)
+    }
+
+    private static func extractRelevantTeamFields(from teamDict: [String: Any]) -> [String: JSONValue] {
+        var result: [String: JSONValue] = [:]
+
+        if let details = teamDict["details"] as? [String: Any] {
+            var filteredDetails: [String: JSONValue] = [:]
+            let skippedDetailKeys: Set<String> = ["faqJSONLD", "sportsTeamJSONLD", "breadcrumbJSONLD"]
+            for (key, value) in details where !skippedDetailKeys.contains(key) {
+                filteredDetails[key] = JSONValue.from(value)
+            }
+            result["details"] = .object(filteredDetails)
+        }
+
+        if let fixtures = teamDict["fixtures"] {
+            result["fixtures"] = JSONValue.from(fixtures)
+        }
+
+        if let overview = teamDict["overview"] as? [String: Any] {
+            var filteredOverview: [String: JSONValue] = [:]
+            for key in ["lastMatch", "nextMatch", "teamColors"] {
+                if let value = overview[key] {
+                    filteredOverview[key] = JSONValue.from(value)
+                }
+            }
+            result["overview"] = .object(filteredOverview)
+        }
+
+        for topLevelKey in ["id", "name", "shortName", "country", "countryCode", "primaryColor", "teamColor", "teamColors"] {
+            if let value = teamDict[topLevelKey] {
+                result[topLevelKey] = JSONValue.from(value)
+            }
+        }
+
+        return result
+    }
+
+    private static func startsLikeJSON(_ data: Data) -> Bool {
+        for byte in data {
+            switch byte {
+            case 0x20, 0x09, 0x0A, 0x0D: // space, tab, LF, CR
+                continue
+            case UInt8(ascii: "{"), UInt8(ascii: "["):
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func extractNextDataJSON(from data: Data) -> Data? {
+        let markers = [
+            Data("id=\"__NEXT_DATA__\"".utf8),
+            Data("id='__NEXT_DATA__'".utf8)
+        ]
+
+        var markerRange: Range<Data.Index>?
+        for marker in markers {
+            if let found = data.range(of: marker) {
+                markerRange = found
+                break
+            }
+        }
+        guard let markerRange else { return nil }
+
+        guard let tagStart = data[..<markerRange.lowerBound].lastIndex(of: UInt8(ascii: "<")) else {
+            return nil
+        }
+        let tagPrefix = String(decoding: data[tagStart..<markerRange.lowerBound], as: UTF8.self).lowercased()
+        guard tagPrefix.hasPrefix("<script") else {
+            return nil
+        }
+
+        guard let tagCloseIndex = data[markerRange.upperBound...].firstIndex(of: UInt8(ascii: ">")) else {
+            return nil
+        }
+        let contentStart = data.index(after: tagCloseIndex)
+        guard contentStart < data.endIndex else { return nil }
+
+        let closingRange = data.range(of: Data("</script>".utf8), in: contentStart..<data.endIndex)
+            ?? data.range(of: Data("</SCRIPT>".utf8), in: contentStart..<data.endIndex)
+        guard let closingRange else { return nil }
+
+        return Data(data[contentStart..<closingRange.lowerBound])
+    }
+
     private static func decodeJSONValue(from data: Data) throws -> JSONValue {
         do {
-            return try JSONDecoder().decode(JSONValue.self, from: data)
+            let raw = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+            return JSONValue.from(raw)
         } catch {
             throw FotMobError.decodingError("Invalid JSON from FotMob.")
         }
@@ -652,7 +799,7 @@ private final class DateParser {
 
 // MARK: - Private JSONValue
 
-private enum JSONValue: Decodable {
+private enum JSONValue {
     case object([String: JSONValue])
     case array([JSONValue])
     case string(String)
@@ -661,25 +808,58 @@ private enum JSONValue: Decodable {
     case bool(Bool)
     case null
 
-    init(from decoder: Decoder) throws {
-        let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            self = .null
-        } else if let bool = try? container.decode(Bool.self) {
-            self = .bool(bool)
-        } else if let int = try? container.decode(Int.self) {
-            self = .int(int)
-        } else if let double = try? container.decode(Double.self) {
-            self = .double(double)
-        } else if let string = try? container.decode(String.self) {
-            self = .string(string)
-        } else if let array = try? container.decode([JSONValue].self) {
-            self = .array(array)
-        } else if let object = try? container.decode([String: JSONValue].self) {
-            self = .object(object)
-        } else {
-            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
+    static func from(_ value: Any) -> JSONValue {
+        if value is NSNull {
+            return .null
         }
+        if let dict = value as? [String: Any] {
+            var mapped: [String: JSONValue] = [:]
+            mapped.reserveCapacity(dict.count)
+            for (k, v) in dict {
+                mapped[k] = from(v)
+            }
+            return .object(mapped)
+        }
+        if let array = value as? [Any] {
+            return .array(array.map(from))
+        }
+        if let string = value as? String {
+            return .string(string)
+        }
+        if let number = value as? NSNumber {
+            #if canImport(CoreFoundation)
+            let typeID = CFGetTypeID(number)
+            if typeID == CFBooleanGetTypeID() {
+                return .bool(number.boolValue)
+            }
+            if typeID == CFNumberGetTypeID() {
+                if CFNumberIsFloatType(number as CFNumber) {
+                    return .double(number.doubleValue)
+                }
+                return .int(number.intValue)
+            }
+            #else
+            if type(of: number) == type(of: NSNumber(value: true)) {
+                return .bool(number.boolValue)
+            }
+            #endif
+            let doubleVal = number.doubleValue
+            if doubleVal.isFinite, doubleVal.rounded() == doubleVal,
+               doubleVal >= Double(Int.min), doubleVal < Double(Int.max) {
+                return .int(number.intValue)
+            }
+            return .double(doubleVal)
+        }
+        if let bool = value as? Bool {
+            return .bool(bool)
+        }
+        if let int = value as? Int {
+            return .int(int)
+        }
+        if let double = value as? Double {
+            return .double(double)
+        }
+        return .null
     }
 
     var objectValue: [String: JSONValue]? {

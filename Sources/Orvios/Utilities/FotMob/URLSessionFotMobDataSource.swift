@@ -18,24 +18,36 @@ public struct URLSessionFotMobDataSource: FotMobDataSource {
         guard let url = FotMobEndpoints.teamDataURL(teamID: teamID) else {
             throw FotMobError.invalidURL
         }
-        return try await performGET(url: url)
+        return try await performGET(
+            url: url,
+            accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            mapNotFoundToTeamNotFound: true
+        )
     }
 
     public func searchTeams(query: String) async throws -> Data {
         guard let url = FotMobEndpoints.searchSuggestURL(query: query) else {
             throw FotMobError.invalidURL
         }
-        return try await performGET(url: url)
+        return try await performGET(
+            url: url,
+            accept: "application/json, text/plain, */*",
+            mapNotFoundToTeamNotFound: false
+        )
     }
 
-    private func performGET(url: URL) async throws -> Data {
+    private func performGET(
+        url: URL,
+        accept: String,
+        mapNotFoundToTeamNotFound: Bool
+    ) async throws -> Data {
         var request = URLRequest(
             url: url,
             cachePolicy: .reloadIgnoringLocalCacheData,
             timeoutInterval: timeoutInterval
         )
         request.httpMethod = "GET"
-        request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+        request.setValue(accept, forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15",
@@ -55,7 +67,7 @@ public struct URLSessionFotMobDataSource: FotMobDataSource {
         }
 
         if let httpResponse = response as? HTTPURLResponse {
-            if httpResponse.statusCode == 404 {
+            if httpResponse.statusCode == 404 && mapNotFoundToTeamNotFound {
                 throw FotMobError.teamNotFound
             }
             guard (200...299).contains(httpResponse.statusCode) else {

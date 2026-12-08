@@ -77,8 +77,15 @@ public struct FotMobSettingsView: View {
                     )
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(utility.selectedTeamDisplayName ?? "Team #\(teamID)")
-                            .font(.subheadline.weight(.semibold))
+                        HStack(spacing: 6) {
+                            Text(utility.selectedTeamDisplayName ?? (utility.isLoading ? "Loading team…" : "Team #\(teamID)"))
+                                .font(.subheadline.weight(.semibold))
+                            if utility.isLoading {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .scaleEffect(0.7)
+                            }
+                        }
                         Text("FotMob ID: \(teamID)")
                             .font(.caption)
                             .monospacedDigit()
