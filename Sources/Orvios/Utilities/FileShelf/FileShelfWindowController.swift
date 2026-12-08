@@ -293,7 +293,7 @@ private final class ShelfDropBackdropView: NSVisualEffectView {
         if sender.draggingSource is ShelfDragOrigin {
             return []
         }
-        return canAcceptPasteboard(sender.draggingPasteboard) ? .copy : []
+        return isTargetedForDrop ? .copy : []
     }
 
     override func draggingExited(_ sender: NSDraggingInfo?) {
@@ -328,18 +328,7 @@ private final class ShelfDropBackdropView: NSVisualEffectView {
             return onDropPayload?(.filePromises(promises)) ?? false
         }
 
-        // 3. Web URLs (http / https).
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-           let webURL = urls.first(where: {
-               let scheme = $0.scheme?.lowercased()
-               return scheme == "http" || scheme == "https"
-           })
-        {
-            let title = pasteboard.string(forType: NSPasteboard.PasteboardType("public.url-name"))
-            return onDropPayload?(.webURL(webURL, title: title)) ?? false
-        }
-
-        // 4. Raw image data (PNG or TIFF).
+        // 3. Raw image data (PNG or TIFF), preferred over web URL when browsers supply both.
         if let pngData = pasteboard.data(forType: .png), !pngData.isEmpty {
             return onDropPayload?(.imageData(pngData, fileExtension: "png", suggestedName: nil)) ?? false
         }
@@ -350,6 +339,17 @@ private final class ShelfDropBackdropView: NSVisualEffectView {
                 return onDropPayload?(.imageData(pngData, fileExtension: "png", suggestedName: nil)) ?? false
             }
             return onDropPayload?(.imageData(tiffData, fileExtension: "tiff", suggestedName: nil)) ?? false
+        }
+
+        // 4. Web URLs (http / https).
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+           let webURL = urls.first(where: {
+               let scheme = $0.scheme?.lowercased()
+               return scheme == "http" || scheme == "https"
+           })
+        {
+            let title = pasteboard.string(forType: NSPasteboard.PasteboardType("public.url-name"))
+            return onDropPayload?(.webURL(webURL, title: title)) ?? false
         }
 
         // 5. Plain text snippets.
@@ -369,10 +369,20 @@ private final class ShelfDropBackdropView: NSVisualEffectView {
         if pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) {
             return true
         }
-        if pasteboard.canReadObject(forClasses: [NSURL.self], options: nil) {
+        if pasteboard.availableType(from: [.png, .tiff]) != nil {
             return true
         }
-        if pasteboard.availableType(from: [.png, .tiff, .string]) != nil {
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
+           urls.contains(where: {
+               let scheme = $0.scheme?.lowercased()
+               return scheme == "http" || scheme == "https"
+           })
+        {
+            return true
+        }
+        if let text = pasteboard.string(forType: .string),
+           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
             return true
         }
         return false
@@ -770,9 +780,15 @@ private final class ShelfHeroCardView: NSView, NSDraggingSource, ShelfDragOrigin
         let draggingItems: [NSDraggingItem] = currentItems.enumerated().map { index, item in
             let draggingItem = NSDraggingItem(pasteboardWriter: item.fileURL as NSURL)
             let image = currentImages[item.id] ?? NSWorkspace.shared.icon(forFile: item.fileURL.path)
+            let side: CGFloat = 48
             let offset = CGFloat(min(index, 5)) * 4
             draggingItem.setDraggingFrame(
-                NSRect(x: offset, y: offset, width: 48, height: 48),
+                NSRect(
+                    x: start.x - side / 2 + offset,
+                    y: start.y - side / 2 + offset,
+                    width: side,
+                    height: side
+                ),
                 contents: image
             )
             return draggingItem
@@ -807,7 +823,7 @@ private final class ShelfHeroCardView: NSView, NSDraggingSource, ShelfDragOrigin
         _ session: NSDraggingSession,
         sourceOperationMaskFor context: NSDraggingContext
     ) -> NSDragOperation {
-        context == .outsideApplication ? [.copy, .move, .generic] : [.copy, .generic]
+        [.copy, .generic]
     }
 
     func draggingSession(
@@ -1137,10 +1153,16 @@ private final class ShelfDragAllHandleView: NSView, NSDraggingSource, ShelfDragO
         let draggingItems: [NSDraggingItem] = items.enumerated().map { index, item in
             let draggingItem = NSDraggingItem(pasteboardWriter: item.fileURL as NSURL)
             let icon = NSWorkspace.shared.icon(forFile: item.fileURL.path)
-            icon.size = NSSize(width: 44, height: 44)
+            let side: CGFloat = 44
+            icon.size = NSSize(width: side, height: side)
             let offset = CGFloat(min(index, 5)) * 4
             draggingItem.setDraggingFrame(
-                NSRect(x: offset, y: offset, width: 44, height: 44),
+                NSRect(
+                    x: start.x - side / 2 + offset,
+                    y: start.y - side / 2 + offset,
+                    width: side,
+                    height: side
+                ),
                 contents: icon
             )
             return draggingItem
@@ -1159,7 +1181,7 @@ private final class ShelfDragAllHandleView: NSView, NSDraggingSource, ShelfDragO
         _ session: NSDraggingSession,
         sourceOperationMaskFor context: NSDraggingContext
     ) -> NSDragOperation {
-        context == .outsideApplication ? [.copy, .move, .generic] : [.copy, .generic]
+        [.copy, .generic]
     }
 
     func draggingSession(
@@ -1283,9 +1305,15 @@ private final class ShelfDraggableEntryView: NSView, NSDraggingSource, ShelfDrag
             } else {
                 image = NSWorkspace.shared.icon(forFile: item.fileURL.path)
             }
+            let side: CGFloat = 44
             let offset = CGFloat(min(index, 4)) * 4
             draggingItem.setDraggingFrame(
-                NSRect(x: offset, y: offset, width: 44, height: 44),
+                NSRect(
+                    x: start.x - side / 2 + offset,
+                    y: start.y - side / 2 + offset,
+                    width: side,
+                    height: side
+                ),
                 contents: image
             )
             return draggingItem
@@ -1321,7 +1349,7 @@ private final class ShelfDraggableEntryView: NSView, NSDraggingSource, ShelfDrag
         _ session: NSDraggingSession,
         sourceOperationMaskFor context: NSDraggingContext
     ) -> NSDragOperation {
-        context == .outsideApplication ? [.copy, .move, .generic] : [.copy, .generic]
+        [.copy, .generic]
     }
 
     func draggingSession(
@@ -1577,6 +1605,7 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
     private var listContainerView: NSView?
     private var scrollView: NSScrollView?
     private var itemsStackView: NSStackView?
+    private var verticalDocumentWidthConstraint: NSLayoutConstraint?
     private var listFooterView: NSView?
     private var dragAllHandle: ShelfDragAllHandleView?
     private var listCountLabel: NSTextField?
@@ -1618,7 +1647,8 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
         if layoutChanged, let panel, panel.isVisible {
             activeEffectiveEdge = configuration.preferredEdge
             rebuildLayoutOrientationIfNeeded(effectiveEdge: configuration.preferredEdge)
-            applyPlacement(to: panel, anchorCursor: nil, effectiveEdge: configuration.preferredEdge)
+            let anchor = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+            applyPlacement(to: panel, anchorCursor: anchor, effectiveEdge: configuration.preferredEdge)
             renderCurrentState(effectiveEdge: configuration.preferredEdge)
         }
     }
@@ -1770,6 +1800,7 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
         listContainerView = nil
         scrollView = nil
         itemsStackView = nil
+        verticalDocumentWidthConstraint = nil
         listFooterView = nil
         dragAllHandle = nil
         listCountLabel = nil
@@ -2096,6 +2127,9 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
         document.addSubview(stack)
         scroll.documentView = document
 
+        let docWidthConstraint = document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)
+        self.verticalDocumentWidthConstraint = docWidthConstraint
+
         NSLayoutConstraint.activate([
             document.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
             document.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
@@ -2173,21 +2207,17 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
         return container
     }
 
-    func windowDidResize(_ notification: Notification) {
-        let edge = activeEffectiveEdge ?? configuration.preferredEdge
-        guard isExpandedList, !edge.isHorizontal, !currentEntries.isEmpty else { return }
-        renderListEntries(currentEntries, effectiveEdge: edge)
-    }
-
     private func rebuildLayoutOrientationIfNeeded(effectiveEdge: ShelfEdge? = nil) {
         guard let scrollView, let itemsStackView else { return }
         let edge = effectiveEdge ?? activeEffectiveEdge ?? configuration.preferredEdge
         if edge.isHorizontal {
+            verticalDocumentWidthConstraint?.isActive = false
             scrollView.hasHorizontalScroller = true
             scrollView.hasVerticalScroller = false
             itemsStackView.orientation = .horizontal
             itemsStackView.alignment = .top
         } else {
+            verticalDocumentWidthConstraint?.isActive = true
             scrollView.hasHorizontalScroller = false
             scrollView.hasVerticalScroller = true
             itemsStackView.orientation = .vertical
@@ -2286,6 +2316,7 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
 
     private func renderListEntries(_ entries: [ShelfDisplayEntry], effectiveEdge: ShelfEdge? = nil) {
         guard let stackView = itemsStackView, let scrollView else { return }
+        cancelThumbnailTasks()
         for view in stackView.arrangedSubviews {
             stackView.removeArrangedSubview(view)
             view.removeFromSuperview()
@@ -2293,10 +2324,6 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
 
         let edge = effectiveEdge ?? activeEffectiveEdge ?? configuration.preferredEdge
         let isHorizontal = edge.isHorizontal
-        let defaultWidth = CGFloat(configuration.sizePreset.expandedPanelWidth(for: edge))
-        let cardWidth: CGFloat = isHorizontal
-            ? 204
-            : max(196, (panel?.frame.width ?? defaultWidth) - 20)
         let backingScale = panel?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
 
         for entry in entries {
@@ -2315,8 +2342,12 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
 
             let row = ShelfDraggableEntryView(entry: entry, initialIcon: fallback, callbacks: callbacks)
             row.translatesAutoresizingMaskIntoConstraints = false
-            row.widthAnchor.constraint(equalToConstant: cardWidth).isActive = true
             stackView.addArrangedSubview(row)
+            if isHorizontal {
+                row.widthAnchor.constraint(equalToConstant: 204).isActive = true
+            } else {
+                row.widthAnchor.constraint(equalTo: stackView.widthAnchor, constant: -20).isActive = true
+            }
 
             let task = Task { @MainActor [weak self, weak row] in
                 guard let self, let row else { return }

@@ -8,10 +8,32 @@ import OrviosCore
 /// and optional drag-to-edge snapping. Listens ONLY to mouse button/drag events (never `mouseMoved`).
 @MainActor
 public final class WindowSnapEventTap {
+    private enum ResizeButton {
+        case left
+        case right
+    }
+
     private enum ActiveGesture {
         case modifierMove(window: AXUIElement, initialPointer: WindowPoint, initialFrame: WindowRect)
-        case modifierResize(window: AXUIElement, anchor: ResizeAnchor, initialPointer: WindowPoint, initialFrame: WindowRect)
-        case watchingWindowDrag(window: AXUIElement, pid: pid_t, bundleID: String?, initialFrame: WindowRect, didMoveWindow: Bool, activeZone: WindowSnapAction?, activeTargetRect: WindowRect?)
+        case modifierResize(
+            window: AXUIElement,
+            button: ResizeButton,
+            anchor: ResizeAnchor,
+            initialPointer: WindowPoint,
+            initialFrame: WindowRect,
+            enhancedUIApp: AXUIElement?
+        )
+        case pendingWindowDrag(startPointer: WindowPoint)
+        case watchingWindowDrag(
+            window: AXUIElement,
+            pid: pid_t,
+            bundleID: String?,
+            initialFrame: WindowRect,
+            didMoveWindow: Bool,
+            stationaryChecks: Int,
+            activeZone: WindowSnapAction?,
+            activeTargetRect: WindowRect?
+        )
     }
 
     public var configuration: WindowSnapConfiguration {
@@ -24,7 +46,7 @@ public final class WindowSnapEventTap {
 
     public var onTapRunningChanged: ((Bool) -> Void)?
     public var onEdgePreviewChanged: ((WindowRect?, Double) -> Void)?
-    public var onEdgeSnapCommitted: ((AXUIElement, pid_t, WindowSnapAction, WindowRect) -> Void)?
+    public var onEdgeSnapCommitted: ((AXUIElement, pid_t, WindowSnapAction, WindowRect, WindowRect) -> Void)?
 
     public private(set) var isRunning: Bool = false {
         didSet {
@@ -39,6 +61,7 @@ public final class WindowSnapEventTap {
     private nonisolated(unsafe) var runLoopSource: CFRunLoopSource?
     private var activeGesture: ActiveGesture?
     private var lastEdgeCheckUptime: Double = 0
+    private var lastResizeUpdateUptime: Double = 0
 
     public init(configuration: WindowSnapConfiguration, windowController: AccessibilityWindowController) {
         self.configuration = configuration
@@ -116,6 +139,10 @@ public final class WindowSnapEventTap {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: tap) {
+                    stop()
+                    return Unmanaged.passUnretained(event)
+                }
             }
             cancelActiveGesture()
             return Unmanaged.passUnretained(event)
@@ -135,8 +162,11 @@ public final class WindowSnapEventTap {
 
         switch type {
         case .leftMouseDown:
+            if case .modifierResize(_, .right, _, _, _, _) = activeGesture {
+                return Unmanaged.passUnretained(event)
+            }
             if configuration.modifierResizeEnabled, isLeftResizeChord(modifiers) {
-                if beginModifierResize(at: location, pointer: pointer) {
+                if beginModifierResize(at: location, pointer: pointer, button: .left) {
                     return nil
                 }
             } else if configuration.modifierMoveEnabled, modifiers == configuration.dragModifierPreset.modifiers {
@@ -144,13 +174,21 @@ public final class WindowSnapEventTap {
                     return nil
                 }
             } else if configuration.dragToEdgeEnabled, modifiers.isEmpty {
-                beginWatchingWindowDrag()
+                cancelActiveGesture()
+                activeGesture = .pendingWindowDrag(startPointer: pointer)
+                lastEdgeCheckUptime = 0
             }
             return Unmanaged.passUnretained(event)
 
         case .rightMouseDown:
+            if case .modifierMove = activeGesture {
+                return Unmanaged.passUnretained(event)
+            }
+            if case .modifierResize(_, .left, _, _, _, _) = activeGesture {
+                return Unmanaged.passUnretained(event)
+            }
             if configuration.modifierResizeEnabled, isRightResizeChord(modifiers) {
-                if beginModifierResize(at: location, pointer: pointer) {
+                if beginModifierResize(at: location, pointer: pointer, button: .right) {
                     return nil
                 }
             }
@@ -167,17 +205,25 @@ public final class WindowSnapEventTap {
                 )
                 return nil
 
-            case .modifierResize(let window, let anchor, let initialPointer, let initialFrame):
-                let dx = pointer.x - initialPointer.x
-                let dy = pointer.y - initialPointer.y
-                let nextFrame = WindowSnapLayoutEngine.resizedFrame(
-                    initialFrame: initialFrame,
+            case .modifierResize(let window, .left, let anchor, let initialPointer, let initialFrame, _):
+                applyModifierResize(
+                    window: window,
                     anchor: anchor,
-                    deltaX: dx,
-                    deltaY: dy
+                    initialPointer: initialPointer,
+                    initialFrame: initialFrame,
+                    pointer: pointer,
+                    force: false
                 )
-                _ = windowController.setFrame(nextFrame, on: window)
                 return nil
+
+            case .modifierResize(_, .right, _, _, _, _):
+                return Unmanaged.passUnretained(event)
+
+            case .pendingWindowDrag(let startPointer):
+                if abs(pointer.x - startPointer.x) > 4 || abs(pointer.y - startPointer.y) > 4 {
+                    resolveWindowForDrag()
+                }
+                return Unmanaged.passUnretained(event)
 
             case .watchingWindowDrag:
                 updateWindowDragEdgeSnap(pointer: pointer)
@@ -188,31 +234,52 @@ public final class WindowSnapEventTap {
             }
 
         case .rightMouseDragged:
-            if case .modifierResize(let window, let anchor, let initialPointer, let initialFrame) = activeGesture {
-                let dx = pointer.x - initialPointer.x
-                let dy = pointer.y - initialPointer.y
-                let nextFrame = WindowSnapLayoutEngine.resizedFrame(
-                    initialFrame: initialFrame,
+            if case .modifierResize(let window, .right, let anchor, let initialPointer, let initialFrame, _) = activeGesture {
+                applyModifierResize(
+                    window: window,
                     anchor: anchor,
-                    deltaX: dx,
-                    deltaY: dy
+                    initialPointer: initialPointer,
+                    initialFrame: initialFrame,
+                    pointer: pointer,
+                    force: false
                 )
-                _ = windowController.setFrame(nextFrame, on: window)
                 return nil
             }
             return Unmanaged.passUnretained(event)
 
         case .leftMouseUp:
             switch activeGesture {
-            case .modifierMove, .modifierResize:
+            case .modifierMove:
                 activeGesture = nil
                 return nil
 
-            case .watchingWindowDrag(let window, let pid, _, _, let didMove, let zone, let targetRect):
+            case .modifierResize(let window, .left, let anchor, let initialPointer, let initialFrame, let enhancedUIApp):
+                applyModifierResize(
+                    window: window,
+                    anchor: anchor,
+                    initialPointer: initialPointer,
+                    initialFrame: initialFrame,
+                    pointer: pointer,
+                    force: true
+                )
+                if let enhancedUIApp {
+                    windowController.restoreEnhancedUI(on: enhancedUIApp)
+                }
+                activeGesture = nil
+                return nil
+
+            case .modifierResize(_, .right, _, _, _, _):
+                return Unmanaged.passUnretained(event)
+
+            case .pendingWindowDrag:
+                activeGesture = nil
+                return Unmanaged.passUnretained(event)
+
+            case .watchingWindowDrag(let window, let pid, _, let initialFrame, let didMove, _, let zone, let targetRect):
                 activeGesture = nil
                 onEdgePreviewChanged?(nil, windowController.primaryScreenHeight())
                 if didMove, let zone, let targetRect {
-                    onEdgeSnapCommitted?(window, pid, zone, targetRect)
+                    onEdgeSnapCommitted?(window, pid, zone, initialFrame, targetRect)
                 }
                 return Unmanaged.passUnretained(event)
 
@@ -221,7 +288,18 @@ public final class WindowSnapEventTap {
             }
 
         case .rightMouseUp:
-            if case .modifierResize = activeGesture {
+            if case .modifierResize(let window, .right, let anchor, let initialPointer, let initialFrame, let enhancedUIApp) = activeGesture {
+                applyModifierResize(
+                    window: window,
+                    anchor: anchor,
+                    initialPointer: initialPointer,
+                    initialFrame: initialFrame,
+                    pointer: pointer,
+                    force: true
+                )
+                if let enhancedUIApp {
+                    windowController.restoreEnhancedUI(on: enhancedUIApp)
+                }
                 activeGesture = nil
                 return nil
             }
@@ -236,49 +314,86 @@ public final class WindowSnapEventTap {
         guard let hit = windowController.windowUnderCursor(at: cgPoint),
               !configuration.isExcluded(bundleIdentifier: hit.bundleID),
               hit.bundleID != Bundle.main.bundleIdentifier,
+              !windowController.isFullScreen(hit.window),
               let currentFrame = windowController.frame(of: hit.window)
         else {
             return false
         }
+        cancelActiveGesture()
         activeGesture = .modifierMove(window: hit.window, initialPointer: pointer, initialFrame: currentFrame)
         return true
     }
 
-    private func beginModifierResize(at cgPoint: CGPoint, pointer: WindowPoint) -> Bool {
+    private func beginModifierResize(at cgPoint: CGPoint, pointer: WindowPoint, button: ResizeButton) -> Bool {
         guard let hit = windowController.windowUnderCursor(at: cgPoint),
               !configuration.isExcluded(bundleIdentifier: hit.bundleID),
               hit.bundleID != Bundle.main.bundleIdentifier,
+              !windowController.isFullScreen(hit.window),
               let currentFrame = windowController.frame(of: hit.window)
         else {
             return false
         }
+        cancelActiveGesture()
         let anchor = WindowSnapLayoutEngine.resizeAnchor(pointer: pointer, windowFrame: currentFrame)
+        let enhancedUIApp = windowController.disableEnhancedUIIfNeeded(for: hit.window)
+        lastResizeUpdateUptime = 0
         activeGesture = .modifierResize(
             window: hit.window,
+            button: button,
             anchor: anchor,
             initialPointer: pointer,
-            initialFrame: currentFrame
+            initialFrame: currentFrame,
+            enhancedUIApp: enhancedUIApp
         )
         return true
     }
 
-    private func beginWatchingWindowDrag() {
+    private func applyModifierResize(
+        window: AXUIElement,
+        anchor: ResizeAnchor,
+        initialPointer: WindowPoint,
+        initialFrame: WindowRect,
+        pointer: WindowPoint,
+        force: Bool
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if !force && (now - lastResizeUpdateUptime) < 0.016 {
+            return
+        }
+        lastResizeUpdateUptime = now
+
+        let dx = pointer.x - initialPointer.x
+        let dy = pointer.y - initialPointer.y
+        let nextFrame = WindowSnapLayoutEngine.resizedFrame(
+            initialFrame: initialFrame,
+            anchor: anchor,
+            deltaX: dx,
+            deltaY: dy
+        )
+        _ = windowController.setFrame(nextFrame, on: window, manageEnhancedUI: false)
+    }
+
+    private func resolveWindowForDrag() {
         guard let frontApp = NSWorkspace.shared.frontmostApplication,
+              !frontApp.isTerminated,
               frontApp.bundleIdentifier != Bundle.main.bundleIdentifier,
               !configuration.isExcluded(bundleIdentifier: frontApp.bundleIdentifier),
               let window = windowController.focusedWindow(for: frontApp.processIdentifier),
+              !windowController.isFullScreen(window),
               let initialFrame = windowController.frame(of: window)
         else {
             activeGesture = nil
             return
         }
 
+        lastEdgeCheckUptime = ProcessInfo.processInfo.systemUptime
         activeGesture = .watchingWindowDrag(
             window: window,
             pid: frontApp.processIdentifier,
             bundleID: frontApp.bundleIdentifier,
             initialFrame: initialFrame,
             didMoveWindow: false,
+            stationaryChecks: 0,
             activeZone: nil,
             activeTargetRect: nil
         )
@@ -289,7 +404,16 @@ public final class WindowSnapEventTap {
         guard now - lastEdgeCheckUptime >= 0.025 else { return }
         lastEdgeCheckUptime = now
 
-        guard case .watchingWindowDrag(let window, let pid, let bundleID, let initialFrame, var didMove, let prevZone, _) = activeGesture else {
+        guard case .watchingWindowDrag(
+            let window,
+            let pid,
+            let bundleID,
+            let initialFrame,
+            var didMove,
+            var stationaryChecks,
+            let prevZone,
+            _
+        ) = activeGesture else {
             return
         }
 
@@ -303,10 +427,33 @@ public final class WindowSnapEventTap {
             let movedY = abs(liveFrame.y - initialFrame.y)
             let resizedW = abs(liveFrame.width - initialFrame.width)
             let resizedH = abs(liveFrame.height - initialFrame.height)
+
+            if resizedW >= 2 || resizedH >= 2 {
+                // User is manually resizing a window border; stop polling for the rest of this drag.
+                activeGesture = nil
+                return
+            }
+
             // Only activate edge snapping if the window's position moved without a manual border resize.
-            if (movedX > 4 || movedY > 4) && resizedW < 2 && resizedH < 2 {
+            if movedX > 4 || movedY > 4 {
                 didMove = true
             } else {
+                stationaryChecks += 1
+                if stationaryChecks >= 3 {
+                    // Window hasn't moved across multiple drag checks (likely text selection or canvas drag).
+                    activeGesture = nil
+                    return
+                }
+                activeGesture = .watchingWindowDrag(
+                    window: window,
+                    pid: pid,
+                    bundleID: bundleID,
+                    initialFrame: initialFrame,
+                    didMoveWindow: false,
+                    stationaryChecks: stationaryChecks,
+                    activeZone: nil,
+                    activeTargetRect: nil
+                )
                 return
             }
         }
@@ -340,6 +487,7 @@ public final class WindowSnapEventTap {
             bundleID: bundleID,
             initialFrame: initialFrame,
             didMoveWindow: didMove,
+            stationaryChecks: stationaryChecks,
             activeZone: zone,
             activeTargetRect: targetRect
         )
@@ -351,15 +499,18 @@ public final class WindowSnapEventTap {
     }
 
     private func cancelActiveGesture() {
-        let hadPreview: Bool
-        if case .watchingWindowDrag(_, _, _, _, _, let zone, _) = activeGesture, zone != nil {
-            hadPreview = true
-        } else {
-            hadPreview = false
-        }
+        let previous = activeGesture
         activeGesture = nil
-        if hadPreview {
+
+        switch previous {
+        case .modifierResize(_, _, _, _, _, let enhancedUIApp):
+            if let enhancedUIApp {
+                windowController.restoreEnhancedUI(on: enhancedUIApp)
+            }
+        case .watchingWindowDrag(_, _, _, _, _, _, let zone, _) where zone != nil:
             onEdgePreviewChanged?(nil, windowController.primaryScreenHeight())
+        default:
+            break
         }
     }
 

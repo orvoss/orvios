@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import CoreGraphics
 import Foundation
 import Observation
 import OrviosCore
@@ -117,7 +118,12 @@ public final class WindowSwitcherUtility: OrviosUtility {
         }
 
         self.eventTap.onTrigger = { [weak self] reverse in
-            self?.openSwitcher(reverse: reverse, confirmOnModifierRelease: true)
+            guard let self else { return }
+            if self.session.isOpen {
+                self.handleKeyCommand(reverse ? .cyclePrevious : .cycleNext)
+            } else {
+                self.openSwitcher(reverse: reverse, confirmOnModifierRelease: true)
+            }
         }
 
         self.eventTap.onKeyCommand = { [weak self] command in
@@ -153,7 +159,6 @@ public final class WindowSwitcherUtility: OrviosUtility {
     public func start() {
         guard !isStarted else { return }
         isStarted = true
-        installWorkspaceObserver()
         refreshScreenRecordingPermission()
         reconcileActiveComponents()
         onStateChange?()
@@ -181,6 +186,12 @@ public final class WindowSwitcherUtility: OrviosUtility {
 
     public func resetAndRequestAccessibilityPermission() {
         permissionManager.resetAndRequestPermission()
+    }
+
+    public func restartTap() {
+        eventTap.stop()
+        reconcileActiveComponents()
+        onStateChange?()
     }
 
     public func refreshScreenRecordingPermission() {
@@ -211,6 +222,10 @@ public final class WindowSwitcherUtility: OrviosUtility {
         guard permissionManager.isTrusted else {
             permissionManager.startPollingIfNeeded()
             return
+        }
+
+        if !isTapRunning {
+            _ = eventTap.start()
         }
 
         // Brief delay lets the menu bar popover dismiss before showing the centered HUD.
@@ -280,6 +295,7 @@ public final class WindowSwitcherUtility: OrviosUtility {
 
         let enumerated = windowEnumerator.enumerateWindows()
         var axMap: [String: AXUIElement] = [:]
+        var framesByItemID: [String: CGRect] = [:]
         var items: [SwitcherWindowItem] = []
         items.reserveCapacity(enumerated.count)
 
@@ -287,6 +303,9 @@ public final class WindowSwitcherUtility: OrviosUtility {
             items.append(entry.item)
             if let ax = entry.axWindow {
                 axMap[entry.item.id] = ax
+            }
+            if let frame = entry.frame {
+                framesByItemID[entry.item.id] = frame
             }
         }
 
@@ -308,13 +327,28 @@ public final class WindowSwitcherUtility: OrviosUtility {
 
         axWindowsByItemID = axMap
 
+        session.open(with: ranked, selectNext: true, reverse: reverse)
+
+        // If the user already released the hold modifier before enumeration finished (quick ⌥Tab tap),
+        // confirm immediately instead of flashing or sticking the HUD open.
+        if confirmOnModifierRelease {
+            let liveFlags = CGEventSource.flagsState(.combinedSessionState)
+            let liveModifiers = WindowSwitcherEventTap.modifiers(from: liveFlags)
+            if WindowSwitcherEngine.areHoldModifiersReleased(
+                currentModifiers: liveModifiers,
+                trigger: configuration.triggerShortcut
+            ) {
+                confirmSelection()
+                return
+            }
+        }
+
         var iconMap: [Int32: NSImage] = [:]
         for item in ranked where iconMap[item.pid] == nil {
             iconMap[item.pid] = windowEnumerator.appIcon(for: item.pid)
         }
         iconsByPID = iconMap
 
-        session.open(with: ranked, selectNext: true, reverse: reverse)
         isSwitcherOpen = session.isOpen
         eventTap.isSwitcherOpen = session.isOpen
         eventTap.confirmOnModifierRelease = confirmOnModifierRelease
@@ -322,22 +356,34 @@ public final class WindowSwitcherUtility: OrviosUtility {
         let canShowThumbnails = configuration.showWindowThumbnails && WindowEnumerator.hasScreenRecordingPermission
         hasScreenRecordingPermission = WindowEnumerator.hasScreenRecordingPermission
 
+        let thumbnailRequests: [WindowEnumerator.ThumbnailRequest]
+        let initialThumbnails: [UInt32: NSImage]
+        if canShowThumbnails {
+            thumbnailRequests = session.items.compactMap { item in
+                guard let wid = item.windowID else { return nil }
+                return WindowEnumerator.ThumbnailRequest(windowID: wid, frame: framesByItemID[item.id])
+            }
+            initialThumbnails = windowEnumerator.cachedThumbnails(for: thumbnailRequests)
+        } else {
+            thumbnailRequests = []
+            initialThumbnails = [:]
+        }
+
         hudController.show(
             items: session.items,
             selectedIndex: session.selectedIndex,
             scope: configuration.filterScope,
             showThumbnails: canShowThumbnails,
-            iconsByPID: iconsByPID
+            iconsByPID: iconsByPID,
+            thumbnailsByWindowID: initialThumbnails
         )
 
-        if canShowThumbnails {
-            let windowIDs = session.items.compactMap { $0.windowID }
-            if !windowIDs.isEmpty {
-                thumbnailTask = Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let captured = await self.windowEnumerator.captureThumbnails(for: windowIDs)
-                    guard !Task.isCancelled, self.session.isOpen else { return }
-                    self.hudController.updateThumbnails(captured)
+        if canShowThumbnails && !thumbnailRequests.isEmpty {
+            thumbnailTask = Task { @MainActor [weak self] in
+                guard let self else { return }
+                await self.windowEnumerator.streamThumbnails(for: thumbnailRequests) { [weak self] windowID, image in
+                    guard let self, self.session.isOpen else { return }
+                    self.hudController.updateThumbnail(image, for: windowID)
                 }
             }
         }
@@ -472,10 +518,13 @@ public final class WindowSwitcherUtility: OrviosUtility {
         guard isStarted else { return }
 
         guard configuration.isEnabled else {
+            removeWorkspaceObserver()
             dismissSwitcher()
             eventTap.stop()
             return
         }
+
+        installWorkspaceObserver()
 
         if !permissionManager.isTrusted {
             dismissSwitcher()
@@ -501,7 +550,7 @@ public final class WindowSwitcherUtility: OrviosUtility {
             let bundleID = app.bundleIdentifier
             let uptime = ProcessInfo.processInfo.systemUptime
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.isStarted, self.configuration.isEnabled else { return }
                 guard bundleID != Bundle.main.bundleIdentifier else { return }
                 if self.permissionManager.isTrusted,
                    let focusedID = self.windowEnumerator.focusedWindowItemID(for: pid) {

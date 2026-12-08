@@ -363,7 +363,7 @@ private struct UpdateBarBannerView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .frame(width: 288, alignment: .leading)
+        .frame(minWidth: 288, maxWidth: .infinity, alignment: .leading)
     }
 
     private var availableContent: some View {

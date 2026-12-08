@@ -113,6 +113,14 @@ final class WindowSwitcherTests: XCTestCase {
         let shiftMatch = WindowSwitcherEngine.matchTrigger(keyCode: 48, modifiers: [.control, .shift], trigger: shiftTrigger)
         XCTAssertTrue(shiftMatch.matched)
         XCTAssertFalse(shiftMatch.reverse)
+
+        // Shift-only trigger falls back to Shift as hold modifier so HUD never sticks open.
+        let shiftOnlyTrigger = GlobalHotkey(keyCode: 48, modifiers: .shift)
+        let shiftOnlyConfig = WindowSwitcherConfiguration(triggerShortcut: shiftOnlyTrigger)
+        XCTAssertEqual(shiftOnlyConfig.holdModifiers, .shift)
+        XCTAssertFalse(WindowSwitcherEngine.areHoldModifiersReleased(currentModifiers: .shift, trigger: shiftOnlyTrigger))
+        XCTAssertTrue(WindowSwitcherEngine.areHoldModifiersReleased(currentModifiers: [], trigger: shiftOnlyTrigger))
+        XCTAssertTrue(WindowSwitcherEngine.areHoldModifiersReleased(currentModifiers: .option, trigger: shiftOnlyTrigger))
     }
 
     // MARK: - MRU Ranking

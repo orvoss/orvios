@@ -68,10 +68,26 @@ public struct QuickNoteStore: Equatable, Sendable {
         try Data(text.utf8).write(to: fileURL, options: .atomic)
     }
 
+    /// Reads the note. Returns `""` when the file does not exist; rethrows all other read errors.
+    public func loadOrThrow() throws -> String {
+        do {
+            let data = try Data(contentsOf: fileURL)
+            return String(decoding: data, as: UTF8.self)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return ""
+        } catch let error as POSIXError where error.code == .ENOENT {
+            return ""
+        } catch let error as NSError
+            where (error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError)
+                || (error.domain == NSPOSIXErrorDomain && error.code == Int(POSIXErrorCode.ENOENT.rawValue))
+        {
+            return ""
+        }
+    }
+
     /// Reads the note. A missing or unreadable file yields an empty string.
     public func load() -> String {
-        guard let data = try? Data(contentsOf: fileURL) else { return "" }
-        return String(decoding: data, as: UTF8.self)
+        (try? loadOrThrow()) ?? ""
     }
 }
 
@@ -87,9 +103,31 @@ public struct QuickNoteStats: Equatable, Sendable {
     public let preview: String
 
     public init(text: String, previewLines: Int = 3, previewCharacters: Int = 200) {
-        self.characterCount = text.count
-        self.wordCount = text.split(whereSeparator: { $0.isWhitespace }).count
-        self.lineCount = Self.countLines(in: text)
+        var characters = 0
+        var words = 0
+        var inWord = false
+        var newlines = 0
+        var lastWasNewline = false
+
+        for character in text {
+            characters += 1
+            if character.isWhitespace {
+                inWord = false
+            } else if !inWord {
+                words += 1
+                inWord = true
+            }
+            if character.isNewline {
+                newlines += 1
+                lastWasNewline = true
+            } else {
+                lastWasNewline = false
+            }
+        }
+
+        self.characterCount = characters
+        self.wordCount = words
+        self.lineCount = characters == 0 ? 0 : (lastWasNewline ? newlines : newlines + 1)
         self.preview = Self.makePreview(of: text, maxLines: previewLines, maxCharacters: previewCharacters)
     }
 
@@ -108,23 +146,83 @@ public struct QuickNoteStats: Equatable, Sendable {
     /// Number of lines; a trailing newline does not start a new line, and empty text has none.
     public static func countLines(in text: String) -> Int {
         guard !text.isEmpty else { return 0 }
-        let parts = text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }).count
-        return text.last?.isNewline == true ? parts - 1 : parts
+        var newlines = 0
+        var lastWasNewline = false
+        for character in text {
+            if character.isNewline {
+                newlines += 1
+                lastWasNewline = true
+            } else {
+                lastWasNewline = false
+            }
+        }
+        return lastWasNewline ? newlines : newlines + 1
     }
 
     /// First `maxLines` non-blank lines (trimmed), joined by newlines and cut to `maxCharacters` with an ellipsis.
     public static func makePreview(of text: String, maxLines: Int = 3, maxCharacters: Int = 200) -> String {
-        guard maxLines > 0, maxCharacters > 0 else { return "" }
-        var lines: [String] = []
-        for line in text.split(omittingEmptySubsequences: true, whereSeparator: { $0.isNewline }) {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty { continue }
-            lines.append(trimmed)
-            if lines.count == maxLines { break }
+        guard maxLines > 0, maxCharacters > 0, !text.isEmpty else { return "" }
+
+        var result = ""
+        result.reserveCapacity(Swift.min(maxCharacters, 256))
+        var resultCount = 0
+        var collectedLines = 0
+        var truncated = false
+
+        var index = text.startIndex
+        let end = text.endIndex
+
+        while index < end && collectedLines < maxLines && !truncated {
+            let lineStart = index
+            while index < end && !text[index].isNewline {
+                text.formIndex(after: &index)
+            }
+            let lineEnd = index
+            if index < end {
+                text.formIndex(after: &index)
+            }
+
+            var trimStart = lineStart
+            while trimStart < lineEnd && text[trimStart].isWhitespace {
+                text.formIndex(after: &trimStart)
+            }
+            var trimEnd = lineEnd
+            while trimEnd > trimStart {
+                let prev = text.index(before: trimEnd)
+                if text[prev].isWhitespace {
+                    trimEnd = prev
+                } else {
+                    break
+                }
+            }
+
+            guard trimStart < trimEnd else { continue }
+
+            if collectedLines > 0 {
+                if resultCount == maxCharacters {
+                    truncated = true
+                    break
+                }
+                result.append("\n")
+                resultCount += 1
+            }
+
+            var cursor = trimStart
+            while cursor < trimEnd {
+                if resultCount == maxCharacters {
+                    truncated = true
+                    break
+                }
+                result.append(text[cursor])
+                resultCount += 1
+                text.formIndex(after: &cursor)
+            }
+
+            collectedLines += 1
         }
-        let joined = lines.joined(separator: "\n")
-        guard joined.count > maxCharacters else { return joined }
-        return String(joined.prefix(maxCharacters)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+
+        guard truncated else { return result }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 }
 

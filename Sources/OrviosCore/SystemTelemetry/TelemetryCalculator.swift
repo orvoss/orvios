@@ -80,8 +80,10 @@ public enum TelemetryCalculator {
     // MARK: - Network Delta & Wraparound
 
     /// Determines whether a BSD interface name should be included in throughput sampling.
-    /// Includes physical and tunnel interfaces (`en*`, `utun*`, `pdp_ip*`, `ppp*`, `ipsec*`)
-    /// while excluding loopback (`lo*`) and internal peer-to-peer/virtual interfaces (`awdl*`, `llw*`, `anpi*`).
+    /// Includes physical interfaces (`en*`, `pdp_ip*`) while excluding loopback (`lo*`),
+    /// VPN/tunnel interfaces (`utun*`, `ppp*`, `ipsec*`, whose bytes also traverse physical
+    /// interfaces and would otherwise be double-counted), and internal virtual interfaces
+    /// (`awdl*`, `llw*`, `anpi*`, `ap*`, `gif*`, `stf*`).
     public static func isTrackedNetworkInterface(_ name: String) -> Bool {
         guard !name.isEmpty else { return false }
         if name.hasPrefix("lo")
@@ -90,14 +92,14 @@ public enum TelemetryCalculator {
             || name.hasPrefix("anpi")
             || name.hasPrefix("ap")
             || name.hasPrefix("gif")
-            || name.hasPrefix("stf") {
+            || name.hasPrefix("stf")
+            || name.hasPrefix("utun")
+            || name.hasPrefix("ppp")
+            || name.hasPrefix("ipsec") {
             return false
         }
         return name.hasPrefix("en")
-            || name.hasPrefix("utun")
             || name.hasPrefix("pdp_ip")
-            || name.hasPrefix("ppp")
-            || name.hasPrefix("ipsec")
     }
 
     /// Computes byte counter delta with 32-bit `if_data` wraparound support and counter-reset protection.

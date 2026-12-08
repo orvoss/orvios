@@ -63,7 +63,7 @@ public struct BatteryLimitStateMachine: Sendable {
     public private(set) var phase: BatteryLimitPhase = .disabled
     public private(set) var isHardwareInhibited: Bool = false
     public private(set) var isTopUpActive: Bool = false
-    private var lastAppliedLimitPercent: Int?
+    public private(set) var lastAppliedLimitPercent: Int?
 
     public init() {}
 
@@ -100,9 +100,11 @@ public struct BatteryLimitStateMachine: Sendable {
             return .noChange
         }
 
-        // Auto-clear one-shot Top Up when unplugged or once 100% is reached.
+        let limit = BatteryLimitConfiguration.clampLimit(configuration.limitPercent)
+
+        // Auto-clear one-shot Top Up when unplugged, once 100% is reached, or if limit is unrestricted.
         if isTopUpActive {
-            if !snapshot.isPluggedIn || snapshot.levelPercent >= 100 {
+            if !snapshot.isPluggedIn || snapshot.levelPercent >= 100 || limit >= 100 {
                 isTopUpActive = false
             } else {
                 phase = .topUpOverride
@@ -114,8 +116,6 @@ public struct BatteryLimitStateMachine: Sendable {
                 return .noChange
             }
         }
-
-        let limit = BatteryLimitConfiguration.clampLimit(configuration.limitPercent)
 
         // A 100% limit means unrestricted charging.
         if limit >= 100 {
@@ -164,9 +164,9 @@ public struct BatteryLimitStateMachine: Sendable {
 
         if shouldInhibit {
             phase = snapshot.isPluggedIn ? .holdingAtLimit : .onBattery
-            if !isHardwareInhibited || lastAppliedLimitPercent != limit {
+            lastAppliedLimitPercent = limit
+            if !isHardwareInhibited {
                 isHardwareInhibited = true
-                lastAppliedLimitPercent = limit
                 return .inhibitCharging(limitPercent: limit)
             }
             return .noChange

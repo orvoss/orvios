@@ -62,8 +62,34 @@ private final class QuickNotePillView: NSView {
     override var wantsUpdateLayer: Bool { true }
 
     override func updateLayer() {
-        layer?.cornerRadius = bounds.height / 2
-        layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.cornerRadius = bounds.height / 2
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+        }
+    }
+}
+
+/// Serializes disk writes off the main actor while allowing synchronous flushes on shutdown.
+private final class QuickNoteSaveCoordinator: Sendable {
+    private let queue = DispatchQueue(label: "orvios.quickNote.save", qos: .utility)
+
+    func saveAsync(_ text: String, to store: QuickNoteStore) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    try store.save(text)
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func saveSync(_ text: String, to store: QuickNoteStore) throws {
+        try queue.sync {
+            try store.save(text)
+        }
     }
 }
 
@@ -100,30 +126,43 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
     var onVisibilityChange: ((Bool) -> Void)?
     /// Final (debounced) panel frame after the user moved or resized the note.
     var onGeometryChange: ((QuickNoteRect) -> Void)?
+    /// Invoked when the user adjusts font size via keyboard zoom shortcuts (`⌘+` / `⌘-` / `⌘0`).
+    var onFontSizeChange: ((Double) -> Void)?
 
     private(set) var configuration: QuickNoteConfiguration
     private var store: QuickNoteStore
+    private let saveCoordinator = QuickNoteSaveCoordinator()
 
     private var panel: QuickNotePanel?
     private var textView: QuickNoteTextView?
     private var scrollView: NSScrollView?
     private var statusLabel: NSTextField?
+    private var pinButton: NSButton?
 
     private var lastSavedText: String?
     private var currentStats: QuickNoteStats = .empty
     private var saveFailed = false
+    private var loadFailed = false
+    private var isPinnedForSession = false
     private var transientStatus: String?
 
     private var autosaveTask: Task<Void, Never>?
     private var geometryTask: Task<Void, Never>?
     private var transientStatusTask: Task<Void, Never>?
+    private var settleTask: Task<Void, Never>?
     private var resignObserver: NSObjectProtocol?
 
     private var previousApp: NSRunningApplication?
     private var isHiding = false
     private var isApplyingFrame = false
     private var presentedAt: TimeInterval = 0
+    private var presentationGeneration: UInt64 = 0
+    private var saveGeneration: UInt64 = 0
     private var lastReportedFrame: QuickNoteRect?
+
+    private var shouldDismissOnBlur: Bool {
+        configuration.dismissOnBlur && !isPinnedForSession
+    }
 
     init(configuration: QuickNoteConfiguration, store: QuickNoteStore) {
         self.configuration = configuration
@@ -155,25 +194,40 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
     /// is loaded, while a missing one is created from the current text.
     func switchStore(to newStore: QuickNoteStore) {
         guard newStore != store else { return }
-        flushSave()
+        if !loadFailed {
+            flushSave()
+        }
         let text = currentText()
+        let previousLoadFailed = loadFailed
         store = newStore
+        loadFailed = false
+        saveGeneration &+= 1
 
         if newStore.fileExists {
             if textView != nil {
-                setText(newStore.load())
+                do {
+                    let loaded = try newStore.loadOrThrow()
+                    setText(loaded)
+                    onTextSaved?(currentStats, newStore.modificationDate() ?? Date())
+                } catch {
+                    loadFailed = true
+                    saveFailed = true
+                    onSaveFailed?(error.localizedDescription)
+                }
             }
-        } else if !text.isEmpty {
+        } else if !previousLoadFailed, !text.isEmpty {
             do {
-                try newStore.save(text)
+                try saveCoordinator.saveSync(text, to: newStore)
                 lastSavedText = text
                 saveFailed = false
+                onTextSaved?(QuickNoteStats(text: text), Date())
             } catch {
                 saveFailed = true
                 onSaveFailed?(error.localizedDescription)
             }
         } else {
             lastSavedText = text
+            saveFailed = false
         }
         renderStatus()
     }
@@ -187,15 +241,16 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
     }
 
     func show() {
+        // Get any open menu bar popover out of the way before we take focus.
+        NotificationCenter.default.post(name: .orviosRequestDismissPopover, object: nil)
+
         let panel = ensurePanel()
         if panel.isVisible {
             focus()
             return
         }
 
-        // Get any open menu bar popover out of the way before we take focus.
-        NotificationCenter.default.post(name: .orviosRequestDismissPopover, object: nil)
-
+        cancelSettlePresentation()
         previousApp = nil
         capturePreviousApp()
         syncFromDiskIfClean()
@@ -208,10 +263,13 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
 
     func dismiss(_ reason: DismissReason) {
         guard let panel, panel.isVisible, !isHiding else { return }
+        cancelSettlePresentation()
         isHiding = true
         flushSave()
         reportGeometryNow()
         panel.orderOut(nil)
+        isPinnedForSession = false
+        updatePinButton()
         isHiding = false
         onVisibilityChange?(false)
 
@@ -227,6 +285,7 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         autosaveTask?.cancel()
         autosaveTask = nil
 
+        guard !loadFailed else { return false }
         guard let textView else { return true }
         let text = textView.string
         guard text != lastSavedText else { return true }
@@ -234,11 +293,13 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         // Don't create an empty file just because the panel was opened and closed.
         if text.isEmpty && !store.fileExists {
             lastSavedText = text
+            renderStatus()
             return true
         }
 
+        saveGeneration &+= 1
         do {
-            try store.save(text)
+            try saveCoordinator.saveSync(text, to: store)
             lastSavedText = text
             saveFailed = false
             currentStats = QuickNoteStats(text: text)
@@ -269,16 +330,30 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         let newSize = NSSize(width: CGFloat(width), height: CGFloat(height))
         frame.origin.y += frame.height - newSize.height
         frame.size = newSize
+
+        var target = Self.quickRect(frame)
+        let screens = NSScreen.screens
+        if !screens.isEmpty {
+            let center = QuickNotePoint(x: target.midX, y: target.midY)
+            let screenFrames = screens.map { Self.quickRect($0.frame) }
+            let index = QuickNoteFrameGeometry.screenIndex(for: center, in: screenFrames) ?? 0
+            let bounds = Self.quickRect(screens[index].visibleFrame)
+            target = QuickNoteFrameGeometry.clamp(target, into: bounds)
+        }
+
         isApplyingFrame = true
-        panel.setFrame(frame, display: true)
+        panel.setFrame(Self.nsRect(target), display: true)
         isApplyingFrame = false
+        lastReportedFrame = target
         updateTextViewMinHeight()
     }
 
     /// Saves, hides, and releases the panel and its observers.
     func tearDown() {
+        cancelSettlePresentation()
         dismiss(.shutdown)
         flushSave()
+        saveGeneration &+= 1
         geometryTask?.cancel()
         geometryTask = nil
         transientStatusTask?.cancel()
@@ -289,12 +364,18 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         }
         panel?.delegate = nil
         panel?.onRequestClose = nil
+        panel?.onZoomIn = nil
+        panel?.onZoomOut = nil
+        panel?.onZoomReset = nil
         panel?.contentView = nil
         panel = nil
         textView = nil
         scrollView = nil
         statusLabel = nil
+        pinButton = nil
         lastSavedText = nil
+        isPinnedForSession = false
+        loadFailed = false
     }
 
     // MARK: Presentation
@@ -302,6 +383,7 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
     /// Brings an already visible panel back to the front and into keyboard focus.
     private func focus() {
         guard let panel else { return }
+        cancelSettlePresentation()
         if previousApp == nil {
             capturePreviousApp()
         }
@@ -323,18 +405,39 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         ProcessInfo.processInfo.systemUptime - presentedAt < Self.presentationGrace
     }
 
+    private func cancelSettlePresentation() {
+        presentationGeneration &+= 1
+        settleTask?.cancel()
+        settleTask = nil
+    }
+
     /// Re-checks focus once the activation race has settled; retries activation before giving up.
     private func settlePresentation(attempt: Int) {
-        Task { [weak self] in
+        settleTask?.cancel()
+        let generation = presentationGeneration
+        settleTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(Int(Self.presentationGrace * 1000) + 30))
-            guard let self, let panel = self.panel, panel.isVisible, !self.isHiding else { return }
-            if panel.isKeyWindow { return }
+            guard !Task.isCancelled,
+                  let self,
+                  self.presentationGeneration == generation,
+                  let panel = self.panel,
+                  panel.isVisible,
+                  !self.isHiding
+            else { return }
+
+            if panel.isKeyWindow {
+                self.settleTask = nil
+                return
+            }
 
             if attempt < 2 {
                 self.activateAndFocus(panel)
                 self.settlePresentation(attempt: attempt + 1)
-            } else if self.configuration.dismissOnBlur {
+            } else if self.shouldDismissOnBlur {
+                self.settleTask = nil
                 self.dismiss(.focusLost)
+            } else {
+                self.settleTask = nil
             }
         }
     }
@@ -347,7 +450,7 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
     }
 
     private func handleFocusLoss() {
-        guard configuration.dismissOnBlur, !isHiding, !isWithinPresentationGrace,
+        guard shouldDismissOnBlur, !isHiding, !isWithinPresentationGrace,
               let panel, panel.isVisible
         else { return }
         dismiss(.focusLost)
@@ -398,15 +501,55 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
     /// Picks up edits made to the note file outside orvios, unless there are unsaved changes here.
     private func syncFromDiskIfClean() {
         guard let textView else { return }
-        guard store.fileExists else {
-            // The file was removed; rewrite it on the next save.
-            lastSavedText = nil
+        let canSync = (textView.string == lastSavedText) || (loadFailed && textView.string.isEmpty)
+        guard canSync else { return }
+
+        if !store.fileExists {
+            // Confirm whether the file is truly missing vs unreadable (e.g. parent permission error).
+            do {
+                _ = try store.loadOrThrow()
+                let wasFailed = loadFailed
+                loadFailed = false
+                if !textView.string.isEmpty {
+                    // The file was removed; rewrite it on the next save without clearing the editor.
+                    lastSavedText = nil
+                } else {
+                    lastSavedText = ""
+                }
+                if wasFailed {
+                    saveFailed = false
+                    onTextSaved?(currentStats, Date())
+                }
+                renderStatus()
+            } catch {
+                loadFailed = true
+                saveFailed = true
+                renderStatus()
+                onSaveFailed?(error.localizedDescription)
+            }
             return
         }
-        guard textView.string == lastSavedText else { return }
-        let onDisk = store.load()
-        if onDisk != textView.string {
-            setText(onDisk)
+
+        do {
+            let onDisk = try store.loadOrThrow()
+            let wasFailed = loadFailed
+            loadFailed = false
+            if onDisk != textView.string {
+                setText(onDisk)
+            } else if wasFailed {
+                lastSavedText = onDisk
+                saveFailed = false
+                renderStatus()
+            }
+            if wasFailed {
+                onTextSaved?(currentStats, store.modificationDate() ?? Date())
+            }
+        } catch {
+            // Preserve editor text and lastSavedText; block autosave until the read issue is resolved.
+            loadFailed = true
+            saveFailed = true
+            renderStatus()
+            onSaveFailed?(error.localizedDescription)
         }
     }
 
@@ -417,6 +560,7 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
         textView.needsDisplay = true
         lastSavedText = text
+        loadFailed = false
         saveFailed = false
         currentStats = QuickNoteStats(text: text)
         renderStatus()
@@ -430,11 +574,43 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
     }
 
     private func scheduleAutosave() {
+        guard !loadFailed else { return }
         autosaveTask?.cancel()
         autosaveTask = Task { [weak self] in
             try? await Task.sleep(for: Self.autosaveDelay)
-            guard !Task.isCancelled else { return }
-            self?.flushSave()
+            guard !Task.isCancelled, let self else { return }
+            await self.performAsyncAutosave()
+        }
+    }
+
+    private func performAsyncAutosave() async {
+        guard !loadFailed, let textView else { return }
+        let text = textView.string
+        guard text != lastSavedText else { return }
+
+        let targetStore = store
+        if text.isEmpty && !targetStore.fileExists {
+            lastSavedText = text
+            renderStatus()
+            return
+        }
+
+        saveGeneration &+= 1
+        let generation = saveGeneration
+
+        do {
+            try await saveCoordinator.saveAsync(text, to: targetStore)
+            guard self.store == targetStore, self.saveGeneration == generation else { return }
+            lastSavedText = text
+            saveFailed = false
+            let stats = (self.textView?.string == text) ? currentStats : QuickNoteStats(text: text)
+            renderStatus()
+            onTextSaved?(stats, Date())
+        } catch {
+            guard self.store == targetStore, self.saveGeneration == generation else { return }
+            saveFailed = true
+            renderStatus()
+            onSaveFailed?(error.localizedDescription)
         }
     }
 
@@ -497,6 +673,12 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         dismiss(.userRequest)
     }
 
+    @objc private func pinTapped(_ sender: Any?) {
+        isPinnedForSession.toggle()
+        updatePinButton()
+        flashStatus(isPinnedForSession ? "Pinned" : "Unpinned")
+    }
+
     @objc private func copyTapped(_ sender: Any?) {
         if copyNoteToPasteboard() {
             flashStatus("Copied")
@@ -512,16 +694,47 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         if textView.shouldChangeText(in: fullRange, replacementString: "") {
             textView.textStorage?.replaceCharacters(in: fullRange, with: "")
             textView.didChangeText()
+            flashStatus("Cleared · ⌘Z to undo", duration: .milliseconds(2000))
         }
         textView.window?.makeFirstResponder(textView)
     }
 
-    private func flashStatus(_ message: String) {
+    private func adjustFontSize(delta: Double) {
+        setFontSize(configuration.fontSize + delta)
+    }
+
+    private func resetFontSize() {
+        setFontSize(QuickNoteConfiguration.defaultFontSize)
+    }
+
+    private func setFontSize(_ targetSize: Double) {
+        let clamped = QuickNoteConfiguration.clampFontSize(targetSize)
+        if clamped != configuration.fontSize {
+            configuration.fontSize = clamped
+            applyFont()
+            onFontSizeChange?(clamped)
+        }
+        flashStatus("\(Int(clamped.rounded())) pt")
+    }
+
+    private func updatePinButton() {
+        guard let pinButton else { return }
+        let symbolName = isPinnedForSession ? "pin.fill" : "pin"
+        let tooltip = isPinnedForSession
+            ? "Pinned — click to resume auto-hide"
+            : "Pin note open (ignore focus loss)"
+        pinButton.image = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip) ?? NSImage()
+        pinButton.contentTintColor = isPinnedForSession ? .controlAccentColor : .secondaryLabelColor
+        pinButton.toolTip = tooltip
+        pinButton.setAccessibilityLabel(tooltip)
+    }
+
+    private func flashStatus(_ message: String, duration: Duration = .milliseconds(1200)) {
         transientStatus = message
         renderStatus()
         transientStatusTask?.cancel()
         transientStatusTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1200))
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
             self?.transientStatus = nil
             self?.renderStatus()
@@ -533,7 +746,7 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
     private func renderStatus() {
         guard let statusLabel else { return }
         let kind: StatusKind
-        if saveFailed {
+        if loadFailed || saveFailed {
             kind = .failed
         } else if let textView, textView.string != lastSavedText {
             kind = .saving
@@ -545,7 +758,7 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         switch kind {
         case .saved: prefix = "Saved"
         case .saving: prefix = "Saving…"
-        case .failed: prefix = "Save failed"
+        case .failed: prefix = loadFailed ? "Read failed" : "Save failed"
         }
 
         statusLabel.stringValue = "\(transientStatus ?? prefix) · \(currentStats.wordCountLabel)"
@@ -563,6 +776,15 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         newPanel.onRequestClose = { [weak self] in
             self?.handleEscape()
         }
+        newPanel.onZoomIn = { [weak self] in
+            self?.adjustFontSize(delta: 1)
+        }
+        newPanel.onZoomOut = { [weak self] in
+            self?.adjustFontSize(delta: -1)
+        }
+        newPanel.onZoomReset = { [weak self] in
+            self?.resetFontSize()
+        }
         newPanel.contentMinSize = NSSize(
             width: QuickNoteConfiguration.minPanelWidth,
             height: QuickNoteConfiguration.minPanelHeight
@@ -576,7 +798,15 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
 
         newPanel.contentView?.layoutSubtreeIfNeeded()
         updateTextViewMinHeight()
-        setText(store.load())
+        do {
+            let loaded = try store.loadOrThrow()
+            setText(loaded)
+        } catch {
+            loadFailed = true
+            saveFailed = true
+            renderStatus()
+            onSaveFailed?(error.localizedDescription)
+        }
 
         resignObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification,
@@ -668,13 +898,21 @@ final class QuickNoteWindowController: NSObject, NSWindowDelegate, NSTextViewDel
         pill.setContentHuggingPriority(.required, for: .horizontal)
         pill.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
+        let pin = makeIconButton(
+            symbolName: "pin",
+            tooltip: "Pin note open (ignore focus loss)",
+            action: #selector(pinTapped(_:))
+        )
+        self.pinButton = pin
+        updatePinButton()
+
         let copy = makeIconButton(symbolName: "doc.on.doc", tooltip: "Copy note", action: #selector(copyTapped(_:)))
         let clear = makeIconButton(symbolName: "trash", tooltip: "Clear note", action: #selector(clearTapped(_:)))
         let close = makeIconButton(symbolName: "xmark", tooltip: "Close and save", action: #selector(closeTapped(_:)))
         close.keyEquivalent = "w"
         close.keyEquivalentModifierMask = .command
 
-        let stack = NSStackView(views: [icon, title, pill, copy, clear, close])
+        let stack = NSStackView(views: [icon, title, pill, pin, copy, clear, close])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.distribution = .fill

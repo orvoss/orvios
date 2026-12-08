@@ -1,3 +1,4 @@
+import AppKit
 import OrviosCore
 import SwiftUI
 
@@ -44,6 +45,12 @@ public struct FotMobPopoverView: View {
             }
             .padding(14)
             .frame(width: 308)
+        }
+        .onAppear {
+            utility.setPopoverVisible(true)
+        }
+        .onDisappear {
+            utility.setPopoverVisible(false)
         }
     }
 
@@ -562,31 +569,112 @@ public struct FotMobPopoverView: View {
     }
 }
 
-/// Reusable async team crest image with a clean soccerball placeholder.
+/// Shared in-memory crest image cache and deduplicated network loader.
+@MainActor
+private final class FotMobCrestImageLoader {
+    static let shared = FotMobCrestImageLoader()
+
+    private let cache: NSCache<NSURL, NSImage> = {
+        let cache = NSCache<NSURL, NSImage>()
+        cache.countLimit = 128
+        return cache
+    }()
+    private var inFlightTasks: [URL: Task<Data?, Never>] = [:]
+
+    func cachedImage(for url: URL) -> NSImage? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    func loadImage(for url: URL) async -> NSImage? {
+        if let cached = cache.object(forKey: url as NSURL) {
+            return cached
+        }
+
+        let task: Task<Data?, Never>
+        if let existing = inFlightTasks[url] {
+            task = existing
+        } else {
+            let newTask = Task.detached(priority: .utility) { () -> Data? in
+                var request = URLRequest(
+                    url: url,
+                    cachePolicy: .returnCacheDataElseLoad,
+                    timeoutInterval: 10
+                )
+                request.httpMethod = "GET"
+                guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+                    return nil
+                }
+                if let http = response as? HTTPURLResponse,
+                   !(200...299).contains(http.statusCode) {
+                    return nil
+                }
+                return data
+            }
+            inFlightTasks[url] = newTask
+            task = newTask
+        }
+
+        let data = await task.value
+        if inFlightTasks[url] == task {
+            inFlightTasks[url] = nil
+        }
+
+        if let cached = cache.object(forKey: url as NSURL) {
+            return cached
+        }
+        guard let data, let image = NSImage(data: data) else {
+            return nil
+        }
+        cache.setObject(image, forKey: url as NSURL)
+        return image
+    }
+}
+
+/// Reusable cached team crest image with a clean soccerball placeholder.
 struct FotMobCrestImage: View {
     let url: URL?
     let size: CGFloat
     let fallbackTint: Color
 
+    @State private var loadedImage: NSImage?
+    @State private var loadedURL: URL?
+
     var body: some View {
+        let displayImage: NSImage? = {
+            guard let url else { return nil }
+            if let cached = FotMobCrestImageLoader.shared.cachedImage(for: url) {
+                return cached
+            }
+            return loadedURL == url ? loadedImage : nil
+        }()
+
         Group {
-            if let url {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .interpolation(.high)
-                            .scaledToFit()
-                    default:
-                        fallbackIcon
-                    }
-                }
+            if let displayImage {
+                Image(nsImage: displayImage)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFit()
             } else {
                 fallbackIcon
             }
         }
         .frame(width: size, height: size)
+        .task(id: url) {
+            guard let url else {
+                loadedImage = nil
+                loadedURL = nil
+                return
+            }
+            if let cached = FotMobCrestImageLoader.shared.cachedImage(for: url) {
+                loadedImage = cached
+                loadedURL = url
+                return
+            }
+            let fetched = await FotMobCrestImageLoader.shared.loadImage(for: url)
+            guard !Task.isCancelled else { return }
+            loadedImage = fetched
+            loadedURL = url
+        }
     }
 
     private var fallbackIcon: some View {

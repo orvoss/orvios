@@ -11,13 +11,29 @@ public final class StatusBarController: NSObject {
     private let onOpenSettings: (_ utilityID: String?) -> Void
     private let onQuit: () -> Void
 
+    private struct RenderedButtonState: Equatable {
+        enum BadgeKind: Equatable {
+            case none
+            case orange
+            case accent
+        }
+
+        let symbolName: String
+        let title: String?
+        let alphaValue: CGFloat
+        let badge: BadgeKind
+        let toolTip: String
+    }
+
     private let statusItem: NSStatusItem
     private var statusBadgeView: NSView?
+    private var lastMainButtonState: RenderedButtonState?
     private var panel: UtilityBarPanel?
     private var hostingView: NSHostingView<UtilityBarView>?
 
     private var pinnedStatusItems: [String: NSStatusItem] = [:]
     private var pinnedBadgeViews: [String: NSView] = [:]
+    private var lastPinnedButtonStates: [String: RenderedButtonState] = [:]
     private var pinnedPopoverPanel: UtilityBarPanel?
     private var pinnedPopoverHostingView: NSHostingView<PinnedUtilityPopoverView>?
     private var activePinnedUtilityID: String?
@@ -86,6 +102,8 @@ public final class StatusBarController: NSObject {
         }
         pinnedStatusItems.removeAll()
         pinnedBadgeViews.removeAll()
+        lastPinnedButtonStates.removeAll()
+        lastMainButtonState = nil
         if let dismissNotificationObserver {
             NotificationCenter.default.removeObserver(dismissNotificationObserver)
             self.dismissNotificationObserver = nil
@@ -108,32 +126,59 @@ public final class StatusBarController: NSObject {
             ? preferences.menuBarIcon.activeSymbolName
             : preferences.menuBarIcon.symbolName
 
-        let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "orvios")?
-            .withSymbolConfiguration(config) {
-            image.isTemplate = true
-            button.image = image
-        }
-
         // Dim subtly when all utilities are turned off and nothing needs attention.
         let allDisabled = !registry.needsAttention && registry.activeUtilitiesCount == 0
-        button.alphaValue = (allDisabled && !isPanelVisible) ? 0.55 : 1.0
+        let alphaValue: CGFloat = (allDisabled && !isPanelVisible) ? 0.55 : 1.0
 
         // Render a subtle indicator dot without breaking SF Symbol template tinting.
-        let badgeColor: NSColor?
+        let badgeKind: RenderedButtonState.BadgeKind
         if registry.needsAttention {
-            badgeColor = .systemOrange
+            badgeKind = .orange
         } else if updateManager.hasUpdate && !updateManager.isBusy {
-            badgeColor = .controlAccentColor
+            badgeKind = .accent
         } else {
-            badgeColor = nil
+            badgeKind = .none
         }
-        updateStatusBadge(on: button, color: badgeColor)
 
+        let toolTip: String
         if updateManager.hasUpdate, let shortSha = updateManager.latestRelease?.shortSha {
-            button.toolTip = "\(registry.statusSummary) • Update available (\(shortSha))"
+            toolTip = "\(registry.statusSummary) • Update available (\(shortSha))"
         } else {
-            button.toolTip = registry.statusSummary
+            toolTip = registry.statusSummary
+        }
+
+        let desiredState = RenderedButtonState(
+            symbolName: symbolName,
+            title: nil,
+            alphaValue: alphaValue,
+            badge: badgeKind,
+            toolTip: toolTip
+        )
+
+        if desiredState != lastMainButtonState {
+            if desiredState.symbolName != lastMainButtonState?.symbolName {
+                let config = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
+                if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "orvios")?
+                    .withSymbolConfiguration(config) {
+                    image.isTemplate = true
+                    button.image = image
+                }
+            }
+            if desiredState.alphaValue != lastMainButtonState?.alphaValue {
+                button.alphaValue = alphaValue
+            }
+            if desiredState.badge != lastMainButtonState?.badge {
+                let badgeColor: NSColor? = switch badgeKind {
+                case .none: nil
+                case .orange: .systemOrange
+                case .accent: .controlAccentColor
+                }
+                updateStatusBadge(on: button, color: badgeColor)
+            }
+            if desiredState.toolTip != lastMainButtonState?.toolTip {
+                button.toolTip = toolTip
+            }
+            lastMainButtonState = desiredState
         }
 
         syncPinnedStatusItems()
@@ -185,6 +230,7 @@ public final class StatusBarController: NSObject {
                 NSStatusBar.system.removeStatusItem(item)
             }
             pinnedBadgeViews.removeValue(forKey: existingID)?.removeFromSuperview()
+            lastPinnedButtonStates.removeValue(forKey: existingID)
             if activePinnedUtilityID == existingID {
                 dismissPinnedPopoverOnly()
                 if !isPanelVisible {
@@ -216,45 +262,73 @@ public final class StatusBarController: NSObject {
     private func updatePinnedButton(for utility: any OrviosUtility, item: NSStatusItem) {
         guard let button = item.button else { return }
 
-        let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
-        if let image = NSImage(
-            systemSymbolName: utility.menuBarSymbolName,
-            accessibilityDescription: utility.descriptor.name
-        )?.withSymbolConfiguration(config) {
-            image.isTemplate = true
-            button.image = image
-        }
-
-        if let title = utility.menuBarTitle, !title.isEmpty {
-            button.imagePosition = .imageLeading
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            button.attributedTitle = NSAttributedString(
-                string: " \(title)",
-                attributes: [.font: font]
-            )
-        } else {
-            button.attributedTitle = NSAttributedString(string: "")
-            button.title = ""
-            button.imagePosition = .imageOnly
-        }
-
+        let symbolName = utility.menuBarSymbolName
+        let normalizedTitle = utility.menuBarTitle.flatMap { $0.isEmpty ? nil : $0 }
         let isSelected = activePinnedUtilityID == utility.id && isPinnedPopoverVisible
         let isDimmed = !utility.isEnabled && !utility.healthState.needsAttention && !isSelected
-        button.alphaValue = isDimmed ? 0.55 : 1.0
+        let alphaValue: CGFloat = isDimmed ? 0.55 : 1.0
+        let badge: RenderedButtonState.BadgeKind = utility.healthState.needsAttention ? .orange : .none
+        let toolTip = "\(utility.descriptor.name) — \(utility.healthState.statusLabel)"
 
-        if utility.healthState.needsAttention {
-            let dot = pinnedBadgeViews[utility.id] ?? {
-                let created = makeBadgeDot(on: button)
-                pinnedBadgeViews[utility.id] = created
-                return created
-            }()
-            dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-            dot.isHidden = false
-        } else {
-            pinnedBadgeViews[utility.id]?.isHidden = true
+        let desiredState = RenderedButtonState(
+            symbolName: symbolName,
+            title: normalizedTitle,
+            alphaValue: alphaValue,
+            badge: badge,
+            toolTip: toolTip
+        )
+        let previousState = lastPinnedButtonStates[utility.id]
+        guard desiredState != previousState else { return }
+
+        if desiredState.symbolName != previousState?.symbolName {
+            let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+            if let image = NSImage(
+                systemSymbolName: symbolName,
+                accessibilityDescription: utility.descriptor.name
+            )?.withSymbolConfiguration(config) {
+                image.isTemplate = true
+                button.image = image
+            }
         }
 
-        button.toolTip = "\(utility.descriptor.name) — \(utility.healthState.statusLabel)"
+        if desiredState.title != previousState?.title {
+            if let title = normalizedTitle {
+                button.imagePosition = .imageLeading
+                let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+                button.attributedTitle = NSAttributedString(
+                    string: " \(title)",
+                    attributes: [.font: font]
+                )
+            } else {
+                button.attributedTitle = NSAttributedString(string: "")
+                button.title = ""
+                button.imagePosition = .imageOnly
+            }
+        }
+
+        if desiredState.alphaValue != previousState?.alphaValue {
+            button.alphaValue = alphaValue
+        }
+
+        if desiredState.badge != previousState?.badge {
+            if badge == .orange {
+                let dot = pinnedBadgeViews[utility.id] ?? {
+                    let created = makeBadgeDot(on: button)
+                    pinnedBadgeViews[utility.id] = created
+                    return created
+                }()
+                dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
+                dot.isHidden = false
+            } else {
+                pinnedBadgeViews[utility.id]?.isHidden = true
+            }
+        }
+
+        if desiredState.toolTip != previousState?.toolTip {
+            button.toolTip = toolTip
+        }
+
+        lastPinnedButtonStates[utility.id] = desiredState
     }
 
     @objc private func handlePinnedStatusButtonClick(_ sender: NSStatusBarButton) {

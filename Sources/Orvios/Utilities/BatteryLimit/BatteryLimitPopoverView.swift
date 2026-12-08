@@ -269,7 +269,7 @@ public struct BatteryLimitPopoverView: View {
                 }
             }
 
-            if utility.isEnabled && utility.isHelperInstalled && utility.snapshot.isPluggedIn {
+            if canShowTopUpButton {
                 Button {
                     utility.toggleTopUp()
                 } label: {
@@ -285,8 +285,19 @@ public struct BatteryLimitPopoverView: View {
                 .controlSize(.small)
             }
         }
-        .disabled(!utility.isEnabled)
-        .opacity(utility.isEnabled ? 1.0 : 0.55)
+        .disabled(!areLimitControlsEnabled)
+        .opacity(areLimitControlsEnabled ? 1.0 : 0.55)
+    }
+
+    private var areLimitControlsEnabled: Bool {
+        utility.isEnabled && utility.isHelperInstalled && !utility.isFirmwareBlocked
+    }
+
+    private var canShowTopUpButton: Bool {
+        guard areLimitControlsEnabled && utility.snapshot.isPluggedIn else {
+            return false
+        }
+        return utility.isTopUpActive || utility.canStartTopUp
     }
 
     private var footerRow: some View {
@@ -297,7 +308,7 @@ public struct BatteryLimitPopoverView: View {
 
             Spacer()
 
-            Button("More Settings…") {
+            Button("Settings…") {
                 openSettings()
             }
             .buttonStyle(.link)

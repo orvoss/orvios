@@ -31,9 +31,14 @@ public struct WindowSwitcherConfiguration: Equatable, Codable, Sendable {
         self.excludedBundleIdentifiers = Self.normalizeBundleIDs(excludedBundleIdentifiers)
     }
 
-    /// Primary hold modifier(s) (Command, Option, Control) from `triggerShortcut`.
+    /// Primary hold modifier(s) (Command, Option, Control) from `triggerShortcut`,
+    /// falling back to `.shift` when the shortcut only uses Shift.
     public var holdModifiers: GlobalHotkey.Modifiers {
-        triggerShortcut.modifiers.intersection([.command, .option, .control])
+        let primary = triggerShortcut.modifiers.intersection([.command, .option, .control])
+        if !primary.isEmpty {
+            return primary
+        }
+        return triggerShortcut.modifiers.intersection([.shift])
     }
 
     public static func normalizeBundleIDs(_ raw: [String]) -> [String] {

@@ -46,6 +46,41 @@ public final class BatteryHelperManager: Sendable {
     public static let installedHelperPath = "/usr/local/libexec/orvios-smc"
     public static let sudoersPath = "/etc/sudoers.d/orvios-smc"
 
+    private struct FileFingerprint: Equatable, Sendable {
+        let modificationDate: Date
+        let size: UInt64
+        let inode: UInt64
+    }
+
+    private final class VersionCacheBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedFingerprint: FileFingerprint?
+        private var cachedVersion: Int?
+
+        func version(for fingerprint: FileFingerprint) -> Int? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard cachedFingerprint == fingerprint else { return nil }
+            return cachedVersion
+        }
+
+        func store(version: Int, for fingerprint: FileFingerprint) {
+            lock.lock()
+            defer { lock.unlock() }
+            cachedFingerprint = fingerprint
+            cachedVersion = version
+        }
+
+        func invalidate() {
+            lock.lock()
+            defer { lock.unlock() }
+            cachedFingerprint = nil
+            cachedVersion = nil
+        }
+    }
+
+    private let versionCache = VersionCacheBox()
+
     public init() {}
 
     public var bundledHelperURL: URL? {
@@ -84,8 +119,62 @@ public final class BatteryHelperManager: Sendable {
         return ownerID == 0 && (perms & 0o022) == 0
     }
 
+    /// Returns the cached helper version if the installed binary's metadata (mtime, size, inode)
+    /// is unchanged, without spawning a subprocess.
+    public func cachedInstalledHelperVersion() -> Int? {
+        guard isHelperInstalled, let fingerprint = Self.helperFileFingerprint() else {
+            versionCache.invalidate()
+            return nil
+        }
+        return versionCache.version(for: fingerprint)
+    }
+
+    /// Asynchronously reads the installed helper version off the main actor, caching the result
+    /// by the binary's modification time, size, and inode.
+    public func fetchInstalledHelperVersion() async -> Int? {
+        guard isHelperInstalled, let fingerprint = Self.helperFileFingerprint() else {
+            versionCache.invalidate()
+            return nil
+        }
+        if let cached = versionCache.version(for: fingerprint) {
+            return cached
+        }
+        let version = await Task.detached(priority: .utility) {
+            Self.readInstalledHelperVersionUncached()
+        }.value
+        if let version {
+            versionCache.store(version: version, for: fingerprint)
+        }
+        return version
+    }
+
     public func installedHelperVersion() -> Int? {
-        guard isHelperInstalled else { return nil }
+        guard isHelperInstalled, let fingerprint = Self.helperFileFingerprint() else {
+            versionCache.invalidate()
+            return nil
+        }
+        if let cached = versionCache.version(for: fingerprint) {
+            return cached
+        }
+        let version = Self.readInstalledHelperVersionUncached()
+        if let version {
+            versionCache.store(version: version, for: fingerprint)
+        }
+        return version
+    }
+
+    private static func helperFileFingerprint() -> FileFingerprint? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: installedHelperPath),
+              let modDate = attrs[.modificationDate] as? Date,
+              let size = (attrs[.size] as? NSNumber)?.uint64Value,
+              let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        else {
+            return nil
+        }
+        return FileFingerprint(modificationDate: modDate, size: size, inode: inode)
+    }
+
+    private static func readInstalledHelperVersionUncached() -> Int? {
         guard let output = try? Self.runProcess(
             launchPath: Self.installedHelperPath,
             arguments: ["--version"]
@@ -156,13 +245,34 @@ public final class BatteryHelperManager: Sendable {
     }
 
     /// Best-effort synchronous restore used during `applicationWillTerminate`.
+    /// Bounded to 2.5 seconds with `/dev/null` stdio so app termination can never hang.
     public func allowChargingSynchronously() {
         guard isHelperInstalled else { return }
-        _ = try? Self.executeHelperCommand(
-            useSudo: true,
-            binaryPath: Self.installedHelperPath,
-            arguments: ["--allow"]
-        )
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = ["-n", Self.installedHelperPath, "--allow"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            finished.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            return
+        }
+
+        if finished.wait(timeout: .now() + .milliseconds(2500)) == .timedOut {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
     }
 
     /// Installs the root-owned helper and narrow `sudoers.d` rule using macOS's standard
@@ -175,9 +285,7 @@ public final class BatteryHelperManager: Sendable {
 
         let sourcePath = Self.shellSingleQuoted(bundledURL.path)
         let helperDest = Self.shellSingleQuoted(Self.installedHelperPath)
-        let helperTmp = Self.shellSingleQuoted("\(Self.installedHelperPath).tmp.$$")
         let sudoersDest = Self.shellSingleQuoted(Self.sudoersPath)
-        let sudoersTmp = Self.shellSingleQuoted("/tmp/orvios-smc.sudoers.$$")
 
         let sudoersRule =
             "%admin ALL=(root) NOPASSWD: " +
@@ -188,22 +296,34 @@ public final class BatteryHelperManager: Sendable {
             "\(Self.installedHelperPath) --version, " +
             "\(Self.installedHelperPath) --limit [5-9][0-9], " +
             "\(Self.installedHelperPath) --limit 100"
+        let sudoersRuleQuoted = Self.shellSingleQuoted(sudoersRule)
 
-        let commands = [
+        let scriptLines = [
+            "set -e",
             "/bin/mkdir -p /usr/local/libexec /etc/sudoers.d",
-            "/bin/cp \(sourcePath) \(helperTmp)",
-            "/usr/sbin/chown root:wheel \(helperTmp)",
-            "/bin/chmod 755 \(helperTmp)",
-            "/bin/mv -f \(helperTmp) \(helperDest)",
-            "/usr/bin/printf '%s\\n' \(Self.shellSingleQuoted(sudoersRule)) > \(sudoersTmp)",
-            "/usr/sbin/chown root:wheel \(sudoersTmp)",
-            "/bin/chmod 440 \(sudoersTmp)",
-            "/usr/sbin/visudo -cf \(sudoersTmp) >/dev/null",
-            "/bin/mv -f \(sudoersTmp) \(sudoersDest)"
+            "umask 077",
+            "helper_tmp=''",
+            "sudoers_tmp=''",
+            "cleanup() { if [ -n \"$helper_tmp\" ]; then /bin/rm -f \"$helper_tmp\"; fi; if [ -n \"$sudoers_tmp\" ]; then /bin/rm -f \"$sudoers_tmp\"; fi; }",
+            "trap cleanup EXIT",
+            "helper_tmp=$(/usr/bin/mktemp /usr/local/libexec/.orvios-smc.XXXXXX)",
+            "sudoers_tmp=$(/usr/bin/mktemp /etc/sudoers.d/.orvios-smc.XXXXXX)",
+            "/bin/cp \(sourcePath) \"$helper_tmp\"",
+            "/usr/sbin/chown root:wheel \"$helper_tmp\"",
+            "/bin/chmod 755 \"$helper_tmp\"",
+            "/usr/bin/printf '%s\\n' \(sudoersRuleQuoted) > \"$sudoers_tmp\"",
+            "/usr/sbin/chown root:wheel \"$sudoers_tmp\"",
+            "/bin/chmod 440 \"$sudoers_tmp\"",
+            "/usr/sbin/visudo -cf \"$sudoers_tmp\" >/dev/null",
+            "/bin/mv -f \"$helper_tmp\" \(helperDest)",
+            "helper_tmp=''",
+            "/bin/mv -f \"$sudoers_tmp\" \(sudoersDest)",
+            "sudoers_tmp=''"
         ]
-        let script = commands.joined(separator: " && ") + " || { /bin/rm -f \(helperTmp) \(sudoersTmp); exit 1; }"
+        let script = scriptLines.joined(separator: "\n")
 
         try await runPrivilegedShellScript(script)
+        versionCache.invalidate()
     }
 
     /// Restores normal charging and removes the root-owned helper and `sudoers.d` rule.
@@ -215,6 +335,7 @@ public final class BatteryHelperManager: Sendable {
         let script = "( [ ! -x \(helperDest) ] || \(helperDest) --allow >/dev/null 2>&1 || true ) && /bin/rm -f \(sudoersDest) \(helperDest)"
 
         try await runPrivilegedShellScript(script)
+        versionCache.invalidate()
     }
 
     // MARK: - Execution Helpers

@@ -98,7 +98,7 @@ public struct SystemTelemetryPopoverView: View {
     private func batteryPowerSection(_ battery: BatteryTelemetry) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: battery.isCharging ? "bolt.fill" : (battery.isPluggedIn ? "powerplug.fill" : "bolt.fill"))
+                Image(systemName: batterySymbolName(for: battery))
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(wattageTint(for: battery))
 
@@ -132,7 +132,8 @@ public struct SystemTelemetryPopoverView: View {
                 TelemetrySparklineView(
                     values: utility.powerHistory.elements,
                     tint: wattageTint(for: battery),
-                    fixedRange: nil
+                    fixedRange: nil,
+                    showZeroReferenceLine: true
                 )
                 .frame(height: 28)
             }
@@ -339,7 +340,10 @@ public struct SystemTelemetryPopoverView: View {
                 TelemetrySparklineView(
                     values: utility.networkDownloadHistory.elements,
                     tint: .teal,
-                    fixedRange: nil
+                    fixedRange: nil,
+                    zeroBased: true,
+                    secondaryValues: utility.networkUploadHistory.elements,
+                    secondaryTint: .indigo
                 )
                 .frame(height: 22)
             }
@@ -421,6 +425,30 @@ public struct SystemTelemetryPopoverView: View {
         return utility.isPollingActive ? "Updating every \(seconds)s" : "Paused when hidden"
     }
 
+    private func batterySymbolName(for battery: BatteryTelemetry) -> String {
+        if battery.isCharging {
+            return "bolt.fill"
+        }
+        if battery.isPluggedIn {
+            return "powerplug.fill"
+        }
+        guard let charge = battery.chargePercent else {
+            return "battery.50percent"
+        }
+        switch charge {
+        case 88...:
+            return "battery.100percent"
+        case 63..<88:
+            return "battery.75percent"
+        case 38..<63:
+            return "battery.50percent"
+        case 13..<38:
+            return "battery.25percent"
+        default:
+            return "battery.0percent"
+        }
+    }
+
     private func wattageTint(for battery: BatteryTelemetry) -> Color {
         guard let watts = battery.wattage else { return .secondary }
         if watts > 0.05 {
@@ -470,6 +498,10 @@ private struct TelemetrySparklineView: View {
     let values: [Double]
     let tint: Color
     let fixedRange: ClosedRange<Double>?
+    var zeroBased: Bool = false
+    var showZeroReferenceLine: Bool = false
+    var secondaryValues: [Double]? = nil
+    var secondaryTint: Color = .indigo
 
     var body: some View {
         GeometryReader { geometry in
@@ -477,26 +509,61 @@ private struct TelemetrySparklineView: View {
             let height = geometry.size.height
 
             if width > 0 && height > 0 {
-                let points = normalizedPoints(width: width, height: height)
-                ZStack {
-                    if points.count >= 2 {
-                        fillPath(points: points, height: height)
-                            .fill(
-                                LinearGradient(
-                                    colors: [tint.opacity(0.24), tint.opacity(0.02)],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
+                let range = resolvedRange()
+                let primaryPoints = normalizedPoints(for: values, range: range, width: width, height: height)
+                let secondaryPoints = secondaryValues.map {
+                    normalizedPoints(for: $0, range: range, width: width, height: height)
+                } ?? []
 
-                        strokePath(points: points)
-                            .stroke(
-                                tint,
-                                style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
-                            )
+                ZStack {
+                    if showZeroReferenceLine, let zeroY = zeroReferenceY(range: range, height: height) {
+                        Path { path in
+                            path.move(to: CGPoint(x: 0, y: zeroY))
+                            path.addLine(to: CGPoint(x: width, y: zeroY))
+                        }
+                        .stroke(
+                            Color.secondary.opacity(0.35),
+                            style: StrokeStyle(lineWidth: 0.75, dash: [2.5, 2.5])
+                        )
+                    }
+
+                    if primaryPoints.count >= 2 || secondaryPoints.count >= 2 {
+                        if secondaryPoints.count >= 2 {
+                            fillPath(points: secondaryPoints, height: height)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [secondaryTint.opacity(0.14), secondaryTint.opacity(0.01)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+
+                            strokePath(points: secondaryPoints)
+                                .stroke(
+                                    secondaryTint,
+                                    style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round)
+                                )
+                        }
+
+                        if primaryPoints.count >= 2 {
+                            fillPath(points: primaryPoints, height: height)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [tint.opacity(0.24), tint.opacity(0.02)],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+
+                            strokePath(points: primaryPoints)
+                                .stroke(
+                                    tint,
+                                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
+                                )
+                        }
                     } else {
                         Path { path in
-                            let y = height * 0.72
+                            let y = zeroBased ? (height - 2.0) : (height * 0.72)
                             path.move(to: CGPoint(x: 0, y: y))
                             path.addLine(to: CGPoint(x: width, y: y))
                         }
@@ -507,34 +574,57 @@ private struct TelemetrySparklineView: View {
         }
     }
 
-    private func normalizedPoints(width: CGFloat, height: CGFloat) -> [CGPoint] {
-        guard values.count >= 2 else { return [] }
-
-        let minVal: Double
-        let maxVal: Double
+    private func resolvedRange() -> (min: Double, max: Double) {
         if let fixedRange {
-            minVal = fixedRange.lowerBound
-            maxVal = fixedRange.upperBound
-        } else {
-            let finite = values.filter(\.isFinite)
-            let rawMin = finite.min() ?? 0.0
-            let rawMax = finite.max() ?? 1.0
-            if abs(rawMax - rawMin) < 0.001 {
-                minVal = rawMin - 1.0
-                maxVal = rawMax + 1.0
-            } else {
-                let pad = (rawMax - rawMin) * 0.12
-                minVal = rawMin - pad
-                maxVal = rawMax + pad
-            }
+            return (fixedRange.lowerBound, fixedRange.upperBound)
         }
 
-        let span = max(0.0001, maxVal - minVal)
+        var finite = values.filter(\.isFinite)
+        if let secondaryValues {
+            finite.append(contentsOf: secondaryValues.filter(\.isFinite))
+        }
+
+        if zeroBased {
+            let rawMax = finite.max() ?? 0.0
+            if rawMax <= 0.001 {
+                return (0.0, 1.0)
+            }
+            return (0.0, rawMax * 1.12)
+        }
+
+        let rawMin = finite.min() ?? 0.0
+        let rawMax = finite.max() ?? 1.0
+        if abs(rawMax - rawMin) < 0.001 {
+            return (rawMin - 1.0, rawMax + 1.0)
+        }
+        let pad = (rawMax - rawMin) * 0.12
+        return (rawMin - pad, rawMax + pad)
+    }
+
+    private func zeroReferenceY(range: (min: Double, max: Double), height: CGFloat) -> CGFloat? {
+        guard range.min < 0.0 && range.max > 0.0 else { return nil }
+        let span = max(0.0001, range.max - range.min)
         let insetY: CGFloat = 2.0
         let drawableHeight = max(1.0, height - insetY * 2.0)
-        let stepX = width / CGFloat(values.count - 1)
+        let normalized = min(max((0.0 - range.min) / span, 0.0), 1.0)
+        return insetY + drawableHeight * (1.0 - CGFloat(normalized))
+    }
 
-        return values.enumerated().map { index, raw in
+    private func normalizedPoints(
+        for series: [Double],
+        range: (min: Double, max: Double),
+        width: CGFloat,
+        height: CGFloat
+    ) -> [CGPoint] {
+        guard series.count >= 2 else { return [] }
+
+        let minVal = range.min
+        let span = max(0.0001, range.max - minVal)
+        let insetY: CGFloat = 2.0
+        let drawableHeight = max(1.0, height - insetY * 2.0)
+        let stepX = width / CGFloat(series.count - 1)
+
+        return series.enumerated().map { index, raw in
             let safe = raw.isFinite ? raw : minVal
             let normalized = min(max((safe - minVal) / span, 0.0), 1.0)
             let x = CGFloat(index) * stepX

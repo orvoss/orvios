@@ -2,6 +2,26 @@ import AppKit
 import OrviosCore
 import SwiftUI
 
+@MainActor
+private enum HotkeyRecorderSessionCoordinator {
+    private static var activeID: UUID?
+    private static var stopActive: (() -> Void)?
+
+    static func claim(id: UUID, stop: @escaping () -> Void) {
+        if activeID != id {
+            stopActive?()
+        }
+        activeID = id
+        stopActive = stop
+    }
+
+    static func release(id: UUID) {
+        guard activeID == id else { return }
+        activeID = nil
+        stopActive = nil
+    }
+}
+
 /// Interactive keyboard shortcut recorder supporting both global toggle hotkeys
 /// (requiring Command/Option/Control) and mouse-action shortcuts (allowing any modifier or function key).
 public struct HotkeyRecorderControl: View {
@@ -15,8 +35,12 @@ public struct HotkeyRecorderControl: View {
     let placeholder: String
     let allowClear: Bool
 
+    @State private var recorderID = UUID()
     @State private var isRecording: Bool = false
+    @State private var cancelledByMouseDownAt: TimeInterval = 0
     @State private var keyMonitor: Any?
+    @State private var mouseMonitor: Any?
+    @State private var resignObserver: NSObjectProtocol?
 
     public init(
         shortcut: Binding<GlobalHotkey?>,
@@ -35,7 +59,7 @@ public struct HotkeyRecorderControl: View {
             Button {
                 if isRecording {
                     stopRecording()
-                } else {
+                } else if ProcessInfo.processInfo.systemUptime - cancelledByMouseDownAt > 0.35 {
                     startRecording()
                 }
             } label: {
@@ -87,6 +111,11 @@ public struct HotkeyRecorderControl: View {
 
     private func startRecording() {
         stopRecording()
+        let id = recorderID
+        HotkeyRecorderSessionCoordinator.claim(id: id) {
+            stopRecording()
+        }
+        GlobalHotkeyManager.beginRecordingSuspension()
         isRecording = true
 
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -117,13 +146,44 @@ public struct HotkeyRecorderControl: View {
             }
             return nil
         }
+
+        mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { event in
+            MainActor.assumeIsolated {
+                cancelledByMouseDownAt = ProcessInfo.processInfo.systemUptime
+                stopRecording()
+            }
+            return event
+        }
+
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Task { @MainActor in
+                stopRecording()
+            }
+        }
     }
 
     private func stopRecording() {
+        let wasRecording = isRecording
         isRecording = false
         if let monitor = keyMonitor {
             NSEvent.removeMonitor(monitor)
             keyMonitor = nil
+        }
+        if let monitor = mouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            mouseMonitor = nil
+        }
+        if let observer = resignObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignObserver = nil
+        }
+        HotkeyRecorderSessionCoordinator.release(id: recorderID)
+        if wasRecording {
+            GlobalHotkeyManager.endRecordingSuspension()
         }
     }
 }

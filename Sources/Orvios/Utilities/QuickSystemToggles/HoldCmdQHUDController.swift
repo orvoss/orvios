@@ -20,6 +20,7 @@ public final class HoldCmdQHUDController {
     private let model = HoldCmdQHUDModel()
     private var panel: NSPanel?
     private nonisolated(unsafe) var dismissTask: Task<Void, Never>?
+    private var fadeGeneration: UInt64 = 0
 
     public init() {}
 
@@ -28,6 +29,7 @@ public final class HoldCmdQHUDController {
     }
 
     public func show(appName: String, appIcon: NSImage?, progress: Double) {
+        fadeGeneration &+= 1
         dismissTask?.cancel()
         dismissTask = nil
 
@@ -41,12 +43,17 @@ public final class HoldCmdQHUDController {
             if let frame = preferredPanelFrame() {
                 targetPanel.setFrame(frame, display: true)
             }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                targetPanel.animator().alphaValue = 1
+            }
             targetPanel.alphaValue = 1
             targetPanel.orderFrontRegardless()
         }
     }
 
     public func showCommittedAndDismiss(appName: String, appIcon: NSImage?) {
+        fadeGeneration &+= 1
         dismissTask?.cancel()
 
         model.appName = appName
@@ -55,9 +62,13 @@ public final class HoldCmdQHUDController {
         model.isCommitted = true
 
         let targetPanel = ensurePanel()
-        if !targetPanel.isVisible {
+        if !targetPanel.isVisible || targetPanel.alphaValue < 0.99 {
             if let frame = preferredPanelFrame() {
                 targetPanel.setFrame(frame, display: true)
+            }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                targetPanel.animator().alphaValue = 1
             }
             targetPanel.alphaValue = 1
             targetPanel.orderFrontRegardless()
@@ -78,12 +89,14 @@ public final class HoldCmdQHUDController {
         if animated {
             fadeOutPanel(duration: 0.15)
         } else {
+            fadeGeneration &+= 1
             panel.alphaValue = 0
             panel.orderOut(nil)
         }
     }
 
     public func cleanup() {
+        fadeGeneration &+= 1
         dismissTask?.cancel()
         dismissTask = nil
         panel?.orderOut(nil)
@@ -95,21 +108,22 @@ public final class HoldCmdQHUDController {
 
     private func fadeOutPanel(duration: TimeInterval) {
         guard let panel else { return }
+        fadeGeneration &+= 1
+        let generation = fadeGeneration
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = duration
             panel.animator().alphaValue = 0
         }, completionHandler: {
             Task { @MainActor [weak self] in
-                guard let self, self.panel?.alphaValue == 0 else { return }
+                guard let self, self.fadeGeneration == generation else { return }
                 self.panel?.orderOut(nil)
             }
         })
     }
 
     private func preferredPanelFrame() -> NSRect? {
-        let mouseLocation = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) })
-            ?? NSScreen.main
+        let screen = NSScreen.main
+            ?? NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) })
             ?? NSScreen.screens.first
         guard let screen else { return nil }
 

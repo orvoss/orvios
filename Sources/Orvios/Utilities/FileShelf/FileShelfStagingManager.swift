@@ -341,7 +341,7 @@ final class FileShelfStagingManager {
             return true
         }
         do {
-            try fileManager.createDirectory(at: stagingDirectoryURL, withIntermediateDirectories: true)
+            try FileShelfStore.createStagingDirectoryIfNeeded(at: stagingDirectoryURL, fileManager: fileManager)
             return true
         } catch {
             return false

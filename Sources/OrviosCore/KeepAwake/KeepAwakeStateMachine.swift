@@ -47,6 +47,9 @@ public enum KeepAwakeStatus: Equatable, Sendable {
 /// Pure, deterministic state machine managing Keep Awake manual sessions, timed countdowns,
 /// app triggers, and low-battery auto-pause guards.
 public struct KeepAwakeStateMachine: Equatable, Sendable {
+    /// Additional battery percentage above `lowBatteryThresholdPercent` required to resume on battery power.
+    public static let lowBatteryResumeHysteresisPercent = 2
+
     public enum ManualSession: Equatable, Sendable {
         case inactive
         case indefinite
@@ -56,15 +59,19 @@ public struct KeepAwakeStateMachine: Equatable, Sendable {
     public private(set) var manualSession: ManualSession = .inactive
     /// Bundle IDs whose auto-trigger was explicitly dismissed by the user until they relaunch.
     public private(set) var suppressedTriggerApps: Set<String> = []
+    /// Tracks whether the state machine is currently paused due to low battery to apply resume hysteresis.
+    public private(set) var isLowBatteryPaused: Bool = false
 
     public init() {}
 
     public mutating func startManual(preset: KeepAwakeDurationPreset, now: Date) {
-        suppressedTriggerApps.removeAll()
         switch preset {
         case .indefinite:
+            suppressedTriggerApps.removeAll()
             manualSession = .indefinite
         case .minutes(let minutes):
+            // Preserve suppressed trigger apps across manual timed sessions so dismissed apps
+            // do not immediately re-trigger indefinite Keep Awake when the timer expires.
             let seconds = TimeInterval(max(1, minutes) * 60)
             manualSession = .timed(expiresAt: now.addingTimeInterval(seconds))
         }
@@ -72,6 +79,7 @@ public struct KeepAwakeStateMachine: Equatable, Sendable {
 
     public mutating func stop(runningAppBundleIDs: Set<String>, config: KeepAwakeConfiguration) {
         manualSession = .inactive
+        isLowBatteryPaused = false
         if config.autoActivateForApps {
             let normalizedRunning = Set(runningAppBundleIDs.map { $0.lowercased() })
             for triggerID in config.triggerAppBundleIdentifiers {
@@ -85,7 +93,6 @@ public struct KeepAwakeStateMachine: Equatable, Sendable {
 
     public mutating func extendSession(byMinutes minutes: Int, now: Date) {
         let delta = TimeInterval(max(1, minutes) * 60)
-        suppressedTriggerApps.removeAll()
         switch manualSession {
         case .timed(let expiresAt):
             let base = max(expiresAt, now)
@@ -114,32 +121,43 @@ public struct KeepAwakeStateMachine: Equatable, Sendable {
             manualSession = .inactive
         }
 
-        let isLowBatteryBlocked = config.disableOnLowBattery
-            && battery.hasBattery
-            && !battery.isPluggedIn
-            && battery.levelPercent <= config.lowBatteryThresholdPercent
+        let isLowBatteryBlocked: Bool
+        if config.disableOnLowBattery && battery.hasBattery && !battery.isPluggedIn {
+            if isLowBatteryPaused {
+                let resumeThreshold = min(100, config.lowBatteryThresholdPercent + Self.lowBatteryResumeHysteresisPercent)
+                isLowBatteryBlocked = battery.levelPercent < resumeThreshold
+            } else {
+                isLowBatteryBlocked = battery.levelPercent <= config.lowBatteryThresholdPercent
+            }
+        } else {
+            isLowBatteryBlocked = false
+        }
 
         // Manual session takes priority over app-triggered sessions.
         switch manualSession {
         case .indefinite:
             if isLowBatteryBlocked {
+                isLowBatteryPaused = true
                 return .pausedLowBattery(
                     batteryPercent: battery.levelPercent,
                     thresholdPercent: config.lowBatteryThresholdPercent,
                     wasAppTriggered: false
                 )
             }
+            isLowBatteryPaused = false
             return .activeIndefinite(trigger: .manual)
 
         case .timed(let expiresAt):
             let remaining = max(0, expiresAt.timeIntervalSince(now))
             if isLowBatteryBlocked {
+                isLowBatteryPaused = true
                 return .pausedLowBattery(
                     batteryPercent: battery.levelPercent,
                     thresholdPercent: config.lowBatteryThresholdPercent,
                     wasAppTriggered: false
                 )
             }
+            isLowBatteryPaused = false
             return .activeTimed(expiresAt: expiresAt, remainingSeconds: remaining)
 
         case .inactive:
@@ -152,17 +170,20 @@ public struct KeepAwakeStateMachine: Equatable, Sendable {
                 let lowered = candidate.lowercased()
                 if normalizedRunning.contains(lowered) && !suppressedTriggerApps.contains(lowered) {
                     if isLowBatteryBlocked {
+                        isLowBatteryPaused = true
                         return .pausedLowBattery(
                             batteryPercent: battery.levelPercent,
                             thresholdPercent: config.lowBatteryThresholdPercent,
                             wasAppTriggered: true
                         )
                     }
+                    isLowBatteryPaused = false
                     return .activeIndefinite(trigger: .appRunning(bundleID: lowered))
                 }
             }
         }
 
+        isLowBatteryPaused = false
         return .inactive
     }
 

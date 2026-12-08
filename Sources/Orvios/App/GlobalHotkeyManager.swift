@@ -10,25 +10,56 @@ public final class GlobalHotkeyManager {
     private nonisolated static let signature: OSType = 0x4F525648 // "ORVH"
     private static var nextHotKeyID: UInt32 = 1
 
+    private final class WeakBox {
+        weak var value: GlobalHotkeyManager?
+        init(_ value: GlobalHotkeyManager) { self.value = value }
+    }
+
+    private static var sharedEventHandlerRef: EventHandlerRef?
+    private static var registeredManagers: [UInt32: WeakBox] = [:]
+    private static var suspensionCount: Int = 0
+
     public var onHotKeyPressed: (() -> Void)?
 
     private nonisolated let hotKeyID: UInt32
     private nonisolated(unsafe) var hotKeyRef: EventHotKeyRef?
-    private nonisolated(unsafe) var eventHandlerRef: EventHandlerRef?
     private var registeredHotkey: GlobalHotkey?
 
     public init() {
         self.hotKeyID = Self.nextHotKeyID
         Self.nextHotKeyID &+= 1
-        installEventHandler()
+        Self.ensureSharedEventHandlerInstalled()
+        Self.registeredManagers[hotKeyID] = WeakBox(self)
     }
 
     deinit {
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
         }
-        if let eventHandlerRef {
-            RemoveEventHandler(eventHandlerRef)
+        let id = hotKeyID
+        Task { @MainActor in
+            GlobalHotkeyManager.registeredManagers.removeValue(forKey: id)
+        }
+    }
+
+    /// Temporarily suspends all registered Carbon hotkeys while the user records a new shortcut
+    /// so existing shortcuts do not intercept keystrokes meant for `HotkeyRecorderControl`.
+    public static func beginRecordingSuspension() {
+        suspensionCount += 1
+        guard suspensionCount == 1 else { return }
+        pruneDeadManagers()
+        for box in registeredManagers.values {
+            box.value?.unregisterCarbonHandleOnly()
+        }
+    }
+
+    public static func endRecordingSuspension() {
+        guard suspensionCount > 0 else { return }
+        suspensionCount -= 1
+        guard suspensionCount == 0 else { return }
+        pruneDeadManagers()
+        for box in registeredManagers.values {
+            box.value?.reregisterStoredHotkeyIfNeeded()
         }
     }
 
@@ -44,6 +75,24 @@ public final class GlobalHotkeyManager {
             return true
         }
 
+        registeredHotkey = hotkey
+        guard Self.suspensionCount == 0 else {
+            return true
+        }
+
+        guard registerCarbonHandle(for: hotkey) else {
+            registeredHotkey = nil
+            return false
+        }
+        return true
+    }
+
+    public func unregister() {
+        unregisterCarbonHandleOnly()
+        registeredHotkey = nil
+    }
+
+    private func registerCarbonHandle(for hotkey: GlobalHotkey) -> Bool {
         var ref: EventHotKeyRef?
         let id = EventHotKeyID(signature: Self.signature, id: hotKeyID)
         let status = RegisterEventHotKey(
@@ -60,24 +109,31 @@ public final class GlobalHotkeyManager {
         }
 
         hotKeyRef = ref
-        registeredHotkey = hotkey
         return true
     }
 
-    public func unregister() {
+    private func unregisterCarbonHandleOnly() {
         if let hotKeyRef {
             UnregisterEventHotKey(hotKeyRef)
             self.hotKeyRef = nil
         }
-        registeredHotkey = nil
     }
 
-    private func installEventHandler() {
+    private func reregisterStoredHotkeyIfNeeded() {
+        guard hotKeyRef == nil, let hotkey = registeredHotkey else { return }
+        _ = registerCarbonHandle(for: hotkey)
+    }
+
+    private static func pruneDeadManagers() {
+        registeredManagers = registeredManagers.filter { $0.value.value != nil }
+    }
+
+    private static func ensureSharedEventHandlerInstalled() {
+        guard sharedEventHandlerRef == nil else { return }
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
         )
-        let userData = Unmanaged.passUnretained(self).toOpaque()
         var handler: EventHandlerRef?
 
         let status = InstallEventHandler(
@@ -85,17 +141,17 @@ public final class GlobalHotkeyManager {
             Self.carbonCallback,
             1,
             &eventType,
-            userData,
+            nil,
             &handler
         )
 
         if status == noErr {
-            eventHandlerRef = handler
+            sharedEventHandlerRef = handler
         }
     }
 
-    private nonisolated static let carbonCallback: EventHandlerUPP = { _, eventRef, userData in
-        guard let eventRef, let userData else {
+    private nonisolated static let carbonCallback: EventHandlerUPP = { _, eventRef, _ in
+        guard let eventRef else {
             return OSStatus(eventNotHandledErr)
         }
 
@@ -109,16 +165,15 @@ public final class GlobalHotkeyManager {
             nil,
             &hotKeyID
         )
-        let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
         guard status == noErr,
-              hotKeyID.signature == GlobalHotkeyManager.signature,
-              hotKeyID.id == manager.hotKeyID
+              hotKeyID.signature == GlobalHotkeyManager.signature
         else {
             return OSStatus(eventNotHandledErr)
         }
 
+        let matchedID = hotKeyID.id
         Task { @MainActor in
-            manager.onHotKeyPressed?()
+            GlobalHotkeyManager.registeredManagers[matchedID]?.value?.onHotKeyPressed?()
         }
         return noErr
     }

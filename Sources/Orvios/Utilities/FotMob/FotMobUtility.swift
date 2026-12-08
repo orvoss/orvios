@@ -36,6 +36,8 @@ public final class FotMobUtility: OrviosUtility {
     public private(set) var isUsingCachedData: Bool = false
     public private(set) var nextPollDate: Date?
     public private(set) var displayTick: Int = 0
+    public private(set) var isPopoverVisible: Bool = false
+    public private(set) var isMenuBarPinned: Bool = false
 
     public private(set) var isSearching: Bool = false
     public private(set) var searchResults: [FotMobTeamSearchResult] = []
@@ -60,6 +62,8 @@ public final class FotMobUtility: OrviosUtility {
     @ObservationIgnored
     private nonisolated(unsafe) var pollingTask: Task<Void, Never>?
     @ObservationIgnored
+    private nonisolated(unsafe) var wakeRefreshTask: Task<Void, Never>?
+    @ObservationIgnored
     private nonisolated(unsafe) var searchTask: Task<Void, Never>?
     @ObservationIgnored
     private nonisolated(unsafe) var displayTickTask: Task<Void, Never>?
@@ -74,7 +78,11 @@ public final class FotMobUtility: OrviosUtility {
             return .disabled
         }
         if let error = lastErrorMessage {
-            return .error(error)
+            // Keep inline error message without turning the global hub icon orange on transient
+            // single/double offline failures when a cached snapshot is available.
+            if snapshot == nil || consecutiveFailures >= 3 {
+                return .error(error)
+            }
         }
         return .active
     }
@@ -165,6 +173,7 @@ public final class FotMobUtility: OrviosUtility {
 
     deinit {
         pollingTask?.cancel()
+        wakeRefreshTask?.cancel()
         searchTask?.cancel()
         displayTickTask?.cancel()
         if !workspaceObservers.isEmpty {
@@ -181,10 +190,7 @@ public final class FotMobUtility: OrviosUtility {
         guard !isStarted else { return }
         isStarted = true
         installWorkspaceObserversIfNeeded()
-        if configuration.isEnabled && configuration.hasSelectedTeam {
-            startDisplayTickIfNeeded()
-            restartPolling(immediate: true)
-        }
+        reconcileLifecycle(triggerImmediateIfStale: true)
         onStateChange?()
     }
 
@@ -210,14 +216,29 @@ public final class FotMobUtility: OrviosUtility {
         )
     }
 
+    // MARK: - Low-Energy Visibility & Pinning Controls
+
+    /// Notifies the utility when its popover is shown or dismissed so background scraping runs only
+    /// while scores are actively viewed or pinned to the menu bar.
+    public func setPopoverVisible(_ visible: Bool) {
+        guard visible != isPopoverVisible else { return }
+        isPopoverVisible = visible
+        reconcileLifecycle(triggerImmediateIfStale: visible)
+    }
+
+    /// Notifies the utility when it is pinned to or unpinned from the macOS menu bar.
+    public func setMenuBarPinned(_ pinned: Bool) {
+        guard pinned != isMenuBarPinned else { return }
+        isMenuBarPinned = pinned
+        reconcileLifecycle(triggerImmediateIfStale: pinned)
+    }
+
     // MARK: - Public Actions
 
     public func refreshNow() {
         guard configuration.isEnabled, configuration.hasSelectedTeam else { return }
         isSystemAsleep = false
-        if isStarted {
-            startDisplayTickIfNeeded()
-        }
+        reconcileDisplayTick()
         restartPolling(immediate: true)
     }
 
@@ -269,7 +290,10 @@ public final class FotMobUtility: OrviosUtility {
             guard let self else { return }
             do {
                 let data = try await self.dataSource.searchTeams(query: trimmed)
-                let results = try FotMobParser.parseSearchResults(from: data)
+                try Task.checkCancellation()
+                let results = try await Task.detached(priority: .utility) {
+                    try FotMobParser.parseSearchResults(from: data)
+                }.value
                 guard !Task.isCancelled, generation == self.searchGeneration else { return }
                 self.searchResults = results
                 self.searchErrorMessage = results.isEmpty ? "No matching teams found." : nil
@@ -307,6 +331,43 @@ public final class FotMobUtility: OrviosUtility {
 
     // MARK: - Configuration & Polling Lifecycle
 
+    private var shouldPollInBackground: Bool {
+        isStarted
+            && configuration.isEnabled
+            && configuration.hasSelectedTeam
+            && !isSystemAsleep
+            && (isPopoverVisible || (isMenuBarPinned && configuration.menuBarStyle != .iconOnly))
+    }
+
+    private func isSnapshotStale(now: Date = Date()) -> Bool {
+        guard let snapshot else { return true }
+        if lastErrorMessage != nil { return true }
+        let decision = FotMobPollingPolicy.nextPollDecision(
+            snapshot: snapshot,
+            configuration: configuration,
+            consecutiveFailures: consecutiveFailures,
+            now: now
+        )
+        let age = now.timeIntervalSince(snapshot.fetchedAt)
+        return age >= max(decision.interval, 15)
+    }
+
+    private func reconcileLifecycle(triggerImmediateIfStale: Bool) {
+        reconcileDisplayTick()
+
+        guard shouldPollInBackground else {
+            stopPolling()
+            return
+        }
+
+        if pollingTask == nil {
+            let shouldFetchNow = triggerImmediateIfStale && isSnapshotStale()
+            restartPolling(immediate: shouldFetchNow)
+        } else if triggerImmediateIfStale && !isLoading && isSnapshotStale() {
+            restartPolling(immediate: true)
+        }
+    }
+
     private func handleConfigurationChange(
         from oldValue: FotMobConfiguration,
         to newValue: FotMobConfiguration
@@ -314,7 +375,6 @@ public final class FotMobUtility: OrviosUtility {
         if !newValue.isEnabled {
             stopPolling()
             stopDisplayTick()
-            isLoading = false
             onStateChange?()
             return
         }
@@ -323,6 +383,7 @@ public final class FotMobUtility: OrviosUtility {
         let justEnabled = !oldValue.isEnabled && newValue.isEnabled
         let scheduleChanged = newValue.liveRefreshSeconds != oldValue.liveRefreshSeconds
             || newValue.idleRefreshMinutes != oldValue.idleRefreshMinutes
+        let styleChanged = newValue.menuBarStyle != oldValue.menuBarStyle
 
         if teamChanged {
             stopPolling()
@@ -335,9 +396,9 @@ public final class FotMobUtility: OrviosUtility {
                     isUsingCachedData = false
                     clearPersistedSnapshot()
                 }
-                if isStarted {
-                    startDisplayTickIfNeeded()
-                }
+                reconcileDisplayTick()
+                // Fetch once immediately so Settings/popover populate the newly selected team,
+                // then continue background polling only if visible or pinned with text.
                 restartPolling(immediate: true)
             } else {
                 snapshot = nil
@@ -350,19 +411,20 @@ public final class FotMobUtility: OrviosUtility {
         }
 
         if justEnabled && newValue.hasSelectedTeam {
-            if isStarted {
-                startDisplayTickIfNeeded()
-                restartPolling(immediate: true)
-            }
-        } else if scheduleChanged && isStarted && newValue.hasSelectedTeam && !isSystemAsleep {
+            reconcileLifecycle(triggerImmediateIfStale: true)
+        } else if styleChanged {
+            reconcileLifecycle(triggerImmediateIfStale: true)
+        } else if scheduleChanged && shouldPollInBackground {
             restartPolling(immediate: false)
+        } else {
+            reconcileDisplayTick()
         }
 
         onStateChange?()
     }
 
     private func restartPolling(immediate: Bool) {
-        stopPolling()
+        stopPolling(notify: false)
 
         guard configuration.isEnabled,
               let teamID = configuration.selectedTeamID,
@@ -373,30 +435,43 @@ public final class FotMobUtility: OrviosUtility {
         }
 
         pollingTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-
             if immediate {
-                await self.performFetch(teamID: teamID)
+                await self?.performFetch(teamID: teamID)
             }
 
             while !Task.isCancelled {
-                guard self.isStarted,
-                      self.configuration.isEnabled,
-                      self.configuration.selectedTeamID == teamID,
-                      !self.isSystemAsleep
-                else {
-                    self.nextPollDate = nil
-                    return
-                }
+                let delaySeconds: TimeInterval? = {
+                    guard let self,
+                          self.shouldPollInBackground,
+                          self.configuration.selectedTeamID == teamID
+                    else {
+                        self?.nextPollDate = nil
+                        self?.pollingTask = nil
+                        return nil
+                    }
 
-                let decision = FotMobPollingPolicy.nextPollDecision(
-                    snapshot: self.snapshot,
-                    configuration: self.configuration,
-                    consecutiveFailures: self.consecutiveFailures,
-                    now: Date()
-                )
-                let delaySeconds = max(decision.interval, 15)
-                self.nextPollDate = Date().addingTimeInterval(delaySeconds)
+                    let now = Date()
+                    let decision = FotMobPollingPolicy.nextPollDecision(
+                        snapshot: self.snapshot,
+                        configuration: self.configuration,
+                        consecutiveFailures: self.consecutiveFailures,
+                        now: now
+                    )
+                    let baseInterval = max(decision.interval, 15)
+                    let delay: TimeInterval
+                    if !immediate,
+                       let fetchedAt = self.snapshot?.fetchedAt,
+                       self.consecutiveFailures == 0 {
+                        let elapsed = max(0, now.timeIntervalSince(fetchedAt))
+                        delay = max(15, baseInterval - elapsed)
+                    } else {
+                        delay = baseInterval
+                    }
+                    self.nextPollDate = now.addingTimeInterval(delay)
+                    return delay
+                }()
+
+                guard let delaySeconds else { return }
 
                 do {
                     try await Task.sleep(for: .seconds(delaySeconds))
@@ -405,23 +480,31 @@ public final class FotMobUtility: OrviosUtility {
                 }
 
                 guard !Task.isCancelled,
-                      self.isStarted,
-                      self.configuration.isEnabled,
-                      self.configuration.selectedTeamID == teamID,
-                      !self.isSystemAsleep
+                      let strongSelf = self,
+                      strongSelf.shouldPollInBackground,
+                      strongSelf.configuration.selectedTeamID == teamID
                 else {
+                    self?.nextPollDate = nil
                     return
                 }
 
-                await self.performFetch(teamID: teamID)
+                await strongSelf.performFetch(teamID: teamID)
             }
         }
     }
 
-    private func stopPolling() {
+    private func stopPolling(notify: Bool = true) {
         pollingTask?.cancel()
         pollingTask = nil
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = nil
         nextPollDate = nil
+        if isLoading {
+            isLoading = false
+            if notify {
+                onStateChange?()
+            }
+        }
     }
 
     private func performFetch(teamID: Int) async {
@@ -430,9 +513,27 @@ public final class FotMobUtility: OrviosUtility {
         isLoading = true
         onStateChange?()
 
+        defer {
+            if generation == fetchGeneration {
+                let wasLoading = isLoading
+                isLoading = false
+                if wasLoading {
+                    onStateChange?()
+                }
+            }
+        }
+
         do {
             let data = try await dataSource.fetchTeamData(teamID: teamID)
-            let parsed = try FotMobParser.parseTeamSnapshot(from: data, now: Date())
+            try Task.checkCancellation()
+            let fetchDate = Date()
+            let parsed = try await Task.detached(priority: .utility) {
+                try FotMobParser.parseTeamSnapshot(
+                    from: data,
+                    expectedTeamID: teamID,
+                    now: fetchDate
+                )
+            }.value
 
             guard !Task.isCancelled,
                   generation == fetchGeneration,
@@ -457,12 +558,10 @@ public final class FotMobUtility: OrviosUtility {
                 persistConfiguration()
             }
 
+            reconcileDisplayTick()
             onStateChange?()
         } catch is CancellationError {
-            if generation == fetchGeneration {
-                isLoading = false
-                onStateChange?()
-            }
+            return
         } catch {
             guard !Task.isCancelled,
                   generation == fetchGeneration,
@@ -489,12 +588,77 @@ public final class FotMobUtility: OrviosUtility {
 
     // MARK: - Display Tick & Sleep/Wake
 
-    private func startDisplayTickIfNeeded() {
-        guard displayTickTask == nil else { return }
+    private var hasVisiblePinnedCountdown: Bool {
+        isMenuBarPinned
+            && (configuration.menuBarStyle == .liveOrNext || configuration.menuBarStyle == .lastAndNext)
+            && snapshot?.isLive == false
+            && snapshot?.nextMatch?.kickoff != nil
+    }
+
+    private var needsDisplayTick: Bool {
+        guard isStarted, configuration.isEnabled, configuration.hasSelectedTeam, !isSystemAsleep else {
+            return false
+        }
+        guard let snapshot, !snapshot.isLive, snapshot.nextMatch?.kickoff != nil else {
+            return false
+        }
+        return isPopoverVisible || hasVisiblePinnedCountdown
+    }
+
+    private func nextDisplayTickDelaySeconds(now: Date = Date()) -> TimeInterval? {
+        guard needsDisplayTick, let kickoff = snapshot?.nextMatch?.kickoff else {
+            return nil
+        }
+        let interval = kickoff.timeIntervalSince(now)
+        if isPopoverVisible {
+            if interval >= 86_400 {
+                let boundary = floor(interval / 3_600) * 3_600
+                return max(1.0, (interval - boundary) + 0.25)
+            }
+            if interval >= 60 {
+                let boundary = floor(interval / 60) * 60
+                return max(1.0, (interval - boundary) + 0.25)
+            }
+            if interval > 0 {
+                return max(0.5, interval + 0.25)
+            }
+            if interval > -60 {
+                return max(0.5, (interval + 60) + 0.25)
+            }
+            return nil
+        } else {
+            if interval >= 86_400 {
+                let boundary = floor(interval / 86_400) * 86_400
+                return max(1.0, (interval - boundary) + 0.25)
+            }
+            if interval >= 3_600 {
+                let boundary = floor(interval / 3_600) * 3_600
+                return max(1.0, (interval - boundary) + 0.25)
+            }
+            if interval >= 60 {
+                let boundary = floor(interval / 60) * 60
+                return max(1.0, (interval - boundary) + 0.25)
+            }
+            if interval > 0 {
+                return max(0.5, interval + 0.25)
+            }
+            return nil
+        }
+    }
+
+    private func reconcileDisplayTick() {
+        stopDisplayTick()
+        guard needsDisplayTick, nextDisplayTickDelaySeconds() != nil else {
+            return
+        }
         displayTickTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
+                guard let delaySeconds = self?.nextDisplayTickDelaySeconds() else {
+                    self?.displayTickTask = nil
+                    return
+                }
                 do {
-                    try await Task.sleep(for: .seconds(60))
+                    try await Task.sleep(for: .seconds(delaySeconds))
                 } catch {
                     return
                 }
@@ -535,11 +699,31 @@ public final class FotMobUtility: OrviosUtility {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSystemAsleep = false
+                self.wakeRefreshTask?.cancel()
+                self.wakeRefreshTask = nil
                 guard self.isStarted, self.configuration.isEnabled, self.configuration.hasSelectedTeam else {
                     return
                 }
-                self.startDisplayTickIfNeeded()
-                self.restartPolling(immediate: true)
+                self.reconcileDisplayTick()
+                guard self.shouldPollInBackground else {
+                    return
+                }
+                // Wait 3.5s after wake so Wi-Fi can re-associate before fetching.
+                self.wakeRefreshTask = Task { @MainActor [weak self] in
+                    do {
+                        try await Task.sleep(for: .milliseconds(3500))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled,
+                          let self,
+                          self.shouldPollInBackground
+                    else {
+                        return
+                    }
+                    self.wakeRefreshTask = nil
+                    self.restartPolling(immediate: true)
+                }
             }
         }
 

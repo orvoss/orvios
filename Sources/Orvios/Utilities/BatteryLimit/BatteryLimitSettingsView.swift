@@ -1,4 +1,3 @@
-import AppKit
 import OrviosCore
 import SwiftUI
 
@@ -93,21 +92,35 @@ public struct BatteryLimitSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    Picker(
-                        "Resume Charging Hysteresis",
-                        selection: Binding(
-                            get: { utility.configuration.resumeDeltaPercent },
-                            set: { utility.setResumeDeltaPercent($0) }
-                        )
-                    ) {
-                        Text("1% below limit").tag(1)
-                        Text("2% below limit (Recommended)").tag(2)
-                        Text("3% below limit").tag(3)
-                        Text("5% below limit").tag(5)
+                    if utility.enforcesHardwareTarget {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("Resume Charging Hysteresis")
+                                Spacer()
+                                Text("Managed by macOS")
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("macOS firmware / PowerUI manages the charge target directly on this Mac.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Picker(
+                            "Resume Charging Hysteresis",
+                            selection: Binding(
+                                get: { utility.configuration.resumeDeltaPercent },
+                                set: { utility.setResumeDeltaPercent($0) }
+                            )
+                        ) {
+                            Text("1% below limit").tag(1)
+                            Text("2% below limit (Recommended)").tag(2)
+                            Text("3% below limit").tag(3)
+                            Text("5% below limit").tag(5)
+                        }
+                        Text("Charging resumes only if the battery drops to \(utility.configuration.resumeThresholdPercent)% or lower, preventing micro-charging cycles.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Text("Charging resumes only if the battery drops to \(utility.configuration.resumeThresholdPercent)% or lower, preventing micro-charging cycles.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
 
                     Toggle(
                         "Restore Normal Charging When orvios Quits",
@@ -129,7 +142,7 @@ public struct BatteryLimitSettingsView: View {
 
                         Spacer()
 
-                        BatteryHotkeyRecorderControl(
+                        HotkeyRecorderControl(
                             shortcut: Binding(
                                 get: { utility.configuration.toggleShortcut },
                                 set: { utility.setToggleShortcut($0) }
@@ -239,100 +252,6 @@ public struct BatteryLimitSettingsView: View {
             return .orange
         case .disabled:
             return .secondary
-        }
-    }
-}
-
-private struct BatteryHotkeyRecorderControl: View {
-    @Binding var shortcut: GlobalHotkey?
-    @State private var isRecording: Bool = false
-    @State private var keyMonitor: Any?
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Button {
-                if isRecording {
-                    stopRecording()
-                } else {
-                    startRecording()
-                }
-            } label: {
-                Text(buttonLabel)
-                    .font(.system(size: 11.5, weight: .medium, design: shortcut != nil && !isRecording ? .monospaced : .default))
-                    .foregroundStyle(isRecording ? Color.accentColor : .primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(isRecording ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.06))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(
-                                isRecording ? Color.accentColor : Color.primary.opacity(0.14),
-                                lineWidth: 1
-                            )
-                    )
-            }
-            .buttonStyle(.plain)
-
-            if shortcut != nil && !isRecording {
-                Button {
-                    shortcut = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Clear shortcut")
-            }
-        }
-        .onDisappear {
-            stopRecording()
-        }
-    }
-
-    private var buttonLabel: String {
-        if isRecording {
-            return "Press shortcut…"
-        }
-        if let shortcut {
-            return shortcut.displayString
-        }
-        return "Record Shortcut"
-    }
-
-    private func startRecording() {
-        stopRecording()
-        isRecording = true
-
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            MainActor.assumeIsolated {
-                if event.keyCode == 53 && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
-                    stopRecording()
-                    return
-                }
-
-                let modifiers = GlobalHotkey.Modifiers(nsEventFlags: event.modifierFlags)
-                let candidate = GlobalHotkey(keyCode: UInt32(event.keyCode), modifiers: modifiers)
-                if candidate.isValidGlobalShortcut {
-                    shortcut = candidate
-                    stopRecording()
-                    return
-                }
-
-                NSSound.beep()
-            }
-            return nil
-        }
-    }
-
-    private func stopRecording() {
-        isRecording = false
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
         }
     }
 }

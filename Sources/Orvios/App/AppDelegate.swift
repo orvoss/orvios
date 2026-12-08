@@ -52,7 +52,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
         preferences.onChanged = { [weak self] in
             self?.statusBarController?.updateStatusIcon()
-            self?.syncTelemetryPinningState()
+            self?.syncMenuBarPinningStates()
         }
 
         preferences.onAutoUpdatesChanged = { [weak self] enabled in
@@ -337,9 +337,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func syncTelemetryPinningState() {
+    private func syncMenuBarPinningStates() {
         if let telemetry = registry.utilities.first(where: { $0 is SystemTelemetryUtility }) as? SystemTelemetryUtility {
             telemetry.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(telemetry.id))
+        }
+        if let fotMob = registry.utilities.first(where: { $0 is FotMobUtility }) as? FotMobUtility {
+            fotMob.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(fotMob.id))
         }
     }
 
@@ -403,6 +406,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         registry.register(keyboardLock)
 
         let fotMob = FotMobUtility()
+        fotMob.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(fotMob.id))
         registry.register(fotMob)
 
         let deskflow = DeskflowUtility()

@@ -81,6 +81,12 @@ public struct QuickSystemTogglesSettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
 
+                        if let resetError = utility.permissionManager.lastResetError {
+                            Text(resetError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+
                         HStack(spacing: 8) {
                             let isResetting = utility.permissionManager.isResettingPermission
                             let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
@@ -126,79 +132,83 @@ public struct QuickSystemTogglesSettingsView: View {
                 }
             }
 
-            HStack {
-                Text("Hold Duration")
-                Spacer()
-                Text(utility.formattedHoldDuration)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-            }
-
-            Slider(
-                value: Binding(
-                    get: { utility.configuration.holdCmdQDurationSeconds },
-                    set: { utility.configuration.holdCmdQDurationSeconds = ($0 * 10).rounded() / 10 }
-                ),
-                in: QuickSystemTogglesConfiguration.minHoldCmdQDuration...QuickSystemTogglesConfiguration.maxHoldCmdQDuration,
-                step: 0.1
-            )
-
-            Picker("App Filter", selection: $utility.configuration.holdCmdQFilterMode) {
-                ForEach(HoldCmdQFilterMode.allCases) { mode in
-                    Text(mode.displayName).tag(mode)
-                }
-            }
-
-            Text("\(utility.configuration.holdCmdQFilterMode.description) Finder and orvios are never intercepted.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            if utility.configuration.holdCmdQAppBundleIdentifiers.isEmpty {
-                Text(
-                    utility.configuration.holdCmdQFilterMode == .excludeApps
-                        ? "No excluded apps configured."
-                        : "No apps selected yet. Add at least one app below to activate Hold ⌘Q."
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            } else {
-                ForEach(utility.configuration.holdCmdQAppBundleIdentifiers, id: \.self) { bundleID in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(utility.displayName(forBundleID: bundleID))
-                            Text(bundleID)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button(role: .destructive) {
-                            utility.removeHoldCmdQApp(bundleID)
-                        } label: {
-                            Image(systemName: "minus.circle")
-                        }
-                        .buttonStyle(.plain)
+            Group {
+                HStack {
+                    Text("Hold Duration")
+                    Spacer()
+                    Text(utility.formattedHoldDuration)
+                        .monospacedDigit()
                         .foregroundStyle(.secondary)
+                }
+
+                Slider(
+                    value: Binding(
+                        get: { utility.configuration.holdCmdQDurationSeconds },
+                        set: { utility.configuration.holdCmdQDurationSeconds = ($0 * 10).rounded() / 10 }
+                    ),
+                    in: QuickSystemTogglesConfiguration.minHoldCmdQDuration...QuickSystemTogglesConfiguration.maxHoldCmdQDuration,
+                    step: 0.1
+                )
+
+                Picker("App Filter", selection: $utility.configuration.holdCmdQFilterMode) {
+                    ForEach(HoldCmdQFilterMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
                     }
                 }
-            }
 
-            HStack {
-                Button("Add Application…") {
-                    chooseApplication()
-                }
-                .controlSize(.small)
+                Text("\(utility.configuration.holdCmdQFilterMode.description) Finder and orvios are never intercepted.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
-                Menu("Add Running App") {
-                    ForEach(runningAppChoices, id: \.bundleID) { item in
-                        Button(item.name) {
-                            utility.addHoldCmdQApp(item.bundleID)
+                if utility.configuration.holdCmdQAppBundleIdentifiers.isEmpty {
+                    Text(
+                        utility.configuration.holdCmdQFilterMode == .excludeApps
+                            ? "No excluded apps configured."
+                            : "No apps selected yet. Add at least one app below to activate Hold ⌘Q."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else {
+                    ForEach(utility.configuration.holdCmdQAppBundleIdentifiers, id: \.self) { bundleID in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(utility.displayName(forBundleID: bundleID))
+                                Text(bundleID)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                utility.removeHoldCmdQApp(bundleID)
+                            } label: {
+                                Image(systemName: "minus.circle")
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
                         }
                     }
                 }
-                .controlSize(.small)
-                .disabled(runningAppChoices.isEmpty)
+
+                HStack {
+                    Button("Add Application…") {
+                        chooseApplication()
+                    }
+                    .controlSize(.small)
+
+                    Menu("Add Running App") {
+                        ForEach(runningAppChoices, id: \.bundleID) { item in
+                            Button(item.name) {
+                                utility.addHoldCmdQApp(item.bundleID)
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(runningAppChoices.isEmpty)
+                }
             }
+            .disabled(!utility.configuration.holdCmdQEnabled)
         }
+        .disabled(!utility.isEnabled)
     }
 
     private var runningAppChoices: [(bundleID: String, name: String)] {
@@ -272,11 +282,13 @@ public struct QuickSystemTogglesSettingsView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Reset Defaults") {
-                    utility.resetDefaults()
+                    utility.resetVisibleItems()
                 }
                 .controlSize(.small)
+                .disabled(utility.configuration.visibleItems == QuickSystemToggleItem.allCases)
             }
         }
+        .disabled(!utility.isEnabled)
     }
 
     // MARK: - Quick Actions
@@ -332,6 +344,7 @@ public struct QuickSystemTogglesSettingsView: View {
                     .foregroundStyle(.orange)
             }
         }
+        .disabled(!utility.isEnabled)
     }
 
     private var headerTint: Color {

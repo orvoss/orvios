@@ -270,6 +270,24 @@ final class FileShelfTests: XCTestCase {
         XCTAssertTrue(store.isEmpty)
     }
 
+    func testDefaultStagingDirectoryIsInApplicationSupportAndExcludedFromBackup() throws {
+        let stagingURL = FileShelfStore.defaultStagingDirectoryURL()
+        let tempPath = FileManager.default.temporaryDirectory.standardizedFileURL.path
+
+        XCTAssertEqual(stagingURL.lastPathComponent, "file-shelf-staging")
+        XCTAssertEqual(stagingURL.deletingLastPathComponent().lastPathComponent, "orvios")
+        XCTAssertFalse(stagingURL.standardizedFileURL.path.hasPrefix(tempPath))
+
+        let testStagingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FileShelfStagingTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: testStagingDir) }
+
+        try FileShelfStore.createStagingDirectoryIfNeeded(at: testStagingDir)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: testStagingDir.path))
+        let values = try testStagingDir.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+    }
+
     func testIsURLInsideManagedStagingDirectorySafetyGuard() {
         let root = URL(fileURLWithPath: "/tmp/orvios-file-shelf", isDirectory: true)
 
@@ -529,6 +547,43 @@ final class FileShelfTests: XCTestCase {
         XCTAssertFalse(detector.record(x: 100, y: 100, timestamp: 1.56))
         XCTAssertFalse(detector.record(x: 150, y: 100, timestamp: 1.64))
         XCTAssertTrue(detector.record(x: 100, y: 100, timestamp: 1.72))
+    }
+
+    func testHighPollingRateOnePointStepsTriggerShakeWithoutDroppingDeltas() {
+        var detector = DragShakeDetector(
+            windowSeconds: 0.7,
+            minimumSegmentDistance: 28,
+            requiredReversals: 3,
+            cooldownSeconds: 1.0
+        )
+
+        var x = 200.0
+        var t = 0.0
+        let dt = 0.002 // 500 Hz polling rate
+        XCTAssertFalse(detector.record(x: x, y: 200, timestamp: t))
+
+        let directions: [Double] = [1, -1, 1, -1]
+        var triggered = false
+        for dir in directions {
+            for _ in 0..<32 {
+                x += dir * 1.0
+                t += dt
+                if detector.record(x: x, y: 200, timestamp: t) {
+                    triggered = true
+                    break
+                }
+            }
+            if triggered { break }
+        }
+        XCTAssertTrue(triggered, "1.0pt high-Hz steps must accumulate and trigger shake detection")
+
+        // Sub-1.5pt oscillating micro-jitter must still not trigger.
+        detector.reset()
+        XCTAssertFalse(detector.record(x: 200, y: 200, timestamp: 2.0))
+        for step in 1...60 {
+            let jitterX = step.isMultiple(of: 2) ? 200.0 : 200.8
+            XCTAssertFalse(detector.record(x: jitterX, y: 200, timestamp: 2.0 + Double(step) * dt))
+        }
     }
 
     func testShakeDetectorIgnoresNonFiniteCoordinates() {

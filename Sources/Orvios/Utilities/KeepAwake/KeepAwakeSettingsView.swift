@@ -79,11 +79,26 @@ public struct KeepAwakeSettingsView: View {
 
             Stepper(
                 "Custom Preset Duration: \(utility.configuration.customDurationMinutes) min",
-                value: $utility.configuration.customDurationMinutes,
+                value: customDurationMinutesBinding,
                 in: KeepAwakeConfiguration.minCustomMinutes...KeepAwakeConfiguration.maxCustomMinutes,
                 step: 5
             )
         }
+    }
+
+    private var customDurationMinutesBinding: Binding<Int> {
+        Binding(
+            get: { utility.configuration.customDurationMinutes },
+            set: { newMinutes in
+                var updated = utility.configuration
+                let previousCustomPreset = updated.customDurationPreset
+                updated.customDurationMinutes = newMinutes
+                if updated.defaultDuration == previousCustomPreset {
+                    updated.defaultDuration = updated.customDurationPreset
+                }
+                utility.configuration = updated
+            }
+        )
     }
 
     private var defaultDurationOptions: [KeepAwakeDurationPreset] {
@@ -91,6 +106,10 @@ public struct KeepAwakeSettingsView: View {
         let custom = utility.configuration.customDurationPreset
         if !options.contains(custom) {
             options.append(custom)
+        }
+        let currentDefault = utility.configuration.defaultDuration
+        if !options.contains(currentDefault) {
+            options.append(currentDefault)
         }
         return options
     }

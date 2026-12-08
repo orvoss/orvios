@@ -9,8 +9,8 @@ import OrviosCore
 /// Uses zero idle timers; a short progress task runs only during an active hold.
 @MainActor
 public final class HoldCmdQEventTap {
-    /// macOS virtual key code for ANSI Q (`kVK_ANSI_Q`).
-    private static let keyCodeQ: Int64 = 12
+    /// Fallback macOS virtual key code for ANSI Q (`kVK_ANSI_Q`) when character lookup is unavailable.
+    private static let fallbackKeyCodeQ: Int64 = 12
 
     public var configuration: QuickSystemTogglesConfiguration {
         didSet {
@@ -39,6 +39,7 @@ public final class HoldCmdQEventTap {
     private var stateMachine = HoldCmdQStateMachine()
     private var activeTargetPID: pid_t?
     private var activeTargetIcon: NSImage?
+    private var activeKeyCode: Int64?
 
     public init(configuration: QuickSystemTogglesConfiguration) {
         self.configuration = configuration
@@ -113,6 +114,10 @@ public final class HoldCmdQEventTap {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: tap) {
+                    stop()
+                    return Unmanaged.passUnretained(event)
+                }
             }
             cancelActiveHold(notify: true)
             return Unmanaged.passUnretained(event)
@@ -144,7 +149,7 @@ public final class HoldCmdQEventTap {
 
     private func handleKeyDown(_ event: CGEvent) -> Unmanaged<CGEvent>? {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        guard keyCode == Self.keyCodeQ && Self.isPureCommandShortcut(event.flags) else {
+        guard Self.isQuitKeyEvent(event) && Self.isPureCommandShortcut(event.flags) else {
             if stateMachine.phase != .idle {
                 cancelActiveHold(notify: true)
             }
@@ -174,6 +179,7 @@ public final class HoldCmdQEventTap {
         case .beganHolding(_, let resolvedName, _):
             activeTargetPID = frontApp?.processIdentifier
             activeTargetIcon = frontApp?.icon
+            activeKeyCode = keyCode
             onHoldProgress?(resolvedName, activeTargetIcon, 0)
             startProgressTask()
             return nil
@@ -193,7 +199,8 @@ public final class HoldCmdQEventTap {
 
     private func handleKeyUp(_ event: CGEvent) -> Unmanaged<CGEvent>? {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        guard keyCode == Self.keyCodeQ else {
+        let matchesQuitKey = activeKeyCode.map { $0 == keyCode } ?? Self.isQuitKeyEvent(event)
+        guard matchesQuitKey else {
             return Unmanaged.passUnretained(event)
         }
 
@@ -236,6 +243,11 @@ public final class HoldCmdQEventTap {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(16))
                 guard !Task.isCancelled, let self else { return }
+                if let expectedPID = self.activeTargetPID,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier != expectedPID {
+                    self.cancelActiveHold(notify: true)
+                    return
+                }
                 let uptime = ProcessInfo.processInfo.systemUptime
                 guard let decision = self.stateMachine.tick(atUptime: uptime) else {
                     self.stopProgressTask()
@@ -272,12 +284,14 @@ public final class HoldCmdQEventTap {
     private func clearTargetMetadata() {
         activeTargetPID = nil
         activeTargetIcon = nil
+        activeKeyCode = nil
     }
 
     private func commitQuit(bundleID: String, appName: String) {
         stopProgressTask()
         let targetPID = activeTargetPID
         let targetIcon = activeTargetIcon
+        let targetKeyCode = activeKeyCode ?? Self.fallbackKeyCodeQ
         clearTargetMetadata()
 
         onHoldCommitted?(bundleID, appName, targetIcon)
@@ -300,12 +314,11 @@ public final class HoldCmdQEventTap {
             return
         }
 
-        postSyntheticCmdQ()
+        postSyntheticCmdQ(keyCode: CGKeyCode(targetKeyCode))
     }
 
-    private func postSyntheticCmdQ() {
+    private func postSyntheticCmdQ(keyCode: CGKeyCode) {
         let source = CGEventSource(stateID: .hidSystemState)
-        let keyCode = CGKeyCode(Self.keyCodeQ)
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false)
         else {
@@ -319,6 +332,13 @@ public final class HoldCmdQEventTap {
 
         keyDown.post(tap: .cghidEventTap)
         keyUp.post(tap: .cghidEventTap)
+    }
+
+    private static func isQuitKeyEvent(_ event: CGEvent) -> Bool {
+        if let characters = NSEvent(cgEvent: event)?.charactersIgnoringModifiers, !characters.isEmpty {
+            return characters.lowercased() == "q"
+        }
+        return event.getIntegerValueField(.keyboardEventKeycode) == fallbackKeyCodeQ
     }
 
     private static func isPureCommandShortcut(_ flags: CGEventFlags) -> Bool {

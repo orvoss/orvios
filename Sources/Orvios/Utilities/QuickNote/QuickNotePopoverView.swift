@@ -2,7 +2,14 @@ import AppKit
 import OrviosCore
 import SwiftUI
 
+@MainActor
 public struct QuickNotePopoverView: View {
+    private static let relativeDateFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.unitsStyle = .full
+        return formatter
+    }()
+
     @Bindable var utility: QuickNoteUtility
     let openSettings: () -> Void
 
@@ -87,7 +94,7 @@ public struct QuickNotePopoverView: View {
             HStack(spacing: 6) {
                 Image(systemName: "square.and.pencil")
                     .font(.system(size: 12, weight: .semibold))
-                Text("Open Quick Note")
+                Text(utility.isNoteOpen ? "Focus Quick Note" : "Open Quick Note")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 0)
                 if let shortcut = utility.configuration.toggleShortcut {
@@ -138,9 +145,7 @@ public struct QuickNotePopoverView: View {
         guard let lastSavedAt = utility.lastSavedAt else {
             return "Not saved yet"
         }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .full
-        return "Saved \(formatter.localizedString(for: lastSavedAt, relativeTo: Date()))"
+        return "Saved \(Self.relativeDateFormatter.localizedString(for: lastSavedAt, relativeTo: Date()))"
     }
 
     // MARK: - Actions

@@ -57,6 +57,8 @@ public final class QuickNoteUtility: OrviosUtility {
     private let hotkeyManager = GlobalHotkeyManager()
     @ObservationIgnored
     private let windowController: QuickNoteWindowController
+    @ObservationIgnored
+    private var isStarted: Bool = false
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -132,6 +134,12 @@ public final class QuickNoteUtility: OrviosUtility {
         windowController.onGeometryChange = { [weak self] frame in
             self?.rememberGeometry(frame)
         }
+        windowController.onFontSizeChange = { [weak self] fontSize in
+            guard let self else { return }
+            var updated = self.configuration
+            updated.fontSize = fontSize
+            self.configuration = updated
+        }
 
         hotkeyManager.onHotKeyPressed = { [weak self] in
             self?.handleHotkey()
@@ -141,11 +149,14 @@ public final class QuickNoteUtility: OrviosUtility {
     // MARK: - OrviosUtility
 
     public func start() {
+        guard !isStarted else { return }
+        isStarted = true
         reconcileHotkey()
         refreshNoteSnapshot()
     }
 
     public func stop() {
+        isStarted = false
         windowController.tearDown()
         hotkeyManager.unregister()
     }
@@ -201,8 +212,9 @@ public final class QuickNoteUtility: OrviosUtility {
     }
 
     public func revealFileInFinder() {
+        let flushed = windowController.flushSave()
         let store = currentStore
-        if !store.fileExists {
+        if flushed && !store.fileExists {
             // Create it so Finder has something to select.
             try? store.save(windowController.currentText())
         }
@@ -284,6 +296,7 @@ public final class QuickNoteUtility: OrviosUtility {
     }
 
     private func reconcileHotkey() {
+        guard isStarted else { return }
         let shortcut = configuration.isEnabled ? configuration.toggleShortcut : nil
         let succeeded = hotkeyManager.register(shortcut)
         hotkeyRegistrationFailed = !succeeded && shortcut != nil

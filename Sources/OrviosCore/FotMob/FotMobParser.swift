@@ -69,8 +69,12 @@ public enum FotMobParser {
 
     /// Parses either a direct FotMob team JSON payload or a FotMob team HTML page
     /// containing Next.js `__NEXT_DATA__` into a `FotMobTeamSnapshot`.
-    public static func parseTeamSnapshot(from data: Data, now: Date = Date()) throws -> FotMobTeamSnapshot {
-        let dict = try decodeTeamPayloadDictionary(from: data)
+    public static func parseTeamSnapshot(
+        from data: Data,
+        expectedTeamID: Int? = nil,
+        now: Date = Date()
+    ) throws -> FotMobTeamSnapshot {
+        let dict = try decodeTeamPayloadDictionary(from: data, expectedTeamID: expectedTeamID)
 
         let team = try parseTeamDetails(from: dict)
         let dateParser = DateParser()
@@ -549,29 +553,45 @@ public enum FotMobParser {
     }
 
     private static func mergeMatches(_ existing: FotMobMatch, _ incoming: FotMobMatch) -> FotMobMatch {
+        let existingPriority = statusPriority(existing.status)
+        let incomingPriority = statusPriority(incoming.status)
+
         let preferredStatus: FotMobMatchStatus
-        if statusPriority(incoming.status) > statusPriority(existing.status) {
+        let primaryScoreSource: FotMobMatch
+        let secondaryScoreSource: FotMobMatch
+
+        if incomingPriority > existingPriority {
             preferredStatus = incoming.status
+            primaryScoreSource = incoming
+            secondaryScoreSource = existing
+        } else if existingPriority > incomingPriority {
+            preferredStatus = existing.status
+            primaryScoreSource = existing
+            secondaryScoreSource = incoming
         } else if case .live(let existingClock) = existing.status,
                   case .live(let incomingClock) = incoming.status {
             let clock = (incomingClock?.isEmpty == false ? incomingClock : nil)
                 ?? (existingClock?.isEmpty == false ? existingClock : nil)
             preferredStatus = .live(clock: clock)
+            primaryScoreSource = incoming
+            secondaryScoreSource = existing
         } else {
             preferredStatus = existing.status
+            primaryScoreSource = incoming
+            secondaryScoreSource = existing
         }
 
         let mergedHome = FotMobMatchSide(
             id: existing.home.id,
             name: existing.home.name.isEmpty ? incoming.home.name : existing.home.name,
             shortName: existing.home.shortName ?? incoming.home.shortName,
-            score: incoming.home.score ?? existing.home.score
+            score: primaryScoreSource.home.score ?? secondaryScoreSource.home.score
         )
         let mergedAway = FotMobMatchSide(
             id: existing.away.id,
             name: existing.away.name.isEmpty ? incoming.away.name : existing.away.name,
             shortName: existing.away.shortName ?? incoming.away.shortName,
-            score: incoming.away.score ?? existing.away.score
+            score: primaryScoreSource.away.score ?? secondaryScoreSource.away.score
         )
 
         return FotMobMatch(
@@ -590,8 +610,8 @@ public enum FotMobParser {
         switch status {
         case .scheduled: return 0
         case .postponed, .cancelled: return 1
-        case .finished: return 2
-        case .live: return 3
+        case .live: return 2
+        case .finished: return 3
         }
     }
 
@@ -610,12 +630,17 @@ public enum FotMobParser {
         )
     }
 
-    private static func decodeTeamPayloadDictionary(from data: Data) throws -> [String: JSONValue] {
+    private static func decodeTeamPayloadDictionary(
+        from data: Data,
+        expectedTeamID: Int?
+    ) throws -> [String: JSONValue] {
         let jsonData: Data
         if startsLikeJSON(data) {
             jsonData = data
         } else if let extracted = extractNextDataJSON(from: data) {
             jsonData = extracted
+        } else if looksLikeHTML(data) {
+            throw FotMobError.decodingError("FotMob page did not contain embedded __NEXT_DATA__ team data.")
         } else {
             jsonData = data
         }
@@ -643,27 +668,66 @@ public enum FotMobParser {
                 throw FotMobError.decodingError("Missing team data in FotMob page response.")
             }
 
-            if let teamKey = fallback.keys.sorted().first(where: { $0.hasPrefix("team-") }) {
-                guard let teamValue = fallback[teamKey] else {
-                    throw FotMobError.teamNotFound
-                }
-                if teamValue is NSNull {
-                    throw FotMobError.teamNotFound
-                }
-                guard let resolved = teamValue as? [String: Any] else {
-                    throw FotMobError.decodingError("Unexpected team payload in FotMob page data.")
-                }
-                teamDict = resolved
-            } else if page == "/404" {
-                throw FotMobError.teamNotFound
-            } else {
-                throw FotMobError.decodingError("Missing team data in FotMob page response.")
-            }
+            teamDict = try resolveFallbackTeamDictionary(
+                from: fallback,
+                expectedTeamID: expectedTeamID,
+                page: page
+            )
         } else {
             teamDict = rootDict
         }
 
         return extractRelevantTeamFields(from: teamDict)
+    }
+
+    private static func resolveFallbackTeamDictionary(
+        from fallback: [String: Any],
+        expectedTeamID: Int?,
+        page: String?
+    ) throws -> [String: Any] {
+        if let expectedTeamID, expectedTeamID > 0 {
+            let exactKey = "team-\(expectedTeamID)"
+            if let exactValue = fallback[exactKey] {
+                if exactValue is NSNull {
+                    throw FotMobError.teamNotFound
+                }
+                if let resolved = exactValue as? [String: Any],
+                   extractDetailsID(from: resolved) == expectedTeamID {
+                    return resolved
+                }
+            }
+
+            for key in fallback.keys.sorted() where key.hasPrefix("team-") {
+                if let candidate = fallback[key] as? [String: Any],
+                   extractDetailsID(from: candidate) == expectedTeamID {
+                    return candidate
+                }
+            }
+        }
+
+        if let teamKey = fallback.keys.sorted().first(where: { $0.hasPrefix("team-") }) {
+            guard let teamValue = fallback[teamKey] else {
+                throw FotMobError.teamNotFound
+            }
+            if teamValue is NSNull {
+                throw FotMobError.teamNotFound
+            }
+            guard let resolved = teamValue as? [String: Any] else {
+                throw FotMobError.decodingError("Unexpected team payload in FotMob page data.")
+            }
+            return resolved
+        }
+
+        if page == "/404" {
+            throw FotMobError.teamNotFound
+        }
+        throw FotMobError.decodingError("Missing team data in FotMob page response.")
+    }
+
+    private static func extractDetailsID(from teamDict: [String: Any]) -> Int? {
+        let details = (teamDict["details"] as? [String: Any]) ?? teamDict
+        guard let rawID = details["id"] else { return nil }
+        return JSONValue.from(rawID).intValue
     }
 
     private static func extractRelevantTeamFields(from teamDict: [String: Any]) -> [String: JSONValue] {
@@ -707,6 +771,20 @@ public enum FotMobParser {
             case 0x20, 0x09, 0x0A, 0x0D: // space, tab, LF, CR
                 continue
             case UInt8(ascii: "{"), UInt8(ascii: "["):
+                return true
+            default:
+                return false
+            }
+        }
+        return false
+    }
+
+    private static func looksLikeHTML(_ data: Data) -> Bool {
+        for byte in data {
+            switch byte {
+            case 0x20, 0x09, 0x0A, 0x0D: // space, tab, LF, CR
+                continue
+            case UInt8(ascii: "<"):
                 return true
             default:
                 return false

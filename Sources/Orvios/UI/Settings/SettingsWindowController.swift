@@ -52,10 +52,11 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
             newWindow.title = "orvios Settings"
             newWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             newWindow.toolbarStyle = .unified
-            newWindow.setContentSize(NSSize(width: 660, height: 480))
-            newWindow.minSize = NSSize(width: 600, height: 420)
+            newWindow.setContentSize(NSSize(width: 740, height: 560))
+            newWindow.minSize = NSSize(width: 640, height: 460)
             newWindow.isReleasedWhenClosed = false
             newWindow.center()
+            newWindow.setFrameAutosaveName("OrviosSettingsWindow")
             newWindow.delegate = self
             window = newWindow
         }
@@ -68,5 +69,12 @@ public final class SettingsWindowController: NSObject, NSWindowDelegate {
     public func windowDidBecomeKey(_ notification: Notification) {
         registry.refreshAllPermissions()
         launchAtLogin.refresh()
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        closing.delegate = nil
+        closing.contentViewController = nil
+        window = nil
     }
 }

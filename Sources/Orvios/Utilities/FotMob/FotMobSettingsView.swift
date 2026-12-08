@@ -5,6 +5,7 @@ public struct FotMobSettingsView: View {
     @Bindable var utility: FotMobUtility
 
     @State private var searchQuery: String = ""
+    @State private var lastSubmittedQuery: String = ""
     @State private var directTeamInput: String = ""
     @State private var directInputError: String?
 
@@ -135,16 +136,52 @@ public struct FotMobSettingsView: View {
                     .font(.subheadline.weight(.medium))
 
                 HStack(spacing: 8) {
-                    TextField("e.g. Liverpool, Arsenal, Real Madrid", text: $searchQuery)
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit {
-                            utility.searchTeams(query: searchQuery)
+                    ZStack(alignment: .trailing) {
+                        TextField("e.g. Liverpool, Arsenal, Real Madrid", text: $searchQuery)
+                            .textFieldStyle(.roundedBorder)
+                            .onSubmit {
+                                submitSearchNow()
+                            }
+
+                        if !searchQuery.isEmpty {
+                            Button {
+                                searchQuery = ""
+                                lastSubmittedQuery = ""
+                                utility.clearSearch()
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 6)
+                            .help("Clear search")
                         }
+                    }
 
                     Button("Search") {
-                        utility.searchTeams(query: searchQuery)
+                        submitSearchNow()
                     }
                     .disabled(searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || utility.isSearching)
+                }
+                .task(id: searchQuery) {
+                    let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty {
+                        lastSubmittedQuery = ""
+                        utility.clearSearch()
+                        return
+                    }
+                    guard trimmed.count >= 2, trimmed != lastSubmittedQuery else {
+                        return
+                    }
+                    do {
+                        try await Task.sleep(for: .milliseconds(350))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, trimmed != lastSubmittedQuery else { return }
+                    lastSubmittedQuery = trimmed
+                    utility.searchTeams(query: trimmed)
                 }
 
                 if utility.isSearching {
@@ -333,6 +370,17 @@ public struct FotMobSettingsView: View {
             return hours == 1 ? "Every 1 hour" : "Every \(hours) hours"
         }
         return "Every \(minutes) min"
+    }
+
+    private func submitSearchNow() {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            lastSubmittedQuery = ""
+            utility.clearSearch()
+            return
+        }
+        lastSubmittedQuery = trimmed
+        utility.searchTeams(query: trimmed)
     }
 
     private func applyDirectTeamInput() {

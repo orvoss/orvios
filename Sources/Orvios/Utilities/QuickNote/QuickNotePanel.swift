@@ -7,6 +7,10 @@ import AppKit
 final class QuickNotePanel: NSPanel {
     /// Called for Escape (`cancelOperation:`) so the owner can save and dismiss the note.
     var onRequestClose: (() -> Void)?
+    /// Called for `⌘+` / `⌘=`, `⌘-`, and `⌘0` font size shortcuts.
+    var onZoomIn: (() -> Void)?
+    var onZoomOut: (() -> Void)?
+    var onZoomReset: (() -> Void)?
 
     init(contentRect: NSRect) {
         super.init(
@@ -37,5 +41,30 @@ final class QuickNotePanel: NSPanel {
     /// Escape arrives here via the responder chain, even while the text view is first responder.
     override func cancelOperation(_ sender: Any?) {
         onRequestClose?()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function])
+        let chars = event.charactersIgnoringModifiers ?? ""
+
+        if (flags == [.command] || flags == [.command, .shift]) && (chars == "+" || chars == "=") {
+            onZoomIn?()
+            return true
+        }
+        if flags == [.command] && chars == "-" {
+            onZoomOut?()
+            return true
+        }
+        if flags == [.command] && chars == "0" {
+            onZoomReset?()
+            return true
+        }
+
+        return super.performKeyEquivalent(with: event)
     }
 }

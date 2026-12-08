@@ -4,7 +4,7 @@ import Foundation
 /// persistence serialization, and safe temporary-file cleanup planning.
 public struct FileShelfStore: Equatable, Sendable {
     public static let persistenceFileName = "file-shelf-items.json"
-    public static let stagingDirectoryName = "orvios-file-shelf"
+    public static let stagingDirectoryName = "file-shelf-staging"
 
     public private(set) var items: [ShelfItem]
 
@@ -250,19 +250,34 @@ public struct FileShelfStore: Equatable, Sendable {
         return FileShelfStore(items: payload.items)
     }
 
-    public static func defaultPersistenceURL(fileManager: FileManager = .default) -> URL {
+    private static func applicationSupportDirectoryURL(fileManager: FileManager) -> URL {
         let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fileManager.homeDirectoryForCurrentUser
                 .appendingPathComponent("Library", isDirectory: true)
                 .appendingPathComponent("Application Support", isDirectory: true)
-        return appSupport
-            .appendingPathComponent("orvios", isDirectory: true)
+        return appSupport.appendingPathComponent("orvios", isDirectory: true)
+    }
+
+    public static func defaultPersistenceURL(fileManager: FileManager = .default) -> URL {
+        applicationSupportDirectoryURL(fileManager: fileManager)
             .appendingPathComponent(persistenceFileName, isDirectory: false)
     }
 
     public static func defaultStagingDirectoryURL(fileManager: FileManager = .default) -> URL {
-        fileManager.temporaryDirectory
+        applicationSupportDirectoryURL(fileManager: fileManager)
             .appendingPathComponent(stagingDirectoryName, isDirectory: true)
+    }
+
+    /// Creates the managed staging directory if needed and excludes it from Time Machine backups.
+    public static func createStagingDirectoryIfNeeded(
+        at directoryURL: URL = defaultStagingDirectoryURL(),
+        fileManager: FileManager = .default
+    ) throws {
+        var url = directoryURL
+        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? url.setResourceValues(resourceValues)
     }
 
     /// Defense-in-depth check ensuring a file URL physically resides inside the managed staging folder.

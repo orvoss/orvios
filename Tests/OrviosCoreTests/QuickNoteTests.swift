@@ -174,12 +174,26 @@ final class QuickNoteTests: XCTestCase {
         XCTAssertEqual(store.load(), "Buy milk\nCall Sam")
     }
 
-    func testLoadMissingFileReturnsEmptyString() {
+    func testLoadMissingFileReturnsEmptyString() throws {
         let store = QuickNoteStore(fileURL: tempDirectory.appendingPathComponent("missing.md"))
 
         XCTAssertFalse(store.fileExists)
         XCTAssertEqual(store.load(), "")
+        XCTAssertEqual(try store.loadOrThrow(), "")
         XCTAssertNil(store.modificationDate())
+    }
+
+    func testLoadOrThrowReturnsContentAndRethrowsNonMissingReadErrors() throws {
+        let noteURL = tempDirectory.appendingPathComponent("existing.md")
+        let noteStore = QuickNoteStore(fileURL: noteURL)
+        try noteStore.save("Important note")
+        XCTAssertEqual(try noteStore.loadOrThrow(), "Important note")
+
+        // Reading a directory as a file produces a non-ENOENT read error and must not be swallowed.
+        let directoryURL = tempDirectory.appendingPathComponent("not-a-file", isDirectory: true)
+        try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        let unreadableStore = QuickNoteStore(fileURL: directoryURL)
+        XCTAssertThrowsError(try unreadableStore.loadOrThrow())
     }
 
     func testSaveOverwritesExistingContent() throws {
@@ -402,6 +416,14 @@ final class QuickNoteTests: XCTestCase {
 
     func testPreviewLeavesShortTextUntouched() {
         XCTAssertEqual(QuickNoteStats.makePreview(of: "short", maxLines: 3, maxCharacters: 10), "short")
+    }
+
+    func testPreviewBoundaryTruncationMatchesExactCharacterLimit() {
+        XCTAssertEqual(QuickNoteStats.makePreview(of: "1234567890", maxLines: 3, maxCharacters: 10), "1234567890")
+        XCTAssertEqual(QuickNoteStats.makePreview(of: "1234567890\n\n   ", maxLines: 3, maxCharacters: 10), "1234567890")
+        XCTAssertEqual(QuickNoteStats.makePreview(of: "1234567890\nx", maxLines: 3, maxCharacters: 10), "1234567890…")
+        XCTAssertEqual(QuickNoteStats.makePreview(of: "123456789\nx", maxLines: 3, maxCharacters: 10), "123456789…")
+        XCTAssertEqual(QuickNoteStats.makePreview(of: "1234567890\nx", maxLines: 1, maxCharacters: 10), "1234567890")
     }
 
     // MARK: - Frame geometry

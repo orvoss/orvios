@@ -118,6 +118,14 @@ public final class WindowSwitcherEventTap {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap = eventTap {
                 CGEvent.tapEnable(tap: tap, enable: true)
+                if !CGEvent.tapIsEnabled(tap: tap) {
+                    let wasOpen = isSwitcherOpen
+                    stop()
+                    if wasOpen {
+                        onKeyCommand?(.cancel)
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
             }
             if isSwitcherOpen {
                 onKeyCommand?(.cancel)
@@ -163,7 +171,10 @@ public final class WindowSwitcherEventTap {
                     trigger: configuration.triggerShortcut
                 )
                 if triggerMatch.matched {
-                    onTrigger?(triggerMatch.reverse)
+                    let reverse = triggerMatch.reverse
+                    Task { @MainActor [weak self] in
+                        self?.onTrigger?(reverse)
+                    }
                     return nil
                 }
                 return Unmanaged.passUnretained(event)
@@ -235,7 +246,7 @@ public final class WindowSwitcherEventTap {
         }
     }
 
-    private static func modifiers(from flags: CGEventFlags) -> GlobalHotkey.Modifiers {
+    static func modifiers(from flags: CGEventFlags) -> GlobalHotkey.Modifiers {
         var result: GlobalHotkey.Modifiers = []
         if flags.contains(.maskCommand)   { result.insert(.command) }
         if flags.contains(.maskAlternate) { result.insert(.option) }

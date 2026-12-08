@@ -8,6 +8,12 @@ import SwiftUI
 @Observable
 public final class QuickSystemTogglesUtility: OrviosUtility {
     private static let configStorageKey = "orvios.quickSystemToggles.configuration"
+    private nonisolated static let interfaceThemeChangedNotification = Notification.Name("AppleInterfaceThemeChangedNotification")
+
+    private struct ActionTaskEntry {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
 
     public let descriptor = UtilityDescriptor(
         id: "quick-system-toggles",
@@ -52,7 +58,11 @@ public final class QuickSystemTogglesUtility: OrviosUtility {
     @ObservationIgnored
     private var isStarted: Bool = false
     @ObservationIgnored
-    private nonisolated(unsafe) var actionTasks: [QuickSystemToggleItem: Task<Void, Never>] = [:]
+    private nonisolated(unsafe) var actionTasks: [QuickSystemToggleItem: ActionTaskEntry] = [:]
+    @ObservationIgnored
+    private nonisolated(unsafe) var themeObserver: NSObjectProtocol?
+    @ObservationIgnored
+    private var bundleDisplayNameCache: [String: String] = [:]
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -130,14 +140,18 @@ public final class QuickSystemTogglesUtility: OrviosUtility {
     }
 
     deinit {
-        for task in actionTasks.values {
-            task.cancel()
+        for entry in actionTasks.values {
+            entry.task.cancel()
+        }
+        if let themeObserver {
+            DistributedNotificationCenter.default().removeObserver(themeObserver)
         }
     }
 
     public func start() {
         guard !isStarted else { return }
         isStarted = true
+        installThemeObserver()
         refreshSystemStates()
         reconcileEventTap()
         if configuration.isEnabled && configuration.holdCmdQEnabled && !permissionManager.isTrusted {
@@ -148,8 +162,9 @@ public final class QuickSystemTogglesUtility: OrviosUtility {
 
     public func stop() {
         isStarted = false
-        for task in actionTasks.values {
-            task.cancel()
+        removeThemeObserver()
+        for entry in actionTasks.values {
+            entry.task.cancel()
         }
         actionTasks.removeAll()
         busyItems.removeAll()
@@ -261,14 +276,15 @@ public final class QuickSystemTogglesUtility: OrviosUtility {
         runToggleTask(for: .darkMode) { [weak self] in
             let ok = await SystemToggleExecutor.setDarkModeEnabled(enabled)
             guard !Task.isCancelled, let self else { return }
-            self.isDarkModeEnabled = SystemToggleExecutor.isDarkModeEnabled()
             if ok {
+                self.isDarkModeEnabled = enabled
                 self.onActionPerformed?(
                     "Appearance",
                     enabled ? "Dark Mode" : "Light Mode",
                     enabled ? "moon.fill" : "sun.max.fill"
                 )
             } else {
+                self.isDarkModeEnabled = SystemToggleExecutor.isDarkModeEnabled()
                 self.lastErrorMessage = "Could not switch Appearance. Allow Automation for System Events in Privacy & Security."
             }
             self.onStateChange?()
@@ -335,6 +351,12 @@ public final class QuickSystemTogglesUtility: OrviosUtility {
         configuration = updated
     }
 
+    public func resetVisibleItems() {
+        var updated = configuration
+        updated.resetVisibleItems()
+        configuration = updated
+    }
+
     public func resetDefaults() {
         var reset = QuickSystemTogglesConfiguration()
         reset.isEnabled = configuration.isEnabled
@@ -342,15 +364,22 @@ public final class QuickSystemTogglesUtility: OrviosUtility {
     }
 
     public func displayName(forBundleID bundleID: String) -> String {
+        let key = bundleID.lowercased()
+        if let cached = bundleDisplayNameCache[key] {
+            return cached
+        }
+        let resolved: String
         if let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier?.lowercased() == bundleID.lowercased()
+            $0.bundleIdentifier?.lowercased() == key
         }), let name = running.localizedName, !name.isEmpty {
-            return name
+            resolved = name
+        } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            resolved = appURL.deletingPathExtension().lastPathComponent
+        } else {
+            resolved = bundleID
         }
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            return appURL.deletingPathExtension().lastPathComponent
-        }
-        return bundleID
+        bundleDisplayNameCache[key] = resolved
+        return resolved
     }
 
     // MARK: - Views
@@ -373,16 +402,43 @@ public final class QuickSystemTogglesUtility: OrviosUtility {
         for item: QuickSystemToggleItem,
         operation: @escaping @MainActor () async -> Void
     ) {
-        actionTasks[item]?.cancel()
+        actionTasks[item]?.task.cancel()
+        let launchID = UUID()
         busyItems.insert(item)
-        actionTasks[item] = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             defer {
-                if let self {
+                if let self, self.actionTasks[item]?.id == launchID {
                     self.busyItems.remove(item)
                     self.actionTasks[item] = nil
                 }
             }
             await operation()
+        }
+        actionTasks[item] = ActionTaskEntry(id: launchID, task: task)
+    }
+
+    private func installThemeObserver() {
+        guard themeObserver == nil else { return }
+        themeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Self.interfaceThemeChangedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isStarted else { return }
+                let darkMode = SystemToggleExecutor.isDarkModeEnabled()
+                if darkMode != self.isDarkModeEnabled {
+                    self.isDarkModeEnabled = darkMode
+                    self.onStateChange?()
+                }
+            }
+        }
+    }
+
+    private func removeThemeObserver() {
+        if let themeObserver {
+            DistributedNotificationCenter.default().removeObserver(themeObserver)
+            self.themeObserver = nil
         }
     }
 

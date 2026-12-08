@@ -447,6 +447,145 @@ final class FotMobTests: XCTestCase {
         }
     }
 
+    func testParseTeamSnapshotPrefersExpectedTeamKeyInNextDataFallback() throws {
+        let now = Self.isoDate("2026-12-08T12:00:00Z")
+        let html = """
+        <!DOCTYPE html><html><body>
+        <script id="__NEXT_DATA__" type="application/json">
+        {
+          "props": {
+            "pageProps": {
+              "fallback": {
+                "team-100": {
+                  "details": { "id": 100, "name": "Other Club", "shortName": "OTH" }
+                },
+                "team-8650": {
+                  "details": { "id": 8650, "name": "Liverpool", "shortName": "LIV" }
+                }
+              }
+            }
+          },
+          "page": "/teams/[...params]"
+        }
+        </script>
+        </body></html>
+        """
+
+        let snapshot = try FotMobParser.parseTeamSnapshot(
+            from: Data(html.utf8),
+            expectedTeamID: 8650,
+            now: now
+        )
+        XCTAssertEqual(snapshot.team.id, 8650)
+        XCTAssertEqual(snapshot.team.name, "Liverpool")
+    }
+
+    func testParseHTMLWithoutNextDataThrowsDistinctDecodingError() {
+        let html = "<!DOCTYPE html><html><body><h1>Just a moment…</h1></body></html>"
+        XCTAssertThrowsError(try FotMobParser.parseTeamSnapshot(from: Data(html.utf8))) { error in
+            guard case FotMobError.decodingError(let message) = error else {
+                XCTFail("Expected decodingError, got \(error)")
+                return
+            }
+            XCTAssertTrue(message.contains("__NEXT_DATA__"), "Expected distinct __NEXT_DATA__ message, got: \(message)")
+        }
+    }
+
+    func testMergeMatchesPrefersFinishedOverStaleLiveAndPreservesFinishedScore() throws {
+        let now = Self.isoDate("2026-04-12T18:00:00Z")
+        // Finished in allFixtures (2-1), stale live in overview (1-1) -> finished 2-1 must win.
+        let finishedFirstJSON = """
+        {
+          "details": { "id": 8650, "name": "Liverpool" },
+          "fixtures": {
+            "allFixtures": {
+              "fixtures": [
+                {
+                  "id": "9100",
+                  "home": { "id": 8650, "name": "Liverpool", "score": 2 },
+                  "away": { "id": 9825, "name": "Arsenal", "score": 1 },
+                  "status": {
+                    "utcTime": "2026-04-12T15:00:00Z",
+                    "started": true,
+                    "finished": true,
+                    "cancelled": false,
+                    "reason": { "short": "FT" }
+                  }
+                }
+              ]
+            }
+          },
+          "overview": {
+            "lastMatch": {
+              "id": "9100",
+              "home": { "id": 8650, "name": "Liverpool", "score": 1 },
+              "away": { "id": 9825, "name": "Arsenal", "score": 1 },
+              "status": {
+                "utcTime": "2026-04-12T15:00:00Z",
+                "started": true,
+                "finished": false,
+                "ongoing": true,
+                "liveTime": { "short": "88'" }
+              }
+            }
+          }
+        }
+        """
+
+        let snapshot1 = try FotMobParser.parseTeamSnapshot(from: Data(finishedFirstJSON.utf8), now: now)
+        XCTAssertFalse(snapshot1.isLive)
+        let match1 = try XCTUnwrap(snapshot1.lastCompletedMatch)
+        XCTAssertEqual(match1.status, .finished)
+        XCTAssertEqual(match1.home.score, 2)
+        XCTAssertEqual(match1.away.score, 1)
+
+        // Reverse ordering: stale live in allFixtures (1-1), finished in overview (2-1) -> finished 2-1 must still win.
+        let liveFirstJSON = """
+        {
+          "details": { "id": 8650, "name": "Liverpool" },
+          "fixtures": {
+            "allFixtures": {
+              "fixtures": [
+                {
+                  "id": "9101",
+                  "home": { "id": 8650, "name": "Liverpool", "score": 1 },
+                  "away": { "id": 9825, "name": "Arsenal", "score": 1 },
+                  "status": {
+                    "utcTime": "2026-04-12T15:00:00Z",
+                    "started": true,
+                    "finished": false,
+                    "ongoing": true,
+                    "liveTime": { "short": "88'" }
+                  }
+                }
+              ]
+            }
+          },
+          "overview": {
+            "lastMatch": {
+              "id": "9101",
+              "home": { "id": 8650, "name": "Liverpool", "score": 2 },
+              "away": { "id": 9825, "name": "Arsenal", "score": 1 },
+              "status": {
+                "utcTime": "2026-04-12T15:00:00Z",
+                "started": true,
+                "finished": true,
+                "cancelled": false,
+                "reason": { "short": "FT" }
+              }
+            }
+          }
+        }
+        """
+
+        let snapshot2 = try FotMobParser.parseTeamSnapshot(from: Data(liveFirstJSON.utf8), now: now)
+        XCTAssertFalse(snapshot2.isLive)
+        let match2 = try XCTUnwrap(snapshot2.lastCompletedMatch)
+        XCTAssertEqual(match2.status, .finished)
+        XCTAssertEqual(match2.home.score, 2)
+        XCTAssertEqual(match2.away.score, 1)
+    }
+
     // MARK: - Search Suggestions Parsing
 
     func testParseSearchSuggestionsModernGroupedFormat() throws {

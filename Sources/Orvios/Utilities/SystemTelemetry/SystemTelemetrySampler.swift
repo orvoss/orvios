@@ -6,55 +6,91 @@ import OrviosCore
 
 /// Low-overhead macOS hardware telemetry sampler using IOKit (`AppleSmartBattery` + `IOPowerSources`),
 /// Mach `host_statistics64` (`HOST_CPU_LOAD_INFO`, `HOST_VM_INFO64`), `sysctlbyname`, and BSD `getifaddrs`.
-@MainActor
-public final class SystemTelemetrySampler {
+public actor SystemTelemetrySampler {
+    /// Result of a telemetry sample including whether delta-based metrics (CPU & network) had a valid prior baseline.
+    public struct SampleResult: Sendable {
+        public let snapshot: SystemTelemetrySnapshot
+        public let hasValidCPUDelta: Bool
+        public let hasValidNetworkDelta: Bool
+
+        public var needsWarmupSample: Bool {
+            !hasValidCPUDelta || !hasValidNetworkDelta
+        }
+    }
+
     private var previousCPUTicks: CPUTicks?
     private var previousNetworkInterfaces: [String: NetworkByteCounters]?
     private var previousNetworkTimestamp: TimeInterval?
+    private var previousSampleUptime: TimeInterval?
 
     public init() {}
 
-    /// Clears stateful delta baselines (e.g. after system sleep/wake or re-enabling)
+    /// Clears stateful delta baselines (e.g. after system sleep/wake, polling pause, or re-enabling)
     /// so the next sample does not compute a stale cross-gap rate.
     public func resetBaselines() {
         previousCPUTicks = nil
         previousNetworkInterfaces = nil
         previousNetworkTimestamp = nil
+        previousSampleUptime = nil
     }
 
     /// Captures a complete point-in-time snapshot of battery, CPU, memory, and network telemetry.
     public func sample(now: Date = Date()) -> SystemTelemetrySnapshot {
+        sampleResult(now: now).snapshot
+    }
+
+    /// Captures a snapshot along with delta-validity flags so callers can avoid plotting synthetic
+    /// cold-start `0` points and schedule an immediate short follow-up sample.
+    public func sampleResult(
+        now: Date = Date(),
+        maxBaselineGap: TimeInterval? = nil,
+        resetBaseline: Bool = false
+    ) -> SampleResult {
         let uptime = ProcessInfo.processInfo.systemUptime
 
-        let battery = Self.readBattery()
-        let cpu = sampleCPU()
-        let memory = Self.readMemory()
-        let network = sampleNetwork(at: uptime)
+        if resetBaseline {
+            resetBaselines()
+        } else if let maxBaselineGap,
+                  let previousUptime = previousSampleUptime,
+                  uptime < previousUptime || (uptime - previousUptime) > maxBaselineGap {
+            resetBaselines()
+        }
+        previousSampleUptime = uptime
 
-        return SystemTelemetrySnapshot(
+        let battery = Self.readBattery()
+        let (cpu, hasValidCPUDelta) = sampleCPU()
+        let memory = Self.readMemory()
+        let (network, hasValidNetworkDelta) = sampleNetwork(at: uptime)
+
+        let snapshot = SystemTelemetrySnapshot(
             timestamp: now,
             battery: battery,
             cpu: cpu,
             memory: memory,
             network: network
         )
+        return SampleResult(
+            snapshot: snapshot,
+            hasValidCPUDelta: hasValidCPUDelta,
+            hasValidNetworkDelta: hasValidNetworkDelta
+        )
     }
 
     // MARK: - Stateful Delta Samplers
 
-    private func sampleCPU() -> CPUTelemetry {
+    private func sampleCPU() -> (CPUTelemetry, Bool) {
         guard let currentTicks = Self.readCPUTicks() else {
-            return .zero
+            return (.zero, false)
         }
         defer { previousCPUTicks = currentTicks }
 
         guard let previousTicks = previousCPUTicks else {
-            return .zero
+            return (.zero, false)
         }
-        return TelemetryCalculator.cpuTelemetry(previous: previousTicks, current: currentTicks)
+        return (TelemetryCalculator.cpuTelemetry(previous: previousTicks, current: currentTicks), true)
     }
 
-    private func sampleNetwork(at uptime: TimeInterval) -> NetworkTelemetry {
+    private func sampleNetwork(at uptime: TimeInterval) -> (NetworkTelemetry, Bool) {
         let currentInterfaces = Self.readNetworkInterfaceCounters(at: uptime)
         defer {
             previousNetworkInterfaces = currentInterfaces
@@ -64,19 +100,34 @@ public final class SystemTelemetrySampler {
         guard let previousInterfaces = previousNetworkInterfaces,
               let previousTimestamp = previousNetworkTimestamp
         else {
-            return NetworkTelemetry(
-                downloadBytesPerSecond: 0.0,
-                uploadBytesPerSecond: 0.0,
-                activeInterfaceCount: currentInterfaces.count
+            return (
+                NetworkTelemetry(
+                    downloadBytesPerSecond: 0.0,
+                    uploadBytesPerSecond: 0.0,
+                    activeInterfaceCount: currentInterfaces.count
+                ),
+                false
             )
         }
 
         let elapsed = uptime - previousTimestamp
-        return TelemetryCalculator.networkTelemetry(
+        guard elapsed.isFinite, elapsed > 0 else {
+            return (
+                NetworkTelemetry(
+                    downloadBytesPerSecond: 0.0,
+                    uploadBytesPerSecond: 0.0,
+                    activeInterfaceCount: currentInterfaces.count
+                ),
+                false
+            )
+        }
+
+        let telemetry = TelemetryCalculator.networkTelemetry(
             previousInterfaces: previousInterfaces,
             currentInterfaces: currentInterfaces,
             elapsedSeconds: elapsed
         )
+        return (telemetry, true)
     }
 
     // MARK: - Battery & Power (IOKit AppleSmartBattery + IOPowerSources Fallback)
@@ -91,9 +142,8 @@ public final class SystemTelemetrySampler {
     }
 
     public static func readBattery() -> BatteryTelemetry {
-        let iops = readIOPowerSourcesFallback()
-
         guard let props = readAppleSmartBatteryProperties() else {
+            let iops = readIOPowerSourcesFallback()
             guard iops.hasBattery else {
                 return .noBattery
             }
@@ -111,8 +161,33 @@ public final class SystemTelemetrySampler {
             return .noBattery
         }
 
-        let isPluggedIn = boolValue(props["ExternalConnected"]) ?? iops.isPluggedIn
-        let isCharging = boolValue(props["IsCharging"]) ?? iops.isCharging
+        let rawPluggedIn = boolValue(props["ExternalConnected"])
+        let rawCharging = boolValue(props["IsCharging"])
+        let rawChargePercent = computeChargePercent(from: props)
+
+        let preliminaryPluggedIn = rawPluggedIn ?? false
+        let preliminaryCharging = rawCharging ?? false
+        let rawTimeRemaining: Int?
+        if preliminaryCharging {
+            rawTimeRemaining = validMinutes(intValue(props["AvgTimeToFull"]))
+                ?? validMinutes(intValue(props["TimeRemaining"]))
+        } else if !preliminaryPluggedIn {
+            rawTimeRemaining = validMinutes(intValue(props["AvgTimeToEmpty"]))
+                ?? validMinutes(intValue(props["TimeRemaining"]))
+        } else {
+            rawTimeRemaining = nil
+        }
+
+        // Only invoke IOPSCopyPowerSourcesInfo XPC when AppleSmartBattery lacks power state, charge, or time data.
+        let needsTimeFallback = (preliminaryCharging || !preliminaryPluggedIn) && rawTimeRemaining == nil
+        let needsIOPSFallback = rawPluggedIn == nil
+            || rawCharging == nil
+            || rawChargePercent == nil
+            || needsTimeFallback
+        let iops: IOPSFallbackReading? = needsIOPSFallback ? readIOPowerSourcesFallback() : nil
+
+        let isPluggedIn = rawPluggedIn ?? iops?.isPluggedIn ?? false
+        let isCharging = rawCharging ?? iops?.isCharging ?? false
 
         let voltageMillivolts = intValue(props["Voltage"])
         let rawAmperageNumber = (props["InstantAmperage"] as? NSNumber) ?? (props["Amperage"] as? NSNumber)
@@ -166,17 +241,17 @@ public final class SystemTelemetrySampler {
         let rawAdapterWatts = intValue(adapterDetails?["Watts"])
         let adapterWatts = (isPluggedIn && (rawAdapterWatts ?? 0) > 0) ? rawAdapterWatts : nil
 
-        let chargePercent = iops.chargePercent ?? computeChargePercent(from: props)
+        let chargePercent = rawChargePercent ?? iops?.chargePercent
 
         let timeRemainingMinutes: Int?
         if isCharging {
             timeRemainingMinutes = validMinutes(intValue(props["AvgTimeToFull"]))
                 ?? validMinutes(intValue(props["TimeRemaining"]))
-                ?? validMinutes(iops.timeToFullMinutes)
+                ?? validMinutes(iops?.timeToFullMinutes)
         } else if !isPluggedIn {
             timeRemainingMinutes = validMinutes(intValue(props["AvgTimeToEmpty"]))
                 ?? validMinutes(intValue(props["TimeRemaining"]))
-                ?? validMinutes(iops.timeToEmptyMinutes)
+                ?? validMinutes(iops?.timeToEmptyMinutes)
         } else {
             timeRemainingMinutes = nil
         }

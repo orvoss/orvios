@@ -224,13 +224,17 @@ public enum WindowSwitcherEngine {
         return (false, false)
     }
 
-    /// Returns `true` when any primary hold modifier (`⌘`, `⌥`, `⌃`) required by `trigger`
+    /// Returns `true` when any hold modifier required by `trigger`
     /// is no longer pressed in `currentModifiers`.
+    ///
+    /// Uses primary modifiers (`⌘`, `⌥`, `⌃`) when present, falling back to `.shift`
+    /// when `trigger` only includes `.shift`.
     public static func areHoldModifiersReleased(
         currentModifiers: GlobalHotkey.Modifiers,
         trigger: GlobalHotkey
     ) -> Bool {
-        let required = trigger.modifiers.intersection([.command, .option, .control])
+        let primary = trigger.modifiers.intersection([.command, .option, .control])
+        let required = primary.isEmpty ? trigger.modifiers.intersection([.shift]) : primary
         guard !required.isEmpty else {
             return false
         }

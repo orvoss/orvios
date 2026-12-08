@@ -43,8 +43,39 @@ final class FileShelfPanel: NSPanel {
         onRequestClose?()
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown else {
+            return super.performKeyEquivalent(with: event)
+        }
+        let flags = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function])
+
+        // Escape -> Hide shelf
+        if event.keyCode == 53 && flags.isEmpty {
+            onRequestClose?()
+            return true
+        }
+
+        // ⌘C -> Copy all staged items
+        if flags == [.command], event.charactersIgnoringModifiers?.lowercased() == "c" {
+            onRequestCopyAll?()
+            return true
+        }
+
+        // ⌘⌫ -> Clear shelf (keeps original files)
+        if flags == [.command], event.keyCode == 51 {
+            onRequestClearAll?()
+            return true
+        }
+
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let flags = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function])
 
         // Space -> Quick Look staged items
         if event.keyCode == 49 && flags.isEmpty {
@@ -53,7 +84,7 @@ final class FileShelfPanel: NSPanel {
         }
 
         // Escape -> Hide shelf
-        if event.keyCode == 53 {
+        if event.keyCode == 53 && flags.isEmpty {
             onRequestClose?()
             return
         }

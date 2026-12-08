@@ -99,6 +99,35 @@ final class KeepAwakeTests: XCTestCase {
         XCTAssertEqual(active, .activeIndefinite(trigger: .manual))
     }
 
+    func testLowBatteryResumeAppliesTwoPercentHysteresisOnBattery() {
+        var sm = KeepAwakeStateMachine()
+        let config = KeepAwakeConfiguration(disableOnLowBattery: true, lowBatteryThresholdPercent: 20)
+        let now = Date(timeIntervalSince1970: 6_000)
+
+        sm.startManual(preset: .indefinite, now: now)
+
+        // Drops to threshold (20%) -> pauses.
+        let atThreshold = BatterySnapshot(hasBattery: true, levelPercent: 20, isPluggedIn: false, isCharging: false)
+        XCTAssertEqual(
+            sm.evaluate(now: now, battery: atThreshold, runningAppBundleIDs: [], config: config),
+            .pausedLowBattery(batteryPercent: 20, thresholdPercent: 20, wasAppTriggered: false)
+        )
+
+        // Jitters up to 21% while still on battery -> stays paused (< threshold + 2%).
+        let jittered21 = BatterySnapshot(hasBattery: true, levelPercent: 21, isPluggedIn: false, isCharging: false)
+        XCTAssertEqual(
+            sm.evaluate(now: now, battery: jittered21, runningAppBundleIDs: [], config: config),
+            .pausedLowBattery(batteryPercent: 21, thresholdPercent: 20, wasAppTriggered: false)
+        )
+
+        // Reaches 22% (threshold + 2%) -> resumes cleanly.
+        let recovered22 = BatterySnapshot(hasBattery: true, levelPercent: 22, isPluggedIn: false, isCharging: false)
+        XCTAssertEqual(
+            sm.evaluate(now: now, battery: recovered22, runningAppBundleIDs: [], config: config),
+            .activeIndefinite(trigger: .manual)
+        )
+    }
+
     func testDesktopMacWithoutBatteryNeverPauses() {
         var sm = KeepAwakeStateMachine()
         let config = KeepAwakeConfiguration(disableOnLowBattery: true, lowBatteryThresholdPercent: 50)
@@ -139,6 +168,48 @@ final class KeepAwakeTests: XCTestCase {
         // App relaunches -> triggers Keep Awake again.
         XCTAssertEqual(
             sm.evaluate(now: now, battery: battery, runningAppBundleIDs: ["com.example.render"], config: config),
+            .activeIndefinite(trigger: .appRunning(bundleID: "com.example.render"))
+        )
+    }
+
+    func testManualTimedSessionPreservesSuppressedTriggerApps() {
+        var sm = KeepAwakeStateMachine()
+        let config = KeepAwakeConfiguration(
+            autoActivateForApps: true,
+            triggerAppBundleIdentifiers: ["com.example.render"]
+        )
+        let start = Date(timeIntervalSince1970: 10_000)
+        let battery = BatterySnapshot.noBattery
+
+        // Trigger app activates Keep Awake, then user explicitly stops it.
+        _ = sm.evaluate(now: start, battery: battery, runningAppBundleIDs: ["com.example.render"], config: config)
+        sm.stop(runningAppBundleIDs: ["com.example.render"], config: config)
+        XCTAssertEqual(sm.evaluate(now: start, battery: battery, runningAppBundleIDs: ["com.example.render"], config: config), .inactive)
+
+        // User runs a manual 15m timed session and extends it by 15m while the suppressed app is still running.
+        sm.startManual(preset: .minutes(15), now: start)
+        sm.extendSession(byMinutes: 15, now: start.addingTimeInterval(60))
+        let mid = sm.evaluate(
+            now: start.addingTimeInterval(60),
+            battery: battery,
+            runningAppBundleIDs: ["com.example.render"],
+            config: config
+        )
+        XCTAssertTrue(mid.isTimed)
+
+        // When the manual timed session expires, the previously dismissed app stays suppressed.
+        let afterExpiry = sm.evaluate(
+            now: start.addingTimeInterval(30 * 60),
+            battery: battery,
+            runningAppBundleIDs: ["com.example.render"],
+            config: config
+        )
+        XCTAssertEqual(afterExpiry, .inactive)
+
+        // Quitting and relaunching the trigger app re-arms it.
+        XCTAssertEqual(sm.evaluate(now: start.addingTimeInterval(31 * 60), battery: battery, runningAppBundleIDs: [], config: config), .inactive)
+        XCTAssertEqual(
+            sm.evaluate(now: start.addingTimeInterval(32 * 60), battery: battery, runningAppBundleIDs: ["com.example.render"], config: config),
             .activeIndefinite(trigger: .appRunning(bundleID: "com.example.render"))
         )
     }

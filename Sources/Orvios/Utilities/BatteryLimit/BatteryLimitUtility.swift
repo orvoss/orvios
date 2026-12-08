@@ -62,11 +62,23 @@ public final class BatteryLimitUtility: OrviosUtility {
     @ObservationIgnored
     private var stateMachine = BatteryLimitStateMachine()
     @ObservationIgnored
-    private var evaluationTask: Task<Void, Never>?
+    private var hardwareWorkerTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var debounceTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var versionCheckTask: Task<Void, Never>?
     @ObservationIgnored
     private var setupTask: Task<Void, Never>?
     @ObservationIgnored
+    private var isStarted = false
+    @ObservationIgnored
     private var hasSyncedHardwareStatus = false
+    @ObservationIgnored
+    private var pendingHardwareSync = false
+    @ObservationIgnored
+    private var pendingHardwareProbe = false
+    @ObservationIgnored
+    private var pendingEvaluation = false
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -142,13 +154,20 @@ public final class BatteryLimitUtility: OrviosUtility {
         self.defaults = defaults
         self.configuration = Self.loadConfiguration(from: defaults)
         self.snapshot = BatteryPowerMonitor.readCurrentSnapshot()
-        refreshHelperInstallFlags()
+        refreshHelperInstallFlags(triggerAsyncVersionCheck: false)
 
         self.powerMonitor.onSnapshotChanged = { [weak self] newSnapshot in
             guard let self else { return }
             self.snapshot = newSnapshot
             self.scheduleEvaluation(debounceMilliseconds: 0)
             self.onStateChange?()
+        }
+
+        self.powerMonitor.onDidWake = { [weak self] in
+            guard let self else { return }
+            guard self.snapshot.hasBattery, self.isHelperInstalled else { return }
+            self.hasSyncedHardwareStatus = false
+            self.syncAndEvaluate()
         }
 
         self.hotkeyManager.onHotKeyPressed = { [weak self] in
@@ -159,7 +178,10 @@ public final class BatteryLimitUtility: OrviosUtility {
     }
 
     public func start() {
-        refreshHelperInstallFlags()
+        guard !isStarted else { return }
+        isStarted = true
+
+        refreshHelperInstallFlags(triggerAsyncVersionCheck: true)
         reconcileHotkey()
         powerMonitor.start()
 
@@ -177,10 +199,18 @@ public final class BatteryLimitUtility: OrviosUtility {
     }
 
     public func stop() {
-        evaluationTask?.cancel()
-        evaluationTask = nil
+        isStarted = false
+        debounceTask?.cancel()
+        debounceTask = nil
+        hardwareWorkerTask?.cancel()
+        hardwareWorkerTask = nil
+        versionCheckTask?.cancel()
+        versionCheckTask = nil
         setupTask?.cancel()
         setupTask = nil
+        pendingHardwareSync = false
+        pendingHardwareProbe = false
+        pendingEvaluation = false
         hotkeyManager.unregister()
         powerMonitor.stop()
 
@@ -192,7 +222,7 @@ public final class BatteryLimitUtility: OrviosUtility {
     }
 
     public func refreshPermissions() {
-        refreshHelperInstallFlags()
+        refreshHelperInstallFlags(triggerAsyncVersionCheck: true)
         snapshot = powerMonitor.refresh(forceNotify: false)
         if isHelperInstalled && !hasSyncedHardwareStatus && snapshot.hasBattery {
             syncAndEvaluate()
@@ -220,9 +250,22 @@ public final class BatteryLimitUtility: OrviosUtility {
         configuration = updated
     }
 
+    public var canStartTopUp: Bool {
+        snapshot.hasBattery
+            && configuration.isEnabled
+            && isHelperInstalled
+            && !isFirmwareBlocked
+            && snapshot.isPluggedIn
+            && configuration.limitPercent < 100
+            && snapshot.levelPercent < 100
+    }
+
     public func toggleTopUp() {
         guard snapshot.hasBattery, configuration.isEnabled else { return }
         let next = !stateMachine.isTopUpActive
+        if next && !canStartTopUp {
+            return
+        }
         stateMachine.setTopUpActive(next)
         isTopUpActive = next
         scheduleEvaluation(debounceMilliseconds: 0)
@@ -245,8 +288,14 @@ public final class BatteryLimitUtility: OrviosUtility {
                 self.onStateChange?()
             }
             do {
+                self.debounceTask?.cancel()
+                self.debounceTask = nil
+                self.pendingHardwareSync = false
+                self.pendingHardwareProbe = false
+                self.pendingEvaluation = false
+                await self.hardwareWorkerTask?.value
                 try await self.helper.installHelper()
-                self.refreshHelperInstallFlags()
+                await self.refreshHelperInstallFlagsAsync()
                 self.hasSyncedHardwareStatus = false
                 self.syncAndEvaluate()
             } catch BatteryHelperError.authorizationCancelled {
@@ -271,6 +320,12 @@ public final class BatteryLimitUtility: OrviosUtility {
                 self.onStateChange?()
             }
             do {
+                self.debounceTask?.cancel()
+                self.debounceTask = nil
+                self.pendingHardwareSync = false
+                self.pendingHardwareProbe = false
+                self.pendingEvaluation = false
+                await self.hardwareWorkerTask?.value
                 try await self.helper.uninstallHelper()
                 self.stateMachine.syncHardwareState(isInhibited: false)
                 self.stateMachine.setTopUpActive(false)
@@ -278,7 +333,7 @@ public final class BatteryLimitUtility: OrviosUtility {
                 self.isTopUpActive = false
                 self.hasSyncedHardwareStatus = false
                 self.isFirmwareBlocked = false
-                self.refreshHelperInstallFlags()
+                await self.refreshHelperInstallFlagsAsync()
             } catch BatteryHelperError.authorizationCancelled {
                 // User cancelled authorization.
             } catch {
@@ -291,7 +346,7 @@ public final class BatteryLimitUtility: OrviosUtility {
         lastErrorMessage = nil
         isFirmwareBlocked = false
         hasSyncedHardwareStatus = false
-        refreshHelperInstallFlags()
+        refreshHelperInstallFlags(triggerAsyncVersionCheck: true)
         if isHelperInstalled {
             syncAndEvaluate()
         } else {
@@ -326,92 +381,188 @@ public final class BatteryLimitUtility: OrviosUtility {
 
     // MARK: - Private
 
-    private func refreshHelperInstallFlags() {
+    private func refreshHelperInstallFlags(triggerAsyncVersionCheck: Bool) {
         let installed = helper.isHelperInstalled
         isHelperInstalled = installed
-        if installed {
-            let version = helper.installedHelperVersion()
-            helperNeedsUpdate = (version != BatteryHelperManager.expectedHelperVersion)
-        } else {
+        guard installed else {
+            versionCheckTask?.cancel()
+            versionCheckTask = nil
             helperNeedsUpdate = false
+            return
         }
+
+        if let cachedVersion = helper.cachedInstalledHelperVersion() {
+            helperNeedsUpdate = (cachedVersion != BatteryHelperManager.expectedHelperVersion)
+            return
+        }
+
+        guard triggerAsyncVersionCheck else { return }
+        versionCheckTask?.cancel()
+        versionCheckTask = Task { [weak self] in
+            guard let self else { return }
+            let version = await self.helper.fetchInstalledHelperVersion()
+            guard !Task.isCancelled, self.isHelperInstalled else { return }
+            let needsUpdate = (version != BatteryHelperManager.expectedHelperVersion)
+            if self.helperNeedsUpdate != needsUpdate {
+                self.helperNeedsUpdate = needsUpdate
+                self.onStateChange?()
+            }
+        }
+    }
+
+    private func refreshHelperInstallFlagsAsync() async {
+        let installed = helper.isHelperInstalled
+        isHelperInstalled = installed
+        guard installed else {
+            versionCheckTask?.cancel()
+            versionCheckTask = nil
+            helperNeedsUpdate = false
+            return
+        }
+        let version = await helper.fetchInstalledHelperVersion()
+        guard !Task.isCancelled, isHelperInstalled else { return }
+        helperNeedsUpdate = (version != BatteryHelperManager.expectedHelperVersion)
     }
 
     private func probeHardwareInBackground() {
-        evaluationTask?.cancel()
-        evaluationTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await self.helper.probeHardware()
-                guard !Task.isCancelled else { return }
-                self.activeStrategy = result.strategy
-                self.enforcesHardwareTarget = result.enforcesHardwareTarget
-                    ?? (result.strategy == "PowerUI" || result.strategy == "BCLM")
-                self.isFirmwareBlocked = false
-                self.lastErrorMessage = nil
-            } catch BatteryHelperError.commandFailed(let message, let code) {
-                guard !Task.isCancelled else { return }
-                if code == "unsupported_hardware" || code == "firmware_blocked" {
-                    self.isFirmwareBlocked = true
-                    self.lastErrorMessage = message
-                }
-            } catch {
-                // Non-fatal during initial probe.
-            }
-            self.onStateChange?()
-        }
+        pendingHardwareProbe = true
+        ensureHardwareWorkerRunning()
     }
 
     private func syncAndEvaluate() {
-        evaluationTask?.cancel()
-        evaluationTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let status = try await self.helper.readStatus()
-                guard !Task.isCancelled else { return }
-                self.activeStrategy = status.strategy
-                self.enforcesHardwareTarget = status.enforcesHardwareTarget
-                    ?? (status.strategy == "PowerUI" || status.strategy == "BCLM")
-                self.hasSyncedHardwareStatus = true
-                self.isFirmwareBlocked = false
-                self.lastErrorMessage = nil
-                let isInhibited = status.inhibited ?? false
-                self.stateMachine.syncHardwareState(
-                    isInhibited: isInhibited,
-                    appliedLimitPercent: isInhibited ? (status.activeLimitPercent ?? self.configuration.limitPercent) : nil
-                )
-                self.isHardwareInhibited = self.stateMachine.isHardwareInhibited
-            } catch BatteryHelperError.commandFailed(let message, let code) {
-                guard !Task.isCancelled else { return }
-                if code == "unsupported_hardware" || code == "firmware_blocked" {
-                    self.isFirmwareBlocked = true
-                }
-                self.lastErrorMessage = message
-                self.onStateChange?()
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.lastErrorMessage = error.localizedDescription
-                self.onStateChange?()
-                return
-            }
-
-            await self.evaluateAndApplyHardwareAction()
-        }
+        debounceTask?.cancel()
+        debounceTask = nil
+        pendingHardwareSync = true
+        pendingEvaluation = true
+        ensureHardwareWorkerRunning()
     }
 
     private func scheduleEvaluation(debounceMilliseconds: UInt64) {
-        evaluationTask?.cancel()
-        evaluationTask = Task { [weak self] in
-            if debounceMilliseconds > 0 {
-                try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
-            }
+        debounceTask?.cancel()
+        debounceTask = nil
+        if debounceMilliseconds == 0 {
+            pendingEvaluation = true
+            ensureHardwareWorkerRunning()
+            return
+        }
+        debounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(debounceMilliseconds))
             guard !Task.isCancelled, let self else { return }
-            await self.evaluateAndApplyHardwareAction()
+            self.debounceTask = nil
+            self.pendingEvaluation = true
+            self.ensureHardwareWorkerRunning()
         }
     }
 
-    private func evaluateAndApplyHardwareAction() async {
+    private func ensureHardwareWorkerRunning() {
+        guard hardwareWorkerTask == nil else { return }
+        hardwareWorkerTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runHardwareWorkerLoop()
+        }
+    }
+
+    private func runHardwareWorkerLoop() async {
+        defer {
+            hardwareWorkerTask = nil
+        }
+
+        while !Task.isCancelled {
+            if pendingHardwareSync {
+                pendingHardwareSync = false
+                pendingHardwareProbe = false
+                let syncSucceeded = await performHardwareSync()
+                if !syncSucceeded {
+                    pendingEvaluation = false
+                }
+                continue
+            }
+
+            if pendingHardwareProbe {
+                pendingHardwareProbe = false
+                await performHardwareProbe()
+                continue
+            }
+
+            if pendingEvaluation {
+                pendingEvaluation = false
+                await performEvaluateAndApply()
+                continue
+            }
+
+            break
+        }
+    }
+
+    private func performHardwareProbe() async {
+        do {
+            let result = try await helper.probeHardware()
+            guard !Task.isCancelled else { return }
+            activeStrategy = result.strategy
+            enforcesHardwareTarget = result.enforcesHardwareTarget
+                ?? (result.strategy == "PowerUI" || result.strategy == "BCLM")
+            isFirmwareBlocked = false
+            lastErrorMessage = nil
+        } catch BatteryHelperError.commandFailed(let message, let code) {
+            guard !Task.isCancelled else { return }
+            if code == "unsupported_hardware" || code == "firmware_blocked" {
+                isFirmwareBlocked = true
+                lastErrorMessage = message
+            }
+        } catch {
+            // Non-fatal during initial probe.
+        }
+        onStateChange?()
+    }
+
+    private func performHardwareSync() async -> Bool {
+        guard isHelperInstalled, snapshot.hasBattery else { return false }
+        do {
+            let status = try await helper.readStatus()
+            guard !Task.isCancelled else { return false }
+            activeStrategy = status.strategy
+            enforcesHardwareTarget = status.enforcesHardwareTarget
+                ?? (status.strategy == "PowerUI" || status.strategy == "BCLM")
+            if let reportedVersion = status.helperVersion {
+                helperNeedsUpdate = (reportedVersion != BatteryHelperManager.expectedHelperVersion)
+            }
+            hasSyncedHardwareStatus = true
+            isFirmwareBlocked = false
+            lastErrorMessage = nil
+            let isInhibited = status.inhibited ?? false
+            stateMachine.syncHardwareState(
+                isInhibited: isInhibited,
+                appliedLimitPercent: isInhibited ? (status.activeLimitPercent ?? configuration.limitPercent) : nil
+            )
+            isHardwareInhibited = stateMachine.isHardwareInhibited
+            return true
+        } catch BatteryHelperError.commandFailed(let message, let code) {
+            guard !Task.isCancelled else { return false }
+            if code == "unsupported_hardware" || code == "firmware_blocked" {
+                isFirmwareBlocked = true
+            }
+            lastErrorMessage = message
+            onStateChange?()
+            return false
+        } catch BatteryHelperError.helperNotInstalled {
+            guard !Task.isCancelled else { return false }
+            await refreshHelperInstallFlagsAsync()
+            stateMachine.syncHardwareState(isInhibited: false)
+            isHardwareInhibited = false
+            onStateChange?()
+            return false
+        } catch {
+            guard !Task.isCancelled else { return false }
+            lastErrorMessage = error.localizedDescription
+            onStateChange?()
+            return false
+        }
+    }
+
+    private func performEvaluateAndApply() async {
+        let previousInhibited = stateMachine.isHardwareInhibited
+        let previousAppliedLimit = stateMachine.lastAppliedLimitPercent
+
         // Compute desired phase and hardware action.
         let mode: ChargeEnforcementMode = enforcesHardwareTarget ? .hardwareTarget : .softwareInhibit
         let action = stateMachine.evaluate(
@@ -448,32 +599,62 @@ public final class BatteryLimitUtility: OrviosUtility {
             }
 
             guard !Task.isCancelled else { return }
-            activeStrategy = result.strategy ?? activeStrategy
-            if let enforces = result.enforcesHardwareTarget {
-                enforcesHardwareTarget = enforces
-            } else if let strategy = result.strategy {
-                enforcesHardwareTarget = (strategy == "PowerUI" || strategy == "BCLM")
+            switch action {
+            case .inhibitCharging:
+                activeStrategy = result.strategy ?? activeStrategy
+                if let enforces = result.enforcesHardwareTarget {
+                    enforcesHardwareTarget = enforces
+                } else if let strategy = result.strategy {
+                    enforcesHardwareTarget = (strategy == "PowerUI" || strategy == "BCLM")
+                }
+            case .allowCharging:
+                // `--allow` clears every available backend and reports the first that succeeded;
+                // never downgrade an already-known hardware-target strategy (e.g. PowerUI).
+                if activeStrategy == nil, let strategy = result.strategy {
+                    activeStrategy = strategy
+                }
+                if !enforcesHardwareTarget {
+                    if let enforces = result.enforcesHardwareTarget {
+                        enforcesHardwareTarget = enforces
+                    } else if let strategy = result.strategy {
+                        enforcesHardwareTarget = (strategy == "PowerUI" || strategy == "BCLM")
+                    }
+                }
+            case .noChange:
+                break
+            }
+
+            if let reportedVersion = result.helperVersion {
+                helperNeedsUpdate = (reportedVersion != BatteryHelperManager.expectedHelperVersion)
             }
             isFirmwareBlocked = false
             lastErrorMessage = nil
+
             if let actualInhibited = result.inhibited {
+                let actualLimit: Int?
+                if actualInhibited {
+                    switch action {
+                    case .inhibitCharging(let requestedLimit):
+                        actualLimit = result.activeLimitPercent ?? requestedLimit
+                    case .allowCharging, .noChange:
+                        actualLimit = result.activeLimitPercent ?? previousAppliedLimit
+                    }
+                } else {
+                    actualLimit = nil
+                }
                 stateMachine.syncHardwareState(
                     isInhibited: actualInhibited,
-                    appliedLimitPercent: actualInhibited ? (result.activeLimitPercent ?? configuration.limitPercent) : nil
+                    appliedLimitPercent: actualLimit
                 )
                 isHardwareInhibited = actualInhibited
             }
         } catch BatteryHelperError.commandFailed(let message, let code) {
             guard !Task.isCancelled else { return }
             // Roll back optimistic state so a retry will re-attempt the write.
-            switch action {
-            case .inhibitCharging:
-                stateMachine.syncHardwareState(isInhibited: false)
-            case .allowCharging:
-                stateMachine.syncHardwareState(isInhibited: true, appliedLimitPercent: configuration.limitPercent)
-            case .noChange:
-                break
-            }
+            stateMachine.syncHardwareState(
+                isInhibited: previousInhibited,
+                appliedLimitPercent: previousAppliedLimit
+            )
             isHardwareInhibited = stateMachine.isHardwareInhibited
             if code == "firmware_blocked" || code == "unsupported_hardware" {
                 isFirmwareBlocked = true
@@ -481,11 +662,16 @@ public final class BatteryLimitUtility: OrviosUtility {
             lastErrorMessage = message
         } catch BatteryHelperError.helperNotInstalled {
             guard !Task.isCancelled else { return }
-            refreshHelperInstallFlags()
+            await refreshHelperInstallFlagsAsync()
             stateMachine.syncHardwareState(isInhibited: false)
             isHardwareInhibited = false
         } catch {
             guard !Task.isCancelled else { return }
+            stateMachine.syncHardwareState(
+                isInhibited: previousInhibited,
+                appliedLimitPercent: previousAppliedLimit
+            )
+            isHardwareInhibited = stateMachine.isHardwareInhibited
             lastErrorMessage = error.localizedDescription
         }
 

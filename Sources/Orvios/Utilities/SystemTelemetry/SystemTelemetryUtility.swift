@@ -40,18 +40,35 @@ public final class SystemTelemetryUtility: OrviosUtility {
     public private(set) var isSystemAsleep: Bool = false
     public private(set) var isPollingActive: Bool = false
 
+    private struct ExternalState: Equatable {
+        let menuBarTitle: String?
+        let menuBarSymbolName: String
+        let healthState: UtilityHealthState
+        let statusLine: String
+    }
+
     @ObservationIgnored
     private let defaults: UserDefaults
     @ObservationIgnored
     private let sampler: SystemTelemetrySampler
     @ObservationIgnored
-    private var pollTimer: Timer?
+    private nonisolated(unsafe) var pollTimer: Timer?
     @ObservationIgnored
     private var activeTimerInterval: Double?
     @ObservationIgnored
-    private var willSleepObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var willSleepObserver: NSObjectProtocol?
     @ObservationIgnored
-    private var didWakeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var didWakeObserver: NSObjectProtocol?
+    @ObservationIgnored
+    private nonisolated(unsafe) var sampleTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var warmupTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var sampleGeneration: Int = 0
+    @ObservationIgnored
+    private var pendingBaselineReset: Bool = false
+    @ObservationIgnored
+    private var lastNotifiedExternalState: ExternalState?
     @ObservationIgnored
     private var isStarted: Bool = false
 
@@ -103,6 +120,19 @@ public final class SystemTelemetryUtility: OrviosUtility {
         self.networkUploadHistory = TelemetryRingBuffer<Double>(capacity: loaded.historyCapacity)
     }
 
+    deinit {
+        pollTimer?.invalidate()
+        sampleTask?.cancel()
+        warmupTask?.cancel()
+        let center = NSWorkspace.shared.notificationCenter
+        if let willSleepObserver {
+            center.removeObserver(willSleepObserver)
+        }
+        if let didWakeObserver {
+            center.removeObserver(didWakeObserver)
+        }
+    }
+
     // MARK: - OrviosUtility
 
     public func start() {
@@ -115,17 +145,17 @@ public final class SystemTelemetryUtility: OrviosUtility {
                 reconcilePolling(takeImmediateSampleIfActivating: true)
             } else {
                 // Capture one lightweight baseline snapshot without starting a background timer.
-                sampleOnce()
+                sampleOnce(allowWarmup: true)
             }
         } else {
-            stopPollingTimer()
-            onStateChange?()
+            stopPollingTimer(resetBaselines: true)
+            notifyStateChangeIfNeeded()
         }
     }
 
     public func stop() {
         isStarted = false
-        stopPollingTimer()
+        stopPollingTimer(resetBaselines: true)
         removeSleepWakeObservers()
     }
 
@@ -163,7 +193,7 @@ public final class SystemTelemetryUtility: OrviosUtility {
     /// Captures a fresh telemetry sample immediately.
     public func refreshNow() {
         guard configuration.isEnabled else { return }
-        sampleOnce()
+        sampleOnce(allowWarmup: true)
     }
 
     /// Clears all rolling sparkline history buffers.
@@ -173,13 +203,34 @@ public final class SystemTelemetryUtility: OrviosUtility {
         memoryHistory.removeAll()
         networkDownloadHistory.removeAll()
         networkUploadHistory.removeAll()
-        onStateChange?()
     }
 
     // MARK: - Private Polling Lifecycle
 
+    private var needsPinnedPolling: Bool {
+        isMenuBarPinned
+            && configuration.menuBarMetric != .iconOnly
+            && !(configuration.menuBarMetric == .powerWatts && latestSnapshot?.battery.hasBattery == false)
+    }
+
     private var shouldPoll: Bool {
-        isStarted && configuration.isEnabled && !isSystemAsleep && (isPopoverVisible || isMenuBarPinned)
+        isStarted && configuration.isEnabled && !isSystemAsleep && (isPopoverVisible || needsPinnedPolling)
+    }
+
+    private var currentExternalState: ExternalState {
+        ExternalState(
+            menuBarTitle: menuBarTitle,
+            menuBarSymbolName: menuBarSymbolName,
+            healthState: healthState,
+            statusLine: statusLine
+        )
+    }
+
+    private func notifyStateChangeIfNeeded() {
+        let current = currentExternalState
+        guard current != lastNotifiedExternalState else { return }
+        lastNotifiedExternalState = current
+        onStateChange?()
     }
 
     private func handleConfigurationChange(
@@ -191,28 +242,30 @@ public final class SystemTelemetryUtility: OrviosUtility {
         }
 
         if !newValue.isEnabled {
-            stopPollingTimer()
-            sampler.resetBaselines()
-            onStateChange?()
+            stopPollingTimer(resetBaselines: true)
+            notifyStateChangeIfNeeded()
             return
         }
 
         let becameEnabled = !oldValue.isEnabled && newValue.isEnabled
         if becameEnabled {
-            sampler.resetBaselines()
+            markBaselinesForReset()
             if !shouldPoll {
-                sampleOnce()
+                sampleOnce(allowWarmup: true)
+                notifyStateChangeIfNeeded()
                 return
             }
         }
 
-        reconcilePolling(takeImmediateSampleIfActivating: becameEnabled)
-        onStateChange?()
+        reconcilePolling(takeImmediateSampleIfActivating: true)
+        notifyStateChangeIfNeeded()
     }
 
     private func reconcilePolling(takeImmediateSampleIfActivating: Bool) {
         guard shouldPoll else {
-            stopPollingTimer()
+            let hadActivePolling = isPollingActive
+            stopPollingTimer(resetBaselines: hadActivePolling || !configuration.isEnabled || isSystemAsleep || !isStarted)
+            notifyStateChangeIfNeeded()
             return
         }
 
@@ -220,20 +273,21 @@ public final class SystemTelemetryUtility: OrviosUtility {
         let desiredInterval = configuration.refreshIntervalSeconds
 
         if !wasPolling && takeImmediateSampleIfActivating {
-            sampleOnce()
+            sampleOnce(allowWarmup: true)
         }
 
         if !wasPolling || activeTimerInterval != desiredInterval {
             startPollingTimer(interval: desiredInterval)
         }
+        notifyStateChangeIfNeeded()
     }
 
     private func startPollingTimer(interval: Double) {
-        stopPollingTimer()
+        stopPollingTimer(resetBaselines: false)
 
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.sampleOnce()
+                self?.sampleOnce(allowWarmup: true)
             }
         }
         timer.tolerance = min(0.5, interval * 0.15)
@@ -244,26 +298,107 @@ public final class SystemTelemetryUtility: OrviosUtility {
         isPollingActive = true
     }
 
-    private func stopPollingTimer() {
+    private func stopPollingTimer(resetBaselines: Bool) {
         pollTimer?.invalidate()
         pollTimer = nil
         activeTimerInterval = nil
         isPollingActive = false
+        if resetBaselines {
+            markBaselinesForReset()
+        }
     }
 
-    private func sampleOnce() {
-        let snapshot = sampler.sample()
+    private func markBaselinesForReset() {
+        pendingBaselineReset = true
+        sampleGeneration &+= 1
+        sampleTask?.cancel()
+        sampleTask = nil
+        warmupTask?.cancel()
+        warmupTask = nil
+    }
+
+    private func sampleOnce(allowWarmup: Bool) {
+        guard configuration.isEnabled, !isSystemAsleep else { return }
+
+        warmupTask?.cancel()
+        warmupTask = nil
+        sampleTask?.cancel()
+        sampleGeneration &+= 1
+        let generation = sampleGeneration
+        let shouldReset = pendingBaselineReset
+        let maxBaselineGap = max(15.0, configuration.refreshIntervalSeconds * 3.0)
+        let sampler = self.sampler
+
+        sampleTask = Task { @MainActor [weak self] in
+            let result = await sampler.sampleResult(
+                now: Date(),
+                maxBaselineGap: maxBaselineGap,
+                resetBaseline: shouldReset
+            )
+            guard !Task.isCancelled,
+                  let self,
+                  generation == self.sampleGeneration,
+                  self.configuration.isEnabled,
+                  !self.isSystemAsleep
+            else {
+                return
+            }
+
+            self.sampleTask = nil
+            self.pendingBaselineReset = false
+            self.applySampleResult(result, allowWarmup: allowWarmup)
+        }
+    }
+
+    private func applySampleResult(
+        _ result: SystemTelemetrySampler.SampleResult,
+        allowWarmup: Bool
+    ) {
+        let snapshot = result.snapshot
         latestSnapshot = snapshot
 
         if snapshot.battery.hasBattery, let watts = snapshot.battery.wattage {
             powerHistory.append(watts)
         }
-        cpuHistory.append(snapshot.cpu.totalPercent)
         memoryHistory.append(snapshot.memory.usagePercent)
-        networkDownloadHistory.append(snapshot.network.downloadBytesPerSecond)
-        networkUploadHistory.append(snapshot.network.uploadBytesPerSecond)
 
-        onStateChange?()
+        // Avoid appending synthetic cold-start 0 points before delta baselines are warm.
+        if result.hasValidCPUDelta {
+            cpuHistory.append(snapshot.cpu.totalPercent)
+        }
+        if result.hasValidNetworkDelta {
+            networkDownloadHistory.append(snapshot.network.downloadBytesPerSecond)
+            networkUploadHistory.append(snapshot.network.uploadBytesPerSecond)
+        }
+
+        // Stop pinned polling immediately if this Mac has no battery and powerWatts is selected.
+        if isPollingActive && !shouldPoll {
+            stopPollingTimer(resetBaselines: true)
+        } else if allowWarmup && result.needsWarmupSample {
+            scheduleWarmupSample()
+        }
+
+        notifyStateChangeIfNeeded()
+    }
+
+    private func scheduleWarmupSample() {
+        warmupTask?.cancel()
+        warmupTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(300))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled,
+                  let self,
+                  self.configuration.isEnabled,
+                  !self.isSystemAsleep
+            else {
+                return
+            }
+            self.warmupTask = nil
+            self.sampleOnce(allowWarmup: false)
+        }
     }
 
     private func resizeHistoryBuffers(capacity: Int) {
@@ -315,12 +450,12 @@ public final class SystemTelemetryUtility: OrviosUtility {
 
     private func handleWillSleep() {
         isSystemAsleep = true
-        stopPollingTimer()
+        stopPollingTimer(resetBaselines: true)
     }
 
     private func handleDidWake() {
         isSystemAsleep = false
-        sampler.resetBaselines()
+        markBaselinesForReset()
         reconcilePolling(takeImmediateSampleIfActivating: true)
     }
 

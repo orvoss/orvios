@@ -97,22 +97,61 @@ final class BatteryLimitTests: XCTestCase {
         XCTAssertFalse(machine.isHardwareInhibited)
     }
 
-    func testLoweringLimitWhileHoldingUpdatesHardwareLimit() {
+    func testLoweringLimitWhileHoldingInSoftwareInhibitSkipsRedundantWrite() {
         var machine = BatteryLimitStateMachine()
         var config = BatteryLimitConfiguration(isEnabled: true, limitPercent: 80)
 
-        _ = machine.evaluate(
+        let initial = machine.evaluate(
             snapshot: BatterySnapshot(hasBattery: true, levelPercent: 82, isPluggedIn: true, isCharging: false),
-            configuration: config
+            configuration: config,
+            enforcementMode: .softwareInhibit
         )
+        XCTAssertEqual(initial, .inhibitCharging(limitPercent: 80))
+        XCTAssertTrue(machine.isHardwareInhibited)
+        XCTAssertEqual(machine.lastAppliedLimitPercent, 80)
+
+        config.limitPercent = 70
+        let updated = machine.evaluate(
+            snapshot: BatterySnapshot(hasBattery: true, levelPercent: 82, isPluggedIn: true, isCharging: false),
+            configuration: config,
+            enforcementMode: .softwareInhibit
+        )
+        XCTAssertEqual(updated, .noChange)
+        XCTAssertTrue(machine.isHardwareInhibited)
+        XCTAssertEqual(machine.lastAppliedLimitPercent, 70)
+
+        // Raising the limit above the current level still resumes charging immediately.
+        config.limitPercent = 85
+        let raised = machine.evaluate(
+            snapshot: BatterySnapshot(hasBattery: true, levelPercent: 82, isPluggedIn: true, isCharging: false),
+            configuration: config,
+            enforcementMode: .softwareInhibit
+        )
+        XCTAssertEqual(raised, .allowCharging)
+        XCTAssertFalse(machine.isHardwareInhibited)
+        XCTAssertNil(machine.lastAppliedLimitPercent)
+    }
+
+    func testLoweringLimitWhileHoldingInHardwareTargetModeUpdatesLimit() {
+        var machine = BatteryLimitStateMachine()
+        var config = BatteryLimitConfiguration(isEnabled: true, limitPercent: 80)
+
+        let initial = machine.evaluate(
+            snapshot: BatterySnapshot(hasBattery: true, levelPercent: 82, isPluggedIn: true, isCharging: false),
+            configuration: config,
+            enforcementMode: .hardwareTarget
+        )
+        XCTAssertEqual(initial, .inhibitCharging(limitPercent: 80))
         XCTAssertTrue(machine.isHardwareInhibited)
 
         config.limitPercent = 70
         let updated = machine.evaluate(
             snapshot: BatterySnapshot(hasBattery: true, levelPercent: 82, isPluggedIn: true, isCharging: false),
-            configuration: config
+            configuration: config,
+            enforcementMode: .hardwareTarget
         )
         XCTAssertEqual(updated, .inhibitCharging(limitPercent: 70))
+        XCTAssertEqual(machine.lastAppliedLimitPercent, 70)
     }
 
     func testTopUpOverrideAllowsChargingTo100ThenAutoResets() {

@@ -49,15 +49,58 @@ public struct WindowSnapSettingsView: View {
                 Spacer()
 
                 if !utility.permissionManager.isTrusted {
-                    Button(utility.permissionManager.didUpdateSinceLastTrust ? "Reset & Grant" : "Grant Access") {
-                        utility.requestAccessibilityPermission()
+                    let isResetting = utility.permissionManager.isResettingPermission
+                    let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
+                        ? (isResetting ? "Resetting…" : "Reset & Grant")
+                        : "Grant Access"
+
+                    HStack(spacing: 6) {
+                        Button(primaryTitle) {
+                            utility.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isResetting)
+
+                        if !utility.permissionManager.didUpdateSinceLastTrust {
+                            Button(isResetting ? "Resetting…" : "Reset Entry") {
+                                utility.resetAndRequestAccessibilityPermission()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isResetting)
+                        }
+
+                        Button("Check") {
+                            utility.refreshPermissions()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isResetting)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 } else {
                     Text("Granted")
                         .font(.caption)
                         .foregroundStyle(.green)
+                }
+            }
+
+            if let resetError = utility.permissionManager.lastResetError {
+                Text(resetError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if utility.isEnabled && utility.permissionManager.isTrusted && utility.configuration.needsEventTap && !utility.isTapRunning {
+                HStack {
+                    Label("Modifier drag / edge-snap event tap is currently paused.", systemImage: "bolt.slash.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Restart Tap") {
+                        utility.restartTap()
+                    }
+                    .controlSize(.small)
                 }
             }
         }
@@ -66,6 +109,9 @@ public struct WindowSnapSettingsView: View {
     private var permissionSubtitle: String {
         if utility.permissionManager.isTrusted {
             return "Granted — orvios can position and resize windows across displays."
+        }
+        if utility.permissionManager.didUpdateSinceLastTrust {
+            return "macOS kept a stale Accessibility entry from a previous build. Reset and grant access to re-enable Window Snap."
         }
         return "Required to move and resize application windows via macOS Accessibility."
     }
@@ -87,6 +133,27 @@ public struct WindowSnapSettingsView: View {
                 Picker("Resize Trigger", selection: $utility.configuration.resizeTrigger) {
                     ForEach(WindowResizeTrigger.allCases) { trigger in
                         Text(trigger.displayName).tag(trigger)
+                    }
+                }
+
+                if utility.configuration.dragModifierPreset == .controlShift {
+                    if utility.configuration.resizeTrigger == .leftDragWithShift {
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("⌃⇧ already includes Shift, so Modifiers + Shift + Left-Drag conflicts with Move and will not resize windows.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                            Spacer(minLength: 4)
+                            Button("Use Right-Drag") {
+                                utility.configuration.resizeTrigger = .rightDragWithModifiers
+                            }
+                            .controlSize(.small)
+                        }
+                    } else if utility.configuration.resizeTrigger == .both {
+                        Text("⌃⇧ already includes Shift, so resizing uses ⌃⇧ + Right-Drag.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }

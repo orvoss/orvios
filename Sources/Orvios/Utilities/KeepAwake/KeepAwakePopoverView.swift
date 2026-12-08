@@ -17,6 +17,10 @@ public struct KeepAwakePopoverView: View {
             Divider()
                 .opacity(0.6)
 
+            if utility.assertionFailed {
+                assertionErrorBanner
+            }
+
             if utility.status.isSessionActive {
                 activeSessionCard
             }
@@ -50,11 +54,7 @@ public struct KeepAwakePopoverView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(utility.descriptor.name)
                     .font(.system(size: 13, weight: .semibold))
-                Text(utility.statusLine)
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                headerStatusText
             }
 
             Spacer()
@@ -66,50 +66,99 @@ public struct KeepAwakePopoverView: View {
         }
     }
 
+    @ViewBuilder
+    private var headerStatusText: some View {
+        if case .activeTimed(let expiresAt, _) = utility.status, !utility.assertionFailed {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let liveRemaining = max(0, expiresAt.timeIntervalSince(context.date))
+                Text("\(KeepAwakeStateMachine.formatCountdown(seconds: liveRemaining)) remaining")
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } else {
+            Text(utility.statusLine)
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+
     // MARK: - Active Session
+
+    private var assertionErrorBanner: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(.top, 1)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Sleep Assertion Failed")
+                    .font(.system(size: 11.5, weight: .semibold))
+                Text("macOS declined the power assertion. Try stopping and restarting Keep Awake.")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.orange.opacity(0.12))
+        )
+    }
 
     @ViewBuilder
     private var activeSessionCard: some View {
         switch utility.status {
-        case .activeTimed(_, let remaining):
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(KeepAwakeStateMachine.formatCountdown(seconds: remaining))
-                        .font(.system(size: 28, weight: .semibold, design: .rounded))
-                        .monospacedDigit()
-                    Spacer()
-                    Button("Stop") {
-                        utility.stopSession()
+        case .activeTimed(let expiresAt, _):
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let liveRemaining = max(0, expiresAt.timeIntervalSince(context.date))
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(KeepAwakeStateMachine.formatCountdown(seconds: liveRemaining))
+                            .font(.system(size: 28, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                        Spacer()
+                        Button("Stop") {
+                            utility.stopSession()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+
+                    HStack(spacing: 6) {
+                        Button("+15m") {
+                            utility.extendSession(byMinutes: 15)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button("+1h") {
+                            utility.extendSession(byMinutes: 60)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Spacer()
+
+                        Text(utility.configuration.sleepMode.displayName)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                    }
                 }
-
-                HStack(spacing: 6) {
-                    Button("+15m") {
-                        utility.extendSession(byMinutes: 15)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-
-                    Button("+1h") {
-                        utility.extendSession(byMinutes: 60)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-
-                    Spacer()
-
-                    Text(utility.configuration.sleepMode.displayName)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
+                .padding(10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.09))
+                )
             }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.09))
-            )
 
         case .activeIndefinite(let trigger):
             HStack(spacing: 8) {
@@ -156,6 +205,12 @@ public struct KeepAwakePopoverView: View {
                 }
 
                 Spacer(minLength: 4)
+
+                Button("Stop") {
+                    utility.stopSession()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
             .padding(10)
             .background(

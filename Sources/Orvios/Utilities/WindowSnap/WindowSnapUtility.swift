@@ -59,6 +59,8 @@ public final class WindowSnapUtility: OrviosUtility {
     private nonisolated(unsafe) var workspaceObserver: NSObjectProtocol?
     @ObservationIgnored
     private var isStarted: Bool = false
+    @ObservationIgnored
+    private var registeredShortcuts: [WindowSnapAction: GlobalHotkey]?
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -84,6 +86,9 @@ public final class WindowSnapUtility: OrviosUtility {
         }
         if !permissionManager.isTrusted {
             return "Accessibility permission required"
+        }
+        if configuration.needsEventTap && !isTapRunning {
+            return "Event tap paused"
         }
         if let lastActionLabel {
             return "Last: \(lastActionLabel)"
@@ -127,8 +132,14 @@ public final class WindowSnapUtility: OrviosUtility {
             }
         }
 
-        self.eventTap.onEdgeSnapCommitted = { [weak self] window, pid, action, targetRect in
-            self?.commitEdgeSnap(window: window, pid: pid, action: action, targetRect: targetRect)
+        self.eventTap.onEdgeSnapCommitted = { [weak self] window, pid, action, initialFrame, targetRect in
+            self?.commitEdgeSnap(
+                window: window,
+                pid: pid,
+                action: action,
+                initialFrame: initialFrame,
+                targetRect: targetRect
+            )
         }
     }
 
@@ -150,6 +161,7 @@ public final class WindowSnapUtility: OrviosUtility {
         isStarted = false
         removeWorkspaceObserver()
         hotkeyRouter.unregisterAll()
+        registeredShortcuts = nil
         eventTap.stop()
         previewOverlay.cleanup()
         isTapRunning = false
@@ -169,6 +181,12 @@ public final class WindowSnapUtility: OrviosUtility {
         permissionManager.resetAndRequestPermission()
     }
 
+    public func restartTap() {
+        eventTap.stop()
+        reconcileActiveComponents()
+        onStateChange?()
+    }
+
     public func performSnap(_ action: WindowSnapAction) {
         guard permissionManager.isTrusted else {
             permissionManager.startPollingIfNeeded()
@@ -178,6 +196,7 @@ public final class WindowSnapUtility: OrviosUtility {
         guard let target = resolveTargetApplication() else { return }
         guard !configuration.isExcluded(bundleIdentifier: target.bundleID) else { return }
         guard let window = windowController.focusedWindow(for: target.pid),
+              !windowController.isFullScreen(window),
               let currentFrame = windowController.frame(of: window)
         else {
             return
@@ -263,11 +282,16 @@ public final class WindowSnapUtility: OrviosUtility {
 
     // MARK: - Private
 
-    private func commitEdgeSnap(window: AXUIElement, pid: pid_t, action: WindowSnapAction, targetRect: WindowRect) {
+    private func commitEdgeSnap(
+        window: AXUIElement,
+        pid: pid_t,
+        action: WindowSnapAction,
+        initialFrame: WindowRect,
+        targetRect: WindowRect
+    ) {
+        guard !windowController.isFullScreen(window) else { return }
         let key = windowController.windowKey(for: window, pid: pid)
-        if let currentFrame = windowController.frame(of: window) {
-            restoreStore.recordSnap(windowKey: key, currentFrame: currentFrame, targetFrame: targetRect)
-        }
+        restoreStore.recordSnap(windowKey: key, currentFrame: initialFrame, targetFrame: targetRect)
         if windowController.setFrame(targetRect, on: window) {
             lastActionLabel = action.displayName
             onActionPerformed?(action)
@@ -278,11 +302,16 @@ public final class WindowSnapUtility: OrviosUtility {
     private func resolveTargetApplication() -> (pid: pid_t, bundleID: String?)? {
         let ownBundleID = Bundle.main.bundleIdentifier
         if let front = NSWorkspace.shared.frontmostApplication,
+           !front.isTerminated,
            front.bundleIdentifier != ownBundleID {
             return (front.processIdentifier, front.bundleIdentifier)
         }
         if let pid = lastExternalAppPID {
-            return (pid, lastExternalAppBundleID)
+            if let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated {
+                return (pid, running.bundleIdentifier ?? lastExternalAppBundleID)
+            }
+            lastExternalAppPID = nil
+            lastExternalAppBundleID = nil
         }
         return nil
     }
@@ -292,6 +321,7 @@ public final class WindowSnapUtility: OrviosUtility {
 
         guard configuration.isEnabled else {
             hotkeyRouter.unregisterAll()
+            registeredShortcuts = nil
             failedShortcutActions.removeAll()
             eventTap.stop()
             previewOverlay.hide()
@@ -301,13 +331,18 @@ public final class WindowSnapUtility: OrviosUtility {
         if !permissionManager.isTrusted {
             permissionManager.startPollingIfNeeded()
             hotkeyRouter.unregisterAll()
+            registeredShortcuts = nil
+            failedShortcutActions.removeAll()
             eventTap.stop()
             previewOverlay.hide()
             return
         }
 
-        hotkeyRouter.register(shortcuts: configuration.shortcuts)
-        failedShortcutActions = hotkeyRouter.failedActions
+        if registeredShortcuts != configuration.shortcuts {
+            hotkeyRouter.register(shortcuts: configuration.shortcuts)
+            registeredShortcuts = configuration.shortcuts
+            failedShortcutActions = hotkeyRouter.failedActions
+        }
 
         if configuration.needsEventTap {
             _ = eventTap.start()

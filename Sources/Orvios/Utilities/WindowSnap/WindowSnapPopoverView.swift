@@ -17,9 +17,7 @@ public struct WindowSnapPopoverView: View {
             Divider()
                 .opacity(0.6)
 
-            if utility.isEnabled && !utility.permissionManager.isTrusted {
-                permissionBanner
-            }
+            statusBanner
 
             if utility.isEnabled {
                 quickSnapGrid
@@ -76,33 +74,96 @@ public struct WindowSnapPopoverView: View {
         }
     }
 
-    private var permissionBanner: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 14))
-                .foregroundStyle(.orange)
+    @ViewBuilder
+    private var statusBanner: some View {
+        switch utility.healthState {
+        case .needsPermission:
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.orange)
+                    Text("Accessibility Needed")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
 
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Accessibility Needed")
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text("Grant access so orvios can resize windows.")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                Text(
+                    utility.permissionManager.didUpdateSinceLastTrust
+                        ? "macOS kept a stale Accessibility entry from a previous build. Reset and grant access to enable Window Snap."
+                        : "Grant access so orvios can position and resize windows."
+                )
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                if let resetError = utility.permissionManager.lastResetError {
+                    Text(resetError)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                HStack(spacing: 6) {
+                    let isResetting = utility.permissionManager.isResettingPermission
+                    let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
+                        ? (isResetting ? "Resetting…" : "Reset & Grant")
+                        : "Grant Access"
+
+                    Button(primaryTitle) {
+                        utility.requestAccessibilityPermission()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isResetting)
+
+                    if !utility.permissionManager.didUpdateSinceLastTrust {
+                        Button(isResetting ? "Resetting…" : "Reset Entry") {
+                            utility.resetAndRequestAccessibilityPermission()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isResetting)
+                    }
+
+                    Button("Check") {
+                        utility.refreshPermissions()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isResetting)
+                }
             }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.orange.opacity(0.12))
+            )
 
-            Spacer(minLength: 4)
-
-            Button("Grant") {
-                utility.requestAccessibilityPermission()
+        case .error:
+            HStack(spacing: 8) {
+                Image(systemName: "bolt.slash.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.orange)
+                Text("Pointer snap event tap is paused.")
+                    .font(.system(size: 11.5))
+                Spacer()
+                Button("Restart") {
+                    utility.restartTap()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.orange.opacity(0.12))
+            )
+
+        case .active, .disabled:
+            EmptyView()
         }
-        .padding(9)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.orange.opacity(0.12))
-        )
     }
 
     private var quickSnapGrid: some View {

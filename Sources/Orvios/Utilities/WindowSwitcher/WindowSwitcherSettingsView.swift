@@ -48,15 +48,58 @@ public struct WindowSwitcherSettingsView: View {
                 Spacer()
 
                 if !utility.permissionManager.isTrusted {
-                    Button(utility.permissionManager.didUpdateSinceLastTrust ? "Reset & Grant" : "Grant Access") {
-                        utility.requestAccessibilityPermission()
+                    let isResetting = utility.permissionManager.isResettingPermission
+                    let primaryTitle = utility.permissionManager.didUpdateSinceLastTrust
+                        ? (isResetting ? "Resetting…" : "Reset & Grant")
+                        : "Grant Access"
+
+                    HStack(spacing: 6) {
+                        Button(primaryTitle) {
+                            utility.requestAccessibilityPermission()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isResetting)
+
+                        if !utility.permissionManager.didUpdateSinceLastTrust {
+                            Button(isResetting ? "Resetting…" : "Reset Entry") {
+                                utility.resetAndRequestAccessibilityPermission()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isResetting)
+                        }
+
+                        Button("Check") {
+                            utility.refreshPermissions()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isResetting)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
                 } else {
                     Text("Granted")
                         .font(.caption)
                         .foregroundStyle(.green)
+                }
+            }
+
+            if let resetError = utility.permissionManager.lastResetError {
+                Text(resetError)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            if utility.isEnabled && utility.permissionManager.isTrusted && !utility.isTapRunning {
+                HStack {
+                    Label("Window Switcher event tap is currently paused.", systemImage: "bolt.slash.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Restart Tap") {
+                        utility.restartTap()
+                    }
+                    .controlSize(.small)
                 }
             }
         }
@@ -65,6 +108,9 @@ public struct WindowSwitcherSettingsView: View {
     private var accessibilitySubtitle: String {
         if utility.permissionManager.isTrusted {
             return "Granted — orvios can intercept the switcher shortcut and raise, close, or minimize windows."
+        }
+        if utility.permissionManager.didUpdateSinceLastTrust {
+            return "macOS kept a stale Accessibility entry from a previous build. Reset and grant access to re-enable Window Switcher."
         }
         return "Required to intercept the switcher shortcut and switch between individual application windows."
     }

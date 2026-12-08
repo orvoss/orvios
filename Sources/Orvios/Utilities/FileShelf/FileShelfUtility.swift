@@ -15,6 +15,7 @@ private final class PromiseBatchTracker {
 public final class FileShelfUtility: OrviosUtility {
     private static let configStorageKey = "orvios.utility.fileShelf.configuration"
     private static let expirationCheckInterval: TimeInterval = 30.0
+    private static let dragOutTempCleanupDelay: Duration = .seconds(60)
 
     public let descriptor = UtilityDescriptor(
         id: "file-shelf",
@@ -63,6 +64,8 @@ public final class FileShelfUtility: OrviosUtility {
     private var wasRevealedByDrag: Bool = false
     @ObservationIgnored
     private var pendingEmptyDismissTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var missingFilesPruneTask: Task<Void, Never>?
     @ObservationIgnored
     private nonisolated(unsafe) var expirationTimer: Timer?
 
@@ -152,6 +155,8 @@ public final class FileShelfUtility: OrviosUtility {
         isStarted = false
         pendingEmptyDismissTask?.cancel()
         pendingEmptyDismissTask = nil
+        missingFilesPruneTask?.cancel()
+        missingFilesPruneTask = nil
         wasRevealedByDrag = false
         stopExpirationTimer()
         dragMonitor.stop()
@@ -486,13 +491,18 @@ public final class FileShelfUtility: OrviosUtility {
         )
         guard !plan.isEmpty else { return }
 
-        // Delay deleting managed temporary files briefly so receiving apps (e.g. Mail, Finder copy)
-        // finish reading the file path after `draggingSession(_:endedAt:operation:)` returns.
+        // Delay deleting managed temporary files so receiving apps (e.g. Mail, Finder copy,
+        // large uploads) have a generous grace period to finish reading after drag completion.
         let urlsToDelete = plan.managedTemporaryURLsToDelete
         if !urlsToDelete.isEmpty {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(2))
-                self?.stagingManager.deleteManagedTemporaryFiles(urlsToDelete)
+                try? await Task.sleep(for: Self.dragOutTempCleanupDelay)
+                guard let self else { return }
+                let activePaths = Set(self.store.items.map(\.normalizedFilePath))
+                let safeToDelete = urlsToDelete.filter { !activePaths.contains($0.standardizedFileURL.path) }
+                if !safeToDelete.isEmpty {
+                    self.stagingManager.deleteManagedTemporaryFiles(safeToDelete)
+                }
             }
         }
 
@@ -512,18 +522,43 @@ public final class FileShelfUtility: OrviosUtility {
     private func pruneUnavailableAndExpiredItems() {
         let hadItems = !store.isEmpty
         let expiredPlan = store.pruneExpired(now: Date())
-        let missingPlan = store.pruneMissingFiles { url in
-            FileManager.default.fileExists(atPath: url.path)
+        if !expiredPlan.managedTemporaryURLsToDelete.isEmpty {
+            stagingManager.deleteManagedTemporaryFiles(expiredPlan.managedTemporaryURLsToDelete)
         }
-
-        let urlsToDelete = expiredPlan.managedTemporaryURLsToDelete + missingPlan.managedTemporaryURLsToDelete
-        if !urlsToDelete.isEmpty {
-            stagingManager.deleteManagedTemporaryFiles(urlsToDelete)
-        }
-
-        if !expiredPlan.isEmpty || !missingPlan.isEmpty {
+        if !expiredPlan.isEmpty {
             persistItemsToDisk()
             syncStoreSnapshot(autoHideIfBecameEmpty: hadItems)
+        }
+
+        let candidates: [(id: UUID, url: URL)] = store.items.map { ($0.id, $0.fileURL) }
+        guard !candidates.isEmpty else { return }
+
+        missingFilesPruneTask?.cancel()
+        missingFilesPruneTask = Task { @MainActor [weak self] in
+            let missingIDs: Set<UUID> = await Task.detached(priority: .utility) {
+                var missing: Set<UUID> = []
+                let fileManager = FileManager()
+                for (id, url) in candidates {
+                    if Task.isCancelled { return [] }
+                    if !fileManager.fileExists(atPath: url.path) {
+                        missing.insert(id)
+                    }
+                }
+                return missing
+            }.value
+
+            guard !Task.isCancelled, let self else { return }
+            self.missingFilesPruneTask = nil
+            guard !missingIDs.isEmpty else { return }
+
+            let hadItemsBeforePrune = !self.store.isEmpty
+            let missingPlan = self.store.removeItems(ids: missingIDs)
+            guard !missingPlan.isEmpty else { return }
+            if !missingPlan.managedTemporaryURLsToDelete.isEmpty {
+                self.stagingManager.deleteManagedTemporaryFiles(missingPlan.managedTemporaryURLsToDelete)
+            }
+            self.persistItemsToDisk()
+            self.syncStoreSnapshot(autoHideIfBecameEmpty: hadItemsBeforePrune)
         }
     }
 

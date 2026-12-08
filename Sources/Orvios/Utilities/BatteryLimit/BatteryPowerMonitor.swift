@@ -8,6 +8,7 @@ import OrviosCore
 /// Must be created, started, and stopped on the main thread.
 public final class BatteryPowerMonitor {
     public var onSnapshotChanged: ((BatterySnapshot) -> Void)?
+    public var onDidWake: (() -> Void)?
 
     private var runLoopSource: CFRunLoopSource?
     private var wakeObserver: NSObjectProtocol?
@@ -35,7 +36,9 @@ public final class BatteryPowerMonitor {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.refresh(forceNotify: true)
+            guard let self else { return }
+            self.refresh(forceNotify: true)
+            self.onDidWake?()
         }
 
         refresh(forceNotify: true)

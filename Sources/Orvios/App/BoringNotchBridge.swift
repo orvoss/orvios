@@ -37,6 +37,11 @@ public final class BoringNotchBridge {
     private var lastPublishUptime: Double = 0
     @ObservationIgnored
     private var isStarted: Bool = false
+    @ObservationIgnored
+    private let snapshotWriteQueue = DispatchQueue(
+        label: "com.orvoss.orvios.boring-notch-bridge",
+        qos: .utility
+    )
 
     public init(
         registry: UtilityRegistry,
@@ -70,7 +75,9 @@ public final class BoringNotchBridge {
         refreshBoringNotchPresence(notifyIfChanged: false)
         installWorkspaceObservers()
         installCommandObserver()
-        publishState(immediate: true)
+        if isBoringNotchRunning {
+            publishState(immediate: true)
+        }
     }
 
     public func stop() {
@@ -81,14 +88,18 @@ public final class BoringNotchBridge {
         pendingPublishTask = nil
         removeObservers()
 
-        let shutdownSnapshot = buildSnapshot(isRunning: false)
-        writeSnapshotAndNotify(shutdownSnapshot)
+        if isBoringNotchRunning || lastPublishedSnapshot != nil {
+            let shutdownSnapshot = buildSnapshot(isRunning: false)
+            writeSnapshotAndNotify(shutdownSnapshot, synchronous: true)
+            lastPublishedSnapshot = nil
+        }
     }
 
     /// Publishes current orvios state for boring.notch to consume.
-    /// Rapid streaming changes (such as Speedtest progress) are lightly coalesced.
+    /// Rapid streaming changes (such as Speedtest progress) are lightly coalesced,
+    /// and updates are skipped entirely when boring.notch is not running.
     public func publishState(immediate: Bool = false) {
-        guard isStarted else { return }
+        guard isStarted, isBoringNotchRunning else { return }
 
         if immediate {
             pendingPublishTask?.cancel()
@@ -136,13 +147,14 @@ public final class BoringNotchBridge {
     // MARK: - Snapshot Construction
 
     private func flushSnapshot(force: Bool) {
+        guard isBoringNotchRunning else { return }
         let snapshot = buildSnapshot(isRunning: true)
         if !force, let last = lastPublishedSnapshot, snapshot.hasSameContent(as: last) {
             return
         }
         lastPublishedSnapshot = snapshot
         lastPublishUptime = ProcessInfo.processInfo.systemUptime
-        writeSnapshotAndNotify(snapshot)
+        writeSnapshotAndNotify(snapshot, synchronous: false)
     }
 
     private func buildSnapshot(isRunning: Bool) -> OrviosBridgeSnapshot {
@@ -374,23 +386,32 @@ public final class BoringNotchBridge {
         }
     }
 
-    private func writeSnapshotAndNotify(_ snapshot: OrviosBridgeSnapshot) {
-        guard let data = try? OrviosBridgeCodec.encodeToData(snapshot) else { return }
+    private func writeSnapshotAndNotify(_ snapshot: OrviosBridgeSnapshot, synchronous: Bool) {
+        let url = snapshotURL
+        let work = {
+            guard let data = try? OrviosBridgeCodec.encodeToData(snapshot) else { return }
 
-        let fileManager = FileManager.default
-        let directory = snapshotURL.deletingLastPathComponent()
-        if !fileManager.fileExists(atPath: directory.path) {
-            try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let fileManager = FileManager.default
+            let directory = url.deletingLastPathComponent()
+            if !fileManager.fileExists(atPath: directory.path) {
+                try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+
+            try? data.write(to: url, options: .atomic)
+
+            DistributedNotificationCenter.default().postNotificationName(
+                NSNotification.Name(OrviosBridgeConstants.stateUpdatedNotification),
+                object: nil,
+                userInfo: nil,
+                deliverImmediately: true
+            )
         }
 
-        try? data.write(to: snapshotURL, options: .atomic)
-
-        DistributedNotificationCenter.default().postNotificationName(
-            NSNotification.Name(OrviosBridgeConstants.stateUpdatedNotification),
-            object: nil,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+        if synchronous {
+            snapshotWriteQueue.sync(execute: work)
+        } else {
+            snapshotWriteQueue.async(execute: work)
+        }
     }
 
     // MARK: - Observers & Incoming Commands

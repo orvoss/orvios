@@ -19,10 +19,13 @@ public struct DragShakeDetector: Equatable, Sendable {
     public let maxIdleGapSeconds: TimeInterval
 
     private struct AxisTracker: Equatable, Sendable {
+        static let jitterThreshold: Double = 1.5
+
         var confirmedDirection: Int = 0 // -1, 0, +1
         var pendingDirection: Int = 0
         var pendingTravel: Double = 0
         var oppositeTravel: Double = 0
+        var accumulatedDelta: Double = 0
         var reversalTimestamps: [TimeInterval] = []
 
         mutating func resetStroke() {
@@ -30,6 +33,7 @@ public struct DragShakeDetector: Equatable, Sendable {
             pendingDirection = 0
             pendingTravel = 0
             oppositeTravel = 0
+            accumulatedDelta = 0
         }
 
         mutating func resetAll() {
@@ -45,9 +49,13 @@ public struct DragShakeDetector: Equatable, Sendable {
         ) {
             prune(olderThan: timestamp - windowSeconds)
 
-            guard abs(delta) >= 1.5 else { return }
-            let direction = delta > 0 ? 1 : -1
-            let distance = abs(delta)
+            accumulatedDelta += delta
+            guard abs(accumulatedDelta) >= Self.jitterThreshold else { return }
+
+            let effectiveDelta = accumulatedDelta
+            accumulatedDelta = 0
+            let direction = effectiveDelta > 0 ? 1 : -1
+            let distance = abs(effectiveDelta)
 
             if confirmedDirection == 0 {
                 if pendingDirection == direction {

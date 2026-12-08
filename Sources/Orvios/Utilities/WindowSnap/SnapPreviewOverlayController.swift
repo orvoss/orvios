@@ -21,6 +21,7 @@ public final class SnapPreviewOverlayController {
         guard targetFrame.width > 10, targetFrame.height > 10 else { return }
 
         let panel = ensurePanel(initialFrame: targetFrame)
+        updateLayerColors(for: panel)
         if !panel.isVisible {
             panel.setFrame(targetFrame, display: true)
             panel.alphaValue = 0
@@ -77,12 +78,19 @@ public final class SnapPreviewOverlayController {
         effectView.wantsLayer = true
         effectView.layer?.cornerRadius = 12
         effectView.layer?.masksToBounds = true
-        effectView.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
-        effectView.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
         effectView.layer?.borderWidth = 2
 
         newPanel.contentView = effectView
+        updateLayerColors(for: newPanel)
         self.panel = newPanel
         return newPanel
+    }
+
+    private func updateLayerColors(for panel: NSPanel) {
+        guard let layer = panel.contentView?.layer else { return }
+        panel.effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.18).cgColor
+            layer.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.75).cgColor
+        }
     }
 }

@@ -299,6 +299,26 @@ private final class PowerUIClient {
         let sliderLimits = availableSliderLimits()
         if responds("setMCLLimit:error:"), sliderLimits.contains(clamped) {
             let directApplied: Bool = autoreleasepool {
+                var stateError: Unmanaged<NSError>? = nil
+                let currentState = withUnsafeMutablePointer(to: &stateError) { errPtr in
+                    unsafeBitCast(msgSend, to: U64ErrFn.self)(
+                        client,
+                        sel_registerName("isMCLCurrentlyEnabled:"),
+                        errPtr
+                    )
+                }
+                if stateError != nil || currentState != 1 {
+                    var enableError: Unmanaged<NSError>? = nil
+                    let enabled = withUnsafeMutablePointer(to: &enableError) { errPtr in
+                        unsafeBitCast(msgSend, to: BoolErrFn.self)(
+                            client,
+                            sel_registerName("enableMCL:"),
+                            errPtr
+                        )
+                    }
+                    guard enabled, enableError == nil else { return false }
+                }
+
                 var rawError: Unmanaged<NSError>? = nil
                 let ok = withUnsafeMutablePointer(to: &rawError) { errPtr in
                     unsafeBitCast(msgSend, to: BoolU8ErrFn.self)(
@@ -309,6 +329,17 @@ private final class PowerUIClient {
                     )
                 }
                 guard ok, rawError == nil else { return false }
+
+                var verifyStateError: Unmanaged<NSError>? = nil
+                let verifiedState = withUnsafeMutablePointer(to: &verifyStateError) { errPtr in
+                    unsafeBitCast(msgSend, to: U64ErrFn.self)(
+                        client,
+                        sel_registerName("isMCLCurrentlyEnabled:"),
+                        errPtr
+                    )
+                }
+                guard verifyStateError == nil, verifiedState == 1 else { return false }
+
                 if responds("getMCLLimitWithError:") {
                     var readError: Unmanaged<NSError>? = nil
                     let readBack = withUnsafeMutablePointer(to: &readError) { errPtr in
@@ -318,7 +349,7 @@ private final class PowerUIClient {
                             errPtr
                         )
                     }
-                    if readError == nil, Int(readBack) != clamped {
+                    if readError != nil || Int(readBack) != clamped {
                         return false
                     }
                 }
@@ -344,9 +375,9 @@ private final class PowerUIClient {
                     errPtr
                 )
             }
-            // Re-engage the agent first if currently disabled so PowerUIAgent leaves any
-            // ChargingToFull state before reloading our custom target preference.
-            if currentState == 0 {
+            // Re-engage the agent first if not currently enabled so PowerUIAgent leaves any
+            // disabled or ChargingToFull state before reloading our custom target preference.
+            if stateError != nil || currentState != 1 {
                 var enableError: Unmanaged<NSError>? = nil
                 _ = withUnsafeMutablePointer(to: &enableError) { errPtr in
                     unsafeBitCast(msgSend, to: BoolErrFn.self)(

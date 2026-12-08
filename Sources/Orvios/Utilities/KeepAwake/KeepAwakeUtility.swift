@@ -39,6 +39,40 @@ public final class KeepAwakeUtility: OrviosUtility {
     public private(set) var assertionFailed: Bool = false
     public private(set) var hotkeyRegistrationFailed: Bool = false
 
+    private enum StatusCase: Equatable {
+        case inactive
+        case activeIndefinite(KeepAwakeTrigger)
+        case activeTimed
+        case pausedLowBattery(Int, Int, Bool)
+
+        init(_ status: KeepAwakeStatus) {
+            switch status {
+            case .inactive:
+                self = .inactive
+            case .activeIndefinite(let trigger):
+                self = .activeIndefinite(trigger)
+            case .activeTimed:
+                self = .activeTimed
+            case .pausedLowBattery(let percent, let threshold, let wasAppTriggered):
+                self = .pausedLowBattery(percent, threshold, wasAppTriggered)
+            }
+        }
+    }
+
+    private struct RenderedState: Equatable {
+        let menuBarTitle: String?
+        let menuBarSymbolName: String
+        let healthState: UtilityHealthState
+        let statusCase: StatusCase
+        let sleepMode: KeepAwakeSleepMode
+        let watchedAppCount: Int
+    }
+
+    private struct CountdownScheduleKey: Equatable {
+        let expiresAt: Date
+        let sleepUntilExpiryOnly: Bool
+    }
+
     @ObservationIgnored
     private let defaults: UserDefaults
     @ObservationIgnored
@@ -53,6 +87,14 @@ public final class KeepAwakeUtility: OrviosUtility {
     private var isStarted: Bool = false
     @ObservationIgnored
     private var isBatteryMonitorRunning: Bool = false
+    @ObservationIgnored
+    private var isMenuBarPinned: Bool?
+    @ObservationIgnored
+    private var bundleDisplayNameCache: [String: String] = [:]
+    @ObservationIgnored
+    private var lastNotifiedRenderedState: RenderedState?
+    @ObservationIgnored
+    private var countdownScheduleKey: CountdownScheduleKey?
     @ObservationIgnored
     private nonisolated(unsafe) var workspaceObservers: [NSObjectProtocol] = []
     @ObservationIgnored
@@ -151,11 +193,22 @@ public final class KeepAwakeUtility: OrviosUtility {
         stopBatteryMonitorIfNeeded()
         hotkeyManager.unregister()
         assertionManager.release()
+        stateMachine = KeepAwakeStateMachine()
+        bundleDisplayNameCache.removeAll()
         status = .inactive
         assertionFailed = false
+        notifyStateChangeIfNeeded()
     }
 
     public func refreshPermissions() {}
+
+    /// Notifies the utility when it is pinned to or unpinned from the macOS menu bar so
+    /// multi-hour countdowns can sleep straight until expiry when unpinned.
+    public func setMenuBarPinned(_ pinned: Bool) {
+        guard isMenuBarPinned != pinned else { return }
+        isMenuBarPinned = pinned
+        reconcileCountdownTask()
+    }
 
     public func startSession(preset: KeepAwakeDurationPreset) {
         stateMachine.startManual(preset: preset, now: Date())
@@ -186,21 +239,29 @@ public final class KeepAwakeUtility: OrviosUtility {
     }
 
     public func removeTriggerApp(_ bundleIdentifier: String) {
+        bundleDisplayNameCache.removeValue(forKey: bundleIdentifier.lowercased())
         var updated = configuration
         updated.removeTriggerApp(bundleIdentifier)
         configuration = updated
     }
 
     public func displayName(forBundleID bundleID: String) -> String {
+        let key = bundleID.lowercased()
+        if let cached = bundleDisplayNameCache[key] {
+            return cached
+        }
+        let resolved: String
         if let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.bundleIdentifier?.lowercased() == bundleID.lowercased()
+            $0.bundleIdentifier?.lowercased() == key
         }), let name = running.localizedName, !name.isEmpty {
-            return name
+            resolved = name
+        } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            resolved = appURL.deletingPathExtension().lastPathComponent
+        } else {
+            resolved = bundleID
         }
-        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-            return appURL.deletingPathExtension().lastPathComponent
-        }
-        return bundleID
+        bundleDisplayNameCache[key] = resolved
+        return resolved
     }
 
     public func makePopoverView(openSettings: @escaping () -> Void) -> AnyView {
@@ -217,6 +278,24 @@ public final class KeepAwakeUtility: OrviosUtility {
 
     // MARK: - Private
 
+    private var currentRenderedState: RenderedState {
+        RenderedState(
+            menuBarTitle: menuBarTitle,
+            menuBarSymbolName: menuBarSymbolName,
+            healthState: healthState,
+            statusCase: StatusCase(status),
+            sleepMode: configuration.sleepMode,
+            watchedAppCount: configuration.autoActivateForApps ? configuration.triggerAppBundleIdentifiers.count : 0
+        )
+    }
+
+    private func notifyStateChangeIfNeeded() {
+        let current = currentRenderedState
+        guard current != lastNotifiedRenderedState else { return }
+        lastNotifiedRenderedState = current
+        onStateChange?()
+    }
+
     private func evaluateAndApply(notify: Bool) {
         if configuration.disableOnLowBattery && !isBatteryMonitorRunning {
             batterySnapshot = BatteryPowerMonitor.readCurrentSnapshot()
@@ -228,7 +307,6 @@ public final class KeepAwakeUtility: OrviosUtility {
             runningAppBundleIDs: currentRunningBundleIDs(),
             config: configuration
         )
-        let previousStatus = status
         status = newStatus
 
         if newStatus.shouldHoldAssertion {
@@ -242,9 +320,8 @@ public final class KeepAwakeUtility: OrviosUtility {
         reconcileCountdownTask()
         reconcileBatteryMonitor()
 
-        if notify || newStatus != previousStatus {
-            onStateChange?()
-        }
+        _ = notify
+        notifyStateChangeIfNeeded()
     }
 
     private func currentRunningBundleIDs() -> Set<String> {
@@ -328,32 +405,79 @@ public final class KeepAwakeUtility: OrviosUtility {
         workspaceObservers.removeAll()
     }
 
-    private func reconcileCountdownTask() {
-        let needsTick: Bool
-        switch stateMachine.manualSession {
-        case .timed:
-            needsTick = true
-        case .inactive, .indefinite:
-            needsTick = false
+    private var shouldSleepUntilExpiryOnly: Bool {
+        if case .pausedLowBattery = status {
+            return true
+        }
+        if !configuration.showStatusInMenuBarWhenPinned {
+            return true
+        }
+        if isMenuBarPinned == false {
+            return true
+        }
+        return false
+    }
+
+    private func nextCountdownSleepSeconds(now: Date) -> TimeInterval? {
+        guard case .timed(let expiresAt) = stateMachine.manualSession else {
+            return nil
+        }
+        let remaining = expiresAt.timeIntervalSince(now)
+        guard remaining > 0 else {
+            return 0.05
         }
 
-        if needsTick {
-            guard countdownTask == nil else { return }
-            countdownTask = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
-                    guard !Task.isCancelled, let self else { return }
-                    self.evaluateAndApply(notify: true)
-                }
-            }
-        } else {
+        if shouldSleepUntilExpiryOnly {
+            return remaining + 0.1
+        }
+
+        // Sleep straight to the next minute boundary while > 60s remain;
+        // switch to 1s ticks only during the final minute.
+        if remaining > 60.0 {
+            let currentCeilingMinutes = Int(ceil(remaining / 60.0))
+            let nextBoundarySeconds = Double(max(1, currentCeilingMinutes - 1)) * 60.0
+            let delay = max(0.25, remaining - nextBoundarySeconds)
+            return delay + 0.05
+        }
+        return min(1.0, max(0.1, remaining + 0.05))
+    }
+
+    private func reconcileCountdownTask() {
+        guard case .timed(let expiresAt) = stateMachine.manualSession else {
             stopCountdownTask()
+            return
+        }
+
+        let newKey = CountdownScheduleKey(
+            expiresAt: expiresAt,
+            sleepUntilExpiryOnly: shouldSleepUntilExpiryOnly
+        )
+        if countdownTask != nil && countdownScheduleKey == newKey {
+            return
+        }
+
+        stopCountdownTask()
+        countdownScheduleKey = newKey
+        countdownTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let delay = self?.nextCountdownSleepSeconds(now: Date()) else {
+                    return
+                }
+                do {
+                    try await Task.sleep(for: .seconds(delay))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                self?.evaluateAndApply(notify: false)
+            }
         }
     }
 
     private func stopCountdownTask() {
         countdownTask?.cancel()
         countdownTask = nil
+        countdownScheduleKey = nil
     }
 
     private func reconcileHotkey() {

@@ -30,12 +30,11 @@ final class DragTriggerMonitor {
     private var isDragSessionActive: Bool = false
     private var hasTriggeredForCurrentDrag: Bool = false
     private var lastDragPasteboardChangeCount: Int = 0
+    private var lastShakeSampleTimestamp: TimeInterval = 0
 
     private nonisolated(unsafe) var globalEventMonitor: Any?
     private nonisolated(unsafe) var pollTimer: Timer?
-    private var currentPollInterval: TimeInterval = 0
 
-    private static let idlePollInterval: TimeInterval = 0.22
     private static let activeDragPollInterval: TimeInterval = 1.0 / 30.0
 
     init(configuration: FileShelfConfiguration) {
@@ -65,15 +64,13 @@ final class DragTriggerMonitor {
         resetDragSession()
 
         globalEventMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDragged, .leftMouseUp, .flagsChanged]
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged]
         ) { [weak self] event in
             let eventType = event.type
             Task { @MainActor [weak self] in
                 self?.handleGlobalEvent(type: eventType)
             }
         }
-
-        scheduleTimer(interval: Self.idlePollInterval)
     }
 
     func stop() {
@@ -82,9 +79,7 @@ final class DragTriggerMonitor {
             NSEvent.removeMonitor(monitor)
             globalEventMonitor = nil
         }
-        pollTimer?.invalidate()
-        pollTimer = nil
-        currentPollInterval = 0
+        stopTrackingTimer()
         resetDragSession()
     }
 
@@ -94,40 +89,58 @@ final class DragTriggerMonitor {
         guard isStarted, configuration.isEnabled else { return }
 
         switch type {
+        case .leftMouseDown:
+            guard !isInternalDragActive else { return }
+            if !isDragSessionActive {
+                lastDragPasteboardChangeCount = NSPasteboard(name: .drag).changeCount
+            }
+            startTrackingTimer()
+
         case .leftMouseUp:
+            stopTrackingTimer()
             endDragSession()
-        case .leftMouseDragged, .flagsChanged:
-            sampleDragState()
+
+        case .leftMouseDragged:
+            guard !isInternalDragActive else { return }
+            if pollTimer == nil {
+                startTrackingTimer()
+            }
+            sampleDragState(fromTimer: false)
+
+        case .flagsChanged:
+            guard isDragSessionActive || pollTimer != nil || (NSEvent.pressedMouseButtons & 1) != 0 else {
+                return
+            }
+            sampleDragState(fromTimer: false)
+
         default:
             break
         }
     }
 
-    private func sampleDragState() {
+    private func sampleDragState(fromTimer: Bool) {
         guard isStarted, configuration.isEnabled, configuration.hasAnyDragTriggerEnabled else {
+            stopTrackingTimer()
             return
         }
 
         let leftButtonDown = (NSEvent.pressedMouseButtons & 1) != 0
-        let dragPasteboardCount = NSPasteboard(name: .drag).changeCount
-
         if !leftButtonDown {
-            if isDragSessionActive {
+            stopTrackingTimer()
+            if isDragSessionActive || hasTriggeredForCurrentDrag {
                 endDragSession()
             }
-            if dragPasteboardCount != lastDragPasteboardChangeCount {
-                lastDragPasteboardChangeCount = dragPasteboardCount
-            }
+            lastDragPasteboardChangeCount = NSPasteboard(name: .drag).changeCount
             return
         }
 
         if isInternalDragActive {
-            if dragPasteboardCount != lastDragPasteboardChangeCount {
-                lastDragPasteboardChangeCount = dragPasteboardCount
-            }
+            stopTrackingTimer()
+            lastDragPasteboardChangeCount = NSPasteboard(name: .drag).changeCount
             return
         }
 
+        let dragPasteboardCount = NSPasteboard(name: .drag).changeCount
         if !isDragSessionActive {
             // Confirm an actual drag-and-drop pasteboard payload started rather than a window drag or text selection.
             guard dragPasteboardCount != lastDragPasteboardChangeCount else { return }
@@ -140,7 +153,7 @@ final class DragTriggerMonitor {
         let cursor = NSEvent.mouseLocation
         let flags = NSEvent.modifierFlags
 
-        if let trigger = evaluateTriggers(cursor: cursor, modifierFlags: flags) {
+        if let trigger = evaluateTriggers(cursor: cursor, modifierFlags: flags, fromTimer: fromTimer) {
             hasTriggeredForCurrentDrag = true
             onRevealTriggered?(cursor, trigger)
         }
@@ -149,17 +162,16 @@ final class DragTriggerMonitor {
     private func beginDragSession() {
         isDragSessionActive = true
         hasTriggeredForCurrentDrag = false
+        lastShakeSampleTimestamp = 0
         shakeDetector.reset(preserveCooldown: true)
-        scheduleTimer(interval: Self.activeDragPollInterval)
+        startTrackingTimer()
     }
 
     private func endDragSession() {
+        stopTrackingTimer()
         guard isDragSessionActive || hasTriggeredForCurrentDrag else { return }
         let hadTriggered = hasTriggeredForCurrentDrag
         resetDragSession()
-        if isStarted {
-            scheduleTimer(interval: Self.idlePollInterval)
-        }
         if hadTriggered {
             onDragSessionEndedAfterReveal?()
         }
@@ -168,25 +180,33 @@ final class DragTriggerMonitor {
     private func resetDragSession() {
         isDragSessionActive = false
         hasTriggeredForCurrentDrag = false
+        lastShakeSampleTimestamp = 0
         shakeDetector.reset(preserveCooldown: false)
     }
 
-    private func scheduleTimer(interval: TimeInterval) {
-        guard abs(currentPollInterval - interval) > 0.001 || pollTimer == nil else { return }
-        pollTimer?.invalidate()
-        currentPollInterval = interval
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+    private func startTrackingTimer() {
+        guard isStarted, pollTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.activeDragPollInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.sampleDragState()
+                self?.sampleDragState(fromTimer: true)
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }
 
+    private func stopTrackingTimer() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
     // MARK: - Trigger Evaluation
 
-    private func evaluateTriggers(cursor: NSPoint, modifierFlags: NSEvent.ModifierFlags) -> DragRevealTrigger? {
+    private func evaluateTriggers(
+        cursor: NSPoint,
+        modifierFlags: NSEvent.ModifierFlags,
+        fromTimer: Bool
+    ) -> DragRevealTrigger? {
         if configuration.revealOnModifierDuringDrag,
            Self.matchesModifier(configuration.dragRevealModifier, flags: modifierFlags)
         {
@@ -201,8 +221,12 @@ final class DragTriggerMonitor {
 
         if configuration.revealOnShakeDuringDrag {
             let now = ProcessInfo.processInfo.systemUptime
-            if shakeDetector.record(x: Double(cursor.x), y: Double(cursor.y), timestamp: now) {
-                return .shake
+            let recentlySampled = fromTimer && (now - lastShakeSampleTimestamp < Self.activeDragPollInterval * 0.5)
+            if !recentlySampled && now > lastShakeSampleTimestamp {
+                lastShakeSampleTimestamp = now
+                if shakeDetector.record(x: Double(cursor.x), y: Double(cursor.y), timestamp: now) {
+                    return .shake
+                }
             }
         }
 

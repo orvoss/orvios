@@ -24,6 +24,66 @@ public struct EnumeratedWindow {
 /// optional opt-in ScreenCaptureKit previews.
 @MainActor
 public final class WindowEnumerator {
+    public struct ThumbnailRequest: Sendable {
+        public let windowID: CGWindowID
+        public let frame: CGRect?
+
+        public init(windowID: CGWindowID, frame: CGRect?) {
+            self.windowID = windowID
+            self.frame = frame
+        }
+    }
+
+    private static let axMessagingTimeout: Float = 0.2
+    private static let thumbnailCacheTTL: Double = 10.0
+    private static let maxCachedThumbnails = 48
+
+    private struct ThumbnailCacheKey: Hashable, Sendable {
+        let windowID: CGWindowID
+        let x: Int
+        let y: Int
+        let width: Int
+        let height: Int
+
+        init(windowID: CGWindowID, frame: CGRect?) {
+            self.windowID = windowID
+            if let frame,
+               frame.origin.x.isFinite,
+               frame.origin.y.isFinite,
+               frame.size.width.isFinite,
+               frame.size.height.isFinite {
+                self.x = Int(frame.origin.x.rounded())
+                self.y = Int(frame.origin.y.rounded())
+                self.width = Int(frame.size.width.rounded())
+                self.height = Int(frame.size.height.rounded())
+            } else {
+                self.x = 0
+                self.y = 0
+                self.width = 0
+                self.height = 0
+            }
+        }
+    }
+
+    private struct CachedThumbnail {
+        let image: NSImage
+        let capturedAtUptime: Double
+    }
+
+    private struct CapturedThumbnailFrame: Sendable {
+        let windowID: CGWindowID
+        let key: ThumbnailCacheKey
+        let cgImage: CGImage
+        let pixelWidth: Int
+        let pixelHeight: Int
+    }
+
+    private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+        let value: Value
+    }
+
+    private var thumbnailCache: [ThumbnailCacheKey: CachedThumbnail] = [:]
+
     private typealias AXUIElementGetWindowFunc = @convention(c) (
         UnsafeRawPointer,
         UnsafeMutablePointer<CGWindowID>
@@ -108,6 +168,7 @@ public final class WindowEnumerator {
         let focused = copyElementAttribute(kAXFocusedWindowAttribute as CFString, from: appElement)
             ?? copyElementAttribute(kAXMainWindowAttribute as CFString, from: appElement)
         guard let focused else { return nil }
+        AXUIElementSetMessagingTimeout(focused, Self.axMessagingTimeout)
         if let wid = Self.windowID(for: focused) {
             return Self.itemID(forWindowID: wid)
         }
@@ -142,10 +203,11 @@ public final class WindowEnumerator {
             let appCGRecords = cgRecordsByPID[pid] ?? []
 
             let appElement = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(appElement, 0.25)
+            AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeout)
             let axWindows = copyWindowArrayAttribute(kAXWindowsAttribute as CFString, from: appElement)
 
             for (axIndex, axWindow) in axWindows.enumerated() {
+                AXUIElementSetMessagingTimeout(axWindow, Self.axMessagingTimeout)
                 guard shouldIncludeAXWindow(axWindow) else { continue }
 
                 let isMinimized = copyBoolAttribute(kAXMinimizedAttribute as CFString, from: axWindow) ?? false
@@ -252,6 +314,7 @@ public final class WindowEnumerator {
 
         let targetAX = axWindow ?? findAXWindow(for: item)
         if let targetAX {
+            AXUIElementSetMessagingTimeout(targetAX, Self.axMessagingTimeout)
             let currentlyMinimized = copyBoolAttribute(kAXMinimizedAttribute as CFString, from: targetAX) ?? item.isMinimized
             if currentlyMinimized {
                 AXUIElementSetAttributeValue(targetAX, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
@@ -268,6 +331,7 @@ public final class WindowEnumerator {
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(90))
                 guard let self, let resolved = self.findAXWindow(for: itemCopy) else { return }
+                AXUIElementSetMessagingTimeout(resolved, Self.axMessagingTimeout)
                 AXUIElementSetAttributeValue(resolved, kAXMainAttribute as CFString, kCFBooleanTrue)
                 AXUIElementPerformAction(resolved, kAXRaiseAction as CFString)
             }
@@ -277,11 +341,14 @@ public final class WindowEnumerator {
     /// Presses the window's Accessibility close button (`kAXCloseButtonAttribute`).
     @discardableResult
     public func close(window item: SwitcherWindowItem, axWindow: AXUIElement? = nil) -> Bool {
-        guard let targetAX = axWindow ?? findAXWindow(for: item),
-              let closeButton = copyElementAttribute(kAXCloseButtonAttribute as CFString, from: targetAX)
-        else {
+        guard let targetAX = axWindow ?? findAXWindow(for: item) else {
             return false
         }
+        AXUIElementSetMessagingTimeout(targetAX, Self.axMessagingTimeout)
+        guard let closeButton = copyElementAttribute(kAXCloseButtonAttribute as CFString, from: targetAX) else {
+            return false
+        }
+        AXUIElementSetMessagingTimeout(closeButton, Self.axMessagingTimeout)
         return AXUIElementPerformAction(closeButton, kAXPressAction as CFString) == .success
     }
 
@@ -290,6 +357,7 @@ public final class WindowEnumerator {
         guard let targetAX = axWindow ?? findAXWindow(for: item) else {
             return nil
         }
+        AXUIElementSetMessagingTimeout(targetAX, Self.axMessagingTimeout)
         let currentlyMinimized = copyBoolAttribute(kAXMinimizedAttribute as CFString, from: targetAX) ?? item.isMinimized
         let nextValue = !currentlyMinimized
         let cfValue: CFBoolean = nextValue ? kCFBooleanTrue : kCFBooleanFalse
@@ -319,6 +387,80 @@ public final class WindowEnumerator {
 
     // MARK: - Optional ScreenCaptureKit Thumbnails
 
+    /// Returns any fresh in-memory cached thumbnails matching `(windowID, frame)`.
+    public func cachedThumbnails(for requests: [ThumbnailRequest]) -> [CGWindowID: NSImage] {
+        let now = ProcessInfo.processInfo.systemUptime
+        pruneExpiredThumbnails(now: now)
+
+        var hits: [CGWindowID: NSImage] = [:]
+        for request in requests.prefix(24) {
+            let key = ThumbnailCacheKey(windowID: request.windowID, frame: request.frame)
+            if let entry = thumbnailCache[key] {
+                hits[request.windowID] = entry.image
+            }
+        }
+        return hits
+    }
+
+    /// Progressively captures scaled preview thumbnails off `@MainActor` using a bounded concurrent
+    /// `TaskGroup` (max 6 concurrent captures), skipping fresh cache hits and streaming each image
+    /// back on `@MainActor` as it completes.
+    ///
+    /// Strictly guarded by `CGPreflightScreenCaptureAccess()` before touching `SCShareableContent`
+    /// so macOS never triggers an unrequested Screen Recording permission dialog.
+    public func streamThumbnails(
+        for requests: [ThumbnailRequest],
+        maxWidth: Int = 360,
+        onThumbnail: @escaping @MainActor @Sendable (CGWindowID, NSImage) -> Void
+    ) async {
+        guard !requests.isEmpty, CGPreflightScreenCaptureAccess() else {
+            return
+        }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        pruneExpiredThumbnails(now: now)
+
+        let cappedRequests = Array(requests.prefix(24))
+        var missingRequests: [ThumbnailRequest] = []
+        missingRequests.reserveCapacity(cappedRequests.count)
+
+        for request in cappedRequests {
+            let key = ThumbnailCacheKey(windowID: request.windowID, frame: request.frame)
+            if thumbnailCache[key] == nil {
+                missingRequests.append(request)
+            }
+        }
+
+        guard !missingRequests.isEmpty else {
+            return
+        }
+
+        await Self.captureThumbnailsConcurrent(
+            requests: missingRequests,
+            maxWidth: maxWidth,
+            maxConcurrency: 6
+        ) { [weak self] captured in
+            await MainActor.run {
+                guard let self, !Task.isCancelled else { return }
+                let image = NSImage(
+                    cgImage: captured.cgImage,
+                    size: NSSize(width: captured.pixelWidth, height: captured.pixelHeight)
+                )
+                self.storeCachedThumbnail(image, for: captured.key)
+                onThumbnail(captured.windowID, image)
+            }
+        }
+    }
+
+    @MainActor
+    private final class ThumbnailCollector {
+        var thumbnails: [CGWindowID: NSImage]
+
+        init(_ initial: [CGWindowID: NSImage]) {
+            self.thumbnails = initial
+        }
+    }
+
     /// Captures scaled preview thumbnails for the given `windowIDs` using ScreenCaptureKit.
     ///
     /// Strictly guarded by `CGPreflightScreenCaptureAccess()` before touching `SCShareableContent`
@@ -327,62 +469,162 @@ public final class WindowEnumerator {
         for windowIDs: [CGWindowID],
         maxWidth: Int = 360
     ) async -> [CGWindowID: NSImage] {
-        guard !windowIDs.isEmpty, CGPreflightScreenCaptureAccess() else {
-            return [:]
+        let requests = windowIDs.map { ThumbnailRequest(windowID: $0, frame: nil) }
+        let collector = ThumbnailCollector(cachedThumbnails(for: requests))
+        await streamThumbnails(for: requests, maxWidth: maxWidth) { windowID, image in
+            collector.thumbnails[windowID] = image
+        }
+        return collector.thumbnails
+    }
+
+    private func pruneExpiredThumbnails(now: Double) {
+        thumbnailCache = thumbnailCache.filter { _, entry in
+            (now - entry.capturedAtUptime) <= Self.thumbnailCacheTTL
+        }
+    }
+
+    private func storeCachedThumbnail(_ image: NSImage, for key: ThumbnailCacheKey) {
+        let now = ProcessInfo.processInfo.systemUptime
+        thumbnailCache[key] = CachedThumbnail(image: image, capturedAtUptime: now)
+        if thumbnailCache.count > Self.maxCachedThumbnails {
+            let excess = thumbnailCache.count - Self.maxCachedThumbnails
+            let oldestKeys = thumbnailCache
+                .sorted { $0.value.capturedAtUptime < $1.value.capturedAtUptime }
+                .prefix(excess)
+                .map(\.key)
+            for oldKey in oldestKeys {
+                thumbnailCache.removeValue(forKey: oldKey)
+            }
+        }
+    }
+
+    private nonisolated static func captureThumbnailsConcurrent(
+        requests: [ThumbnailRequest],
+        maxWidth: Int,
+        maxConcurrency: Int,
+        onCaptured: @escaping @Sendable (CapturedThumbnailFrame) async -> Void
+    ) async {
+        guard !requests.isEmpty, CGPreflightScreenCaptureAccess() else {
+            return
         }
 
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         } catch {
-            return [:]
+            return
         }
 
-        guard !Task.isCancelled else { return [:] }
+        guard !Task.isCancelled else { return }
 
-        let requestedSet = Set(windowIDs)
-        var windowsByID: [CGWindowID: SCWindow] = [:]
+        let requestedSet = Set(requests.map(\.windowID))
+        var windowsByID: [CGWindowID: UncheckedSendableBox<SCWindow>] = [:]
         for scWindow in content.windows where requestedSet.contains(scWindow.windowID) {
-            windowsByID[scWindow.windowID] = scWindow
+            windowsByID[scWindow.windowID] = UncheckedSendableBox(value: scWindow)
         }
 
         let clampedMaxWidth = max(64, min(maxWidth, 640))
         let maxHeight = max(48, Int((Double(clampedMaxWidth) * 0.68).rounded()))
-        var thumbnails: [CGWindowID: NSImage] = [:]
 
-        for windowID in windowIDs.prefix(24) {
-            guard !Task.isCancelled else { break }
-            guard let scWindow = windowsByID[windowID] else { continue }
-
-            let sourceWidth = Double(scWindow.frame.width)
-            let sourceHeight = Double(scWindow.frame.height)
-            guard sourceWidth.isFinite, sourceHeight.isFinite, sourceWidth > 1, sourceHeight > 1 else {
-                continue
-            }
-
-            let scale = min(Double(clampedMaxWidth) / sourceWidth, Double(maxHeight) / sourceHeight, 1.0)
-            let pixelWidth = max(1, Int((sourceWidth * scale).rounded()))
-            let pixelHeight = max(1, Int((sourceHeight * scale).rounded()))
-
-            let filter = SCContentFilter(desktopIndependentWindow: scWindow)
-            let config = SCStreamConfiguration()
-            config.width = pixelWidth
-            config.height = pixelHeight
-            config.showsCursor = false
-            config.scalesToFit = true
-
-            if let cgImage = try? await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: config
-            ) {
-                thumbnails[windowID] = NSImage(
-                    cgImage: cgImage,
-                    size: NSSize(width: pixelWidth, height: pixelHeight)
-                )
-            }
+        struct CaptureJob: Sendable {
+            let windowID: CGWindowID
+            let key: ThumbnailCacheKey
+            let windowBox: UncheckedSendableBox<SCWindow>
         }
 
-        return thumbnails
+        var jobs: [CaptureJob] = []
+        jobs.reserveCapacity(requests.count)
+        for request in requests {
+            guard let windowBox = windowsByID[request.windowID] else { continue }
+            let key = ThumbnailCacheKey(windowID: request.windowID, frame: request.frame)
+            jobs.append(CaptureJob(windowID: request.windowID, key: key, windowBox: windowBox))
+        }
+
+        guard !jobs.isEmpty else { return }
+
+        await withTaskGroup(of: CapturedThumbnailFrame?.self) { group in
+            var nextIndex = 0
+            let initialBatch = min(max(1, maxConcurrency), jobs.count)
+
+            for _ in 0..<initialBatch {
+                let job = jobs[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    await captureSingleWindow(
+                        windowID: job.windowID,
+                        key: job.key,
+                        windowBox: job.windowBox,
+                        maxWidth: clampedMaxWidth,
+                        maxHeight: maxHeight
+                    )
+                }
+            }
+
+            while let result = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
+                if let captured = result {
+                    await onCaptured(captured)
+                }
+                if nextIndex < jobs.count {
+                    let job = jobs[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await captureSingleWindow(
+                            windowID: job.windowID,
+                            key: job.key,
+                            windowBox: job.windowBox,
+                            maxWidth: clampedMaxWidth,
+                            maxHeight: maxHeight
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private nonisolated static func captureSingleWindow(
+        windowID: CGWindowID,
+        key: ThumbnailCacheKey,
+        windowBox: UncheckedSendableBox<SCWindow>,
+        maxWidth: Int,
+        maxHeight: Int
+    ) async -> CapturedThumbnailFrame? {
+        guard !Task.isCancelled else { return nil }
+        let scWindow = windowBox.value
+        let sourceWidth = Double(scWindow.frame.width)
+        let sourceHeight = Double(scWindow.frame.height)
+        guard sourceWidth.isFinite, sourceHeight.isFinite, sourceWidth > 1, sourceHeight > 1 else {
+            return nil
+        }
+
+        let scale = min(Double(maxWidth) / sourceWidth, Double(maxHeight) / sourceHeight, 1.0)
+        let pixelWidth = max(1, Int((sourceWidth * scale).rounded()))
+        let pixelHeight = max(1, Int((sourceHeight * scale).rounded()))
+
+        let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+        let config = SCStreamConfiguration()
+        config.width = pixelWidth
+        config.height = pixelHeight
+        config.showsCursor = false
+        config.scalesToFit = true
+
+        guard let cgImage = try? await SCScreenshotManager.captureImage(
+            contentFilter: filter,
+            configuration: config
+        ) else {
+            return nil
+        }
+
+        return CapturedThumbnailFrame(
+            windowID: windowID,
+            key: key,
+            cgImage: cgImage,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight
+        )
     }
 
     // MARK: - Private Helpers
@@ -492,9 +734,13 @@ public final class WindowEnumerator {
 
     private func findAXWindow(for item: SwitcherWindowItem) -> AXUIElement? {
         let appElement = AXUIElementCreateApplication(item.pid)
-        AXUIElementSetMessagingTimeout(appElement, 0.25)
+        AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeout)
         let windows = copyWindowArrayAttribute(kAXWindowsAttribute as CFString, from: appElement)
         guard !windows.isEmpty else { return nil }
+
+        for window in windows {
+            AXUIElementSetMessagingTimeout(window, Self.axMessagingTimeout)
+        }
 
         if let targetWID = item.windowID {
             for window in windows {
@@ -506,13 +752,18 @@ public final class WindowEnumerator {
 
         if !item.title.isEmpty {
             for window in windows {
+                if let targetWID = item.windowID,
+                   let candidateWID = Self.windowID(for: window),
+                   candidateWID != targetWID {
+                    continue
+                }
                 if copyStringAttribute(kAXTitleAttribute as CFString, from: window) == item.title {
                     return window
                 }
             }
         }
 
-        return windows.first
+        return nil
     }
 
     private func shouldIncludeAXWindow(_ window: AXUIElement) -> Bool {
@@ -610,7 +861,9 @@ public final class WindowEnumerator {
         guard status == .success, let raw = value, CFGetTypeID(raw) == AXUIElementGetTypeID() else {
             return nil
         }
-        return (raw as! AXUIElement)
+        let resolved = raw as! AXUIElement
+        AXUIElementSetMessagingTimeout(resolved, Self.axMessagingTimeout)
+        return resolved
     }
 
     private func copyStringAttribute(_ attribute: CFString, from element: AXUIElement) -> String? {

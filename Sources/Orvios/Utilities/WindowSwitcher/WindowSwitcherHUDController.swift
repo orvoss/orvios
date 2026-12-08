@@ -40,6 +40,7 @@ public final class WindowSwitcherHUDController {
     private var panel: NSPanel?
     private var hostingView: NSHostingView<WindowSwitcherHUDView>?
     private nonisolated(unsafe) var outsideClickMonitor: Any?
+    private nonisolated(unsafe) var localClickMonitor: Any?
 
     private static let horizontalPadding: CGFloat = 18
     private static let verticalChromeHeight: CGFloat = 86 // header + footer + dividers + padding
@@ -50,6 +51,9 @@ public final class WindowSwitcherHUDController {
     deinit {
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
+        }
+        if let localClickMonitor {
+            NSEvent.removeMonitor(localClickMonitor)
         }
     }
 
@@ -115,7 +119,7 @@ public final class WindowSwitcherHUDController {
             model.iconsByPID = iconsByPID
         }
 
-        if let screen = activeScreen() ?? panel?.screen {
+        if let screen = panel?.screen ?? activeScreen() {
             let layout = computeLayout(
                 itemCount: items.count,
                 showThumbnails: model.showThumbnails,
@@ -130,6 +134,11 @@ public final class WindowSwitcherHUDController {
     public func updateThumbnails(_ thumbnails: [UInt32: NSImage]) {
         guard isVisible else { return }
         model.thumbnailsByWindowID = thumbnails
+    }
+
+    public func updateThumbnail(_ image: NSImage, for windowID: UInt32) {
+        guard isVisible else { return }
+        model.thumbnailsByWindowID[windowID] = image
     }
 
     public func hide() {
@@ -239,13 +248,25 @@ public final class WindowSwitcherHUDController {
     }
 
     private func installOutsideClickMonitor() {
-        guard outsideClickMonitor == nil else { return }
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isVisible, let panel = self.panel else { return }
-                if !panel.frame.contains(NSEvent.mouseLocation) {
-                    self.onDismissRequested?()
+        if outsideClickMonitor == nil {
+            outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isVisible, let panel = self.panel else { return }
+                    if !panel.frame.contains(NSEvent.mouseLocation) {
+                        self.onDismissRequested?()
+                    }
                 }
+            }
+        }
+        if localClickMonitor == nil {
+            localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+                MainActor.assumeIsolated {
+                    guard let self, self.isVisible, let panel = self.panel else { return }
+                    if event.window !== panel && !panel.frame.contains(NSEvent.mouseLocation) {
+                        self.onDismissRequested?()
+                    }
+                }
+                return event
             }
         }
     }
@@ -254,6 +275,10 @@ public final class WindowSwitcherHUDController {
         if let outsideClickMonitor {
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
+        }
+        if let localClickMonitor {
+            NSEvent.removeMonitor(localClickMonitor)
+            self.localClickMonitor = nil
         }
     }
 }

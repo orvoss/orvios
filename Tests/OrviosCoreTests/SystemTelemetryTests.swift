@@ -167,10 +167,7 @@ final class SystemTelemetryTests: XCTestCase {
     func testNetworkInterfaceFiltering() {
         XCTAssertTrue(TelemetryCalculator.isTrackedNetworkInterface("en0"))
         XCTAssertTrue(TelemetryCalculator.isTrackedNetworkInterface("en7"))
-        XCTAssertTrue(TelemetryCalculator.isTrackedNetworkInterface("utun3"))
         XCTAssertTrue(TelemetryCalculator.isTrackedNetworkInterface("pdp_ip0"))
-        XCTAssertTrue(TelemetryCalculator.isTrackedNetworkInterface("ppp0"))
-        XCTAssertTrue(TelemetryCalculator.isTrackedNetworkInterface("ipsec0"))
 
         XCTAssertFalse(TelemetryCalculator.isTrackedNetworkInterface(""))
         XCTAssertFalse(TelemetryCalculator.isTrackedNetworkInterface("lo0"))
@@ -180,6 +177,10 @@ final class SystemTelemetryTests: XCTestCase {
         XCTAssertFalse(TelemetryCalculator.isTrackedNetworkInterface("ap1"))
         XCTAssertFalse(TelemetryCalculator.isTrackedNetworkInterface("gif0"))
         XCTAssertFalse(TelemetryCalculator.isTrackedNetworkInterface("stf0"))
+        // VPN/tunnel interfaces traverse physical interfaces and are excluded to avoid double-counting.
+        XCTAssertFalse(TelemetryCalculator.isTrackedNetworkInterface("utun3"))
+        XCTAssertFalse(TelemetryCalculator.isTrackedNetworkInterface("ppp0"))
+        XCTAssertFalse(TelemetryCalculator.isTrackedNetworkInterface("ipsec0"))
     }
 
     func testNetworkThroughputNormalWraparoundAndResetProtection() {
