@@ -1,0 +1,577 @@
+import AppKit
+import OrviosCore
+import SwiftUI
+
+public struct TailscalePopoverView: View {
+    @Bindable var utility: TailscaleUtility
+    let openSettings: () -> Void
+
+    @State private var searchQuery: String = ""
+
+    public init(utility: TailscaleUtility, openSettings: @escaping () -> Void) {
+        self.utility = utility
+        self.openSettings = openSettings
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            headerRow
+
+            if !utility.isEnabled {
+                disabledCard
+            } else if !utility.isInstalled {
+                notInstalledCard
+            } else {
+                connectionCard
+
+                if let banner = feedbackBannerText {
+                    feedbackBanner(banner.text, isCopied: banner.isCopied)
+                }
+
+                if utility.isConnected && (!utility.snapshot.exitNodeOptions.isEmpty || utility.snapshot.activeExitNode != nil) {
+                    exitNodeSection
+                }
+
+                if utility.isConnected {
+                    peersSection
+                }
+
+                if !utility.snapshot.healthWarnings.isEmpty {
+                    healthWarningsSection
+                }
+            }
+
+            Divider()
+                .opacity(0.6)
+
+            footerRow
+        }
+        .padding(14)
+        .frame(width: 312)
+        .onAppear {
+            utility.setPopoverVisible(true)
+        }
+        .onDisappear {
+            utility.setPopoverVisible(false)
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerRow: some View {
+        HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(iconTint.opacity(0.16))
+                    .frame(width: 30, height: 30)
+                Image(systemName: utility.menuBarSymbolName)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(iconTint)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(utility.descriptor.name)
+                        .font(.system(size: 13, weight: .semibold))
+
+                    if let tailnet = utility.snapshot.tailnetName, utility.isConnected {
+                        Text(tailnet)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.07))
+                            )
+                    }
+                }
+
+                Text(utility.statusLine)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if utility.isEnabled && utility.isInstalled {
+                Button {
+                    utility.refreshStatus()
+                } label: {
+                    Group {
+                        if utility.isRefreshing || utility.isBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                    }
+                    .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.borderless)
+                .disabled(utility.isRefreshing || utility.isBusy)
+                .help("Refresh Tailscale status")
+            }
+
+            Toggle("", isOn: $utility.isEnabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+        }
+    }
+
+    // MARK: - Empty / Disabled States
+
+    private var disabledCard: some View {
+        Text("Turn on Tailscale above to monitor your Tailnet, switch exit nodes, and copy device addresses.")
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.05))
+            )
+    }
+
+    private var notInstalledCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Tailscale was not found on this Mac.")
+                .font(.system(size: 12, weight: .medium))
+            Text("Install the Tailscale Mac app or Homebrew CLI, or set a custom CLI path in Settings.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button("Download Tailscale") {
+                    utility.openDownloadPage()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("Settings…") {
+                    openSettings()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.primary.opacity(0.05))
+        )
+    }
+
+    // MARK: - Connection & Self Node
+
+    private var connectionCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if utility.snapshot.backendState == .needsLogin {
+                Button {
+                    utility.openAuthURL()
+                } label: {
+                    Label("Sign In to Tailscale…", systemImage: "person.badge.key")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+            } else if !utility.snapshot.daemonReachable && utility.snapshot.appPath != nil {
+                Button {
+                    utility.launchTailscaleApp()
+                } label: {
+                    Label("Launch Tailscale App", systemImage: "play.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .disabled(utility.isBusy)
+            } else {
+                Button {
+                    utility.toggleConnection()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: utility.isConnected ? "power" : "bolt.horizontal.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(utility.isConnected ? "Disconnect" : "Connect")
+                            .font(.system(size: 12, weight: .semibold))
+                        Spacer(minLength: 0)
+                        if let shortcut = utility.configuration.toggleShortcut {
+                            Text(shortcut.displayString)
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .opacity(0.8)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(utility.isConnected ? .green : .accentColor)
+                .controlSize(.regular)
+                .disabled(utility.isBusy)
+            }
+
+            if let selfNode = utility.snapshot.selfNode, utility.isConnected {
+                HStack(spacing: 8) {
+                    Image(systemName: "laptopcomputer")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 16)
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(selfNode.displayName)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                        if let ip = selfNode.primaryIPv4 {
+                            Text(ip)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if let ip = selfNode.primaryIPv4 {
+                        Button {
+                            utility.copyToClipboard(ip, label: ip)
+                        } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 10.5))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("Copy this Mac's Tailscale IP")
+                    }
+
+                    if !selfNode.dnsName.isEmpty {
+                        Button {
+                            utility.copyToClipboard(selfNode.dnsName, label: selfNode.shortDNSName)
+                        } label: {
+                            Text("DNS")
+                                .font(.system(size: 9.5, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("Copy MagicDNS name (\(selfNode.dnsName))")
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(0.05))
+                )
+            }
+        }
+    }
+
+    // MARK: - Exit Node
+
+    private var exitNodeSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Exit Node")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                if utility.snapshot.activeExitNode != nil {
+                    Button("Disable") {
+                        utility.selectExitNode(nil)
+                    }
+                    .buttonStyle(.link)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .disabled(utility.isBusy)
+                }
+            }
+
+            Menu {
+                Button {
+                    utility.selectExitNode(nil)
+                } label: {
+                    if utility.snapshot.activeExitNode == nil {
+                        Label("None", systemImage: "checkmark")
+                    } else {
+                        Text("None")
+                    }
+                }
+
+                Divider()
+
+                ForEach(utility.snapshot.exitNodeOptions) { node in
+                    Button {
+                        utility.selectExitNode(node)
+                    } label: {
+                        let statusSuffix = node.isOnline ? "" : " (Offline)"
+                        let labelText = "\(node.displayName)\(statusSuffix)"
+                        if node.isActiveExitNode {
+                            Label(labelText, systemImage: "checkmark")
+                        } else {
+                            Text(labelText)
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(exitNodeDotColor)
+                        .frame(width: 7, height: 7)
+                    Text(utility.snapshot.activeExitNode?.displayName ?? "None")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                    Spacer()
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(0.06))
+                )
+            }
+            .menuStyle(.borderlessButton)
+            .disabled(utility.isBusy)
+        }
+    }
+
+    // MARK: - Peers List
+
+    private var peersSection: some View {
+        let filtered = filteredPeers
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Devices (\(utility.snapshot.onlinePeerCount) online)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+
+                Button {
+                    utility.configuration.showOfflinePeers.toggle()
+                } label: {
+                    Text(utility.configuration.showOfflinePeers ? "Hide Offline" : "Show Offline")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .buttonStyle(.link)
+            }
+
+            if utility.snapshot.peers.count > 5 {
+                TextField("Filter devices…", text: $searchQuery)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            }
+
+            if filtered.isEmpty {
+                Text(searchQuery.isEmpty ? "No online devices found." : "No devices match \"\(searchQuery)\".")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+                ScrollView {
+                    VStack(spacing: 4) {
+                        ForEach(filtered) { peer in
+                            peerRow(peer)
+                        }
+                    }
+                }
+                .frame(maxHeight: 196)
+            }
+        }
+    }
+
+    private func peerRow(_ peer: TailscalePeer) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(peer.isOnline ? Color.green : Color.secondary.opacity(0.4))
+                .frame(width: 6.5, height: 6.5)
+
+            Image(systemName: peer.osSymbolName)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .frame(width: 14)
+
+            Button {
+                if let ip = peer.primaryIPv4 {
+                    utility.copyToClipboard(ip, label: "\(peer.displayName) (\(ip))")
+                } else if !peer.dnsName.isEmpty {
+                    utility.copyToClipboard(peer.dnsName, label: peer.displayName)
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 4) {
+                        Text(peer.displayName)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(peer.isOnline ? .primary : .secondary)
+                            .lineLimit(1)
+
+                        if peer.isActiveExitNode {
+                            Text("EXIT")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.accentColor))
+                        }
+                    }
+
+                    if let ip = peer.primaryIPv4 {
+                        Text(ip)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Click to copy \(peer.primaryIPv4 ?? peer.dnsName)")
+
+            if !peer.dnsName.isEmpty {
+                Button {
+                    utility.copyToClipboard(peer.dnsName, label: peer.shortDNSName)
+                } label: {
+                    Image(systemName: "link")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Copy MagicDNS name")
+            }
+
+            if peer.isOnline {
+                Button {
+                    utility.sendFilesViaTaildrop(to: peer)
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .disabled(utility.isBusy)
+                .help("Send file to \(peer.displayName) via Taildrop")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.primary.opacity(0.045))
+        )
+    }
+
+    // MARK: - Banners & Footer
+
+    private var feedbackBannerText: (text: String, isCopied: Bool)? {
+        if let copied = utility.copiedFeedback {
+            return (copied, true)
+        }
+        if let message = utility.lastActionMessage {
+            return (message, false)
+        }
+        return nil
+    }
+
+    private func feedbackBanner(_ text: String, isCopied: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: isCopied ? "checkmark.circle.fill" : "info.circle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(isCopied ? .green : .secondary)
+            Text(text)
+                .font(.system(size: 11))
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill((isCopied ? Color.green : Color.primary).opacity(0.09))
+        )
+    }
+
+    private var healthWarningsSection: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(Array(utility.snapshot.healthWarnings.prefix(2)), id: \.self) { warning in
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.orange)
+                        .padding(.top, 1)
+                    Text(warning)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.orange.opacity(0.10))
+        )
+    }
+
+    private var footerRow: some View {
+        HStack {
+            Button("Admin Console") {
+                utility.openAdminConsole()
+            }
+            .buttonStyle(.link)
+            .font(.system(size: 11.5, weight: .medium))
+
+            Spacer()
+
+            Button("More Settings…") {
+                openSettings()
+            }
+            .buttonStyle(.link)
+            .font(.system(size: 11.5, weight: .medium))
+        }
+    }
+
+    // MARK: - Helpers
+
+    private var filteredPeers: [TailscalePeer] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return utility.snapshot.peers.filter { peer in
+            if !utility.configuration.showOfflinePeers && !peer.isOnline && !peer.isActiveExitNode {
+                return false
+            }
+            guard !query.isEmpty else { return true }
+            return peer.displayName.lowercased().contains(query)
+                || peer.hostName.lowercased().contains(query)
+                || peer.dnsName.lowercased().contains(query)
+                || (peer.primaryIPv4?.lowercased().contains(query) ?? false)
+        }
+    }
+
+    private var exitNodeDotColor: Color {
+        guard utility.snapshot.activeExitNode != nil else { return .secondary.opacity(0.45) }
+        return utility.snapshot.exitNodeOnline ? .green : .orange
+    }
+
+    private var iconTint: Color {
+        switch utility.healthState {
+        case .active:
+            return utility.isConnected ? .green : .blue
+        case .needsPermission, .error:
+            return .orange
+        case .disabled:
+            return .secondary
+        }
+    }
+}

@@ -1,0 +1,334 @@
+import AppKit
+import Foundation
+import OrviosCore
+
+struct TailscaleCommandResult: Sendable {
+    let exitCode: Int32
+    let stdout: Data
+    let stderr: String
+    let timedOut: Bool
+
+    var stdoutText: String {
+        String(data: stdout, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    var errorSummary: String {
+        if timedOut {
+            return "Tailscale command timed out"
+        }
+        let cleanedErr = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanedErr.isEmpty {
+            return cleanedErr.components(separatedBy: .newlines).first ?? cleanedErr
+        }
+        let cleanedOut = stdoutText
+        if !cleanedOut.isEmpty {
+            return cleanedOut.components(separatedBy: .newlines).first ?? cleanedOut
+        }
+        return "Tailscale exited with status \(exitCode)"
+    }
+}
+
+/// Discovers the local Tailscale CLI / app bundle and executes `tailscale` commands asynchronously
+/// off the main actor without pipe deadlocks.
+final class TailscaleBridge: Sendable {
+    static let adminConsoleURL = URL(string: "https://login.tailscale.com/admin/machines")!
+    static let downloadURL = URL(string: "https://tailscale.com/download/mac")!
+
+    private static let appBundleIdentifiers = [
+        "io.tailscale.ipn.macsys",
+        "io.tailscale.ipn.macos"
+    ]
+
+    private static let defaultCLICandidates: [String] = [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "\(NSHomeDirectory())/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale"
+    ]
+
+    // MARK: - Discovery
+
+    func resolveCLIPath(customPath: String?) -> String? {
+        let fileManager = FileManager()
+        if let custom = TailscaleConfiguration.normalizedPath(customPath),
+           fileManager.isExecutableFile(atPath: custom)
+        {
+            return custom
+        }
+        for candidate in Self.defaultCLICandidates {
+            if fileManager.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        if let appPath = resolveAppPath() {
+            let embeddedCLI = URL(fileURLWithPath: appPath)
+                .appendingPathComponent("Contents/MacOS/Tailscale")
+                .path
+            if fileManager.isExecutableFile(atPath: embeddedCLI) {
+                return embeddedCLI
+            }
+        }
+        return nil
+    }
+
+    func resolveAppPath() -> String? {
+        let fileManager = FileManager()
+        for bundleID in Self.appBundleIdentifiers {
+            if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID),
+               fileManager.fileExists(atPath: url.path)
+            {
+                return url.path
+            }
+        }
+        let fallbackPaths = [
+            "/Applications/Tailscale.app",
+            "\(NSHomeDirectory())/Applications/Tailscale.app"
+        ]
+        for path in fallbackPaths where fileManager.fileExists(atPath: path) {
+            return path
+        }
+        return nil
+    }
+
+    // MARK: - Status & Commands
+
+    func fetchStatus(customCLIPath: String?) async -> TailscaleStatusSnapshot {
+        let cliPath = resolveCLIPath(customPath: customCLIPath)
+        let appPath = resolveAppPath()
+
+        guard let cliPath else {
+            return TailscaleStatusSnapshot(
+                cliPath: nil,
+                appPath: appPath,
+                backendState: .unknown,
+                daemonReachable: false,
+                lastError: appPath == nil ? "Tailscale is not installed" : "Tailscale CLI not found",
+                refreshedAt: Date()
+            )
+        }
+
+        let result = await runCLI(
+            executablePath: cliPath,
+            arguments: ["status", "--json"],
+            timeoutSeconds: 8
+        )
+
+        if result.timedOut {
+            return TailscaleStatusSnapshot(
+                cliPath: cliPath,
+                appPath: appPath,
+                backendState: .unknown,
+                daemonReachable: false,
+                lastError: "Timed out waiting for Tailscale",
+                refreshedAt: Date()
+            )
+        }
+
+        // `tailscale status --json` can return valid JSON even with non-zero exit code
+        // (for example when `BackendState` is `Stopped` or `NeedsLogin`).
+        if !result.stdout.isEmpty,
+           let parsed = try? TailscaleStatusParser.parseStatusJSON(
+               result.stdout,
+               cliPath: cliPath,
+               appPath: appPath,
+               now: Date()
+           )
+        {
+            return parsed
+        }
+
+        let errorText = result.errorSummary
+        let lowerError = errorText.lowercased()
+        let isDaemonStopped = lowerError.contains("failed to connect")
+            || lowerError.contains("not running")
+            || lowerError.contains("tailscaled")
+            || lowerError.contains("no such file or directory")
+
+        return TailscaleStatusSnapshot(
+            cliPath: cliPath,
+            appPath: appPath,
+            backendState: isDaemonStopped ? .noState : .unknown,
+            daemonReachable: false,
+            lastError: isDaemonStopped ? "Tailscale is not running" : errorText,
+            refreshedAt: Date()
+        )
+    }
+
+    func connect(customCLIPath: String?) async -> Result<Void, Error> {
+        guard let cliPath = resolveCLIPath(customPath: customCLIPath) else {
+            return .failure(TailscaleBridgeError.cliNotFound)
+        }
+        let result = await runCLI(
+            executablePath: cliPath,
+            arguments: ["up", "--timeout=10s"],
+            timeoutSeconds: 15
+        )
+        if result.exitCode == 0 && !result.timedOut {
+            return .success(())
+        }
+        return .failure(TailscaleBridgeError.commandFailed(result.errorSummary))
+    }
+
+    func disconnect(customCLIPath: String?) async -> Result<Void, Error> {
+        guard let cliPath = resolveCLIPath(customPath: customCLIPath) else {
+            return .failure(TailscaleBridgeError.cliNotFound)
+        }
+        let result = await runCLI(
+            executablePath: cliPath,
+            arguments: ["down"],
+            timeoutSeconds: 10
+        )
+        if result.exitCode == 0 && !result.timedOut {
+            return .success(())
+        }
+        return .failure(TailscaleBridgeError.commandFailed(result.errorSummary))
+    }
+
+    func setExitNode(
+        target: String?,
+        allowLANAccess: Bool,
+        customCLIPath: String?
+    ) async -> Result<Void, Error> {
+        guard let cliPath = resolveCLIPath(customPath: customCLIPath) else {
+            return .failure(TailscaleBridgeError.cliNotFound)
+        }
+        let arguments = TailscaleStatusParser.exitNodeArguments(
+            target: target,
+            allowLANAccess: allowLANAccess
+        )
+        let result = await runCLI(
+            executablePath: cliPath,
+            arguments: arguments,
+            timeoutSeconds: 12
+        )
+        if result.exitCode == 0 && !result.timedOut {
+            return .success(())
+        }
+        return .failure(TailscaleBridgeError.commandFailed(result.errorSummary))
+    }
+
+    func sendFilesViaTaildrop(
+        fileURLs: [URL],
+        toPeer target: String,
+        customCLIPath: String?
+    ) async -> Result<Void, Error> {
+        guard let cliPath = resolveCLIPath(customPath: customCLIPath) else {
+            return .failure(TailscaleBridgeError.cliNotFound)
+        }
+        guard let arguments = TailscaleStatusParser.taildropArguments(
+            filePaths: fileURLs.map(\.path),
+            peerTarget: target
+        ) else {
+            return .failure(TailscaleBridgeError.commandFailed("No files selected for Taildrop"))
+        }
+        let result = await runCLI(
+            executablePath: cliPath,
+            arguments: arguments,
+            timeoutSeconds: 120
+        )
+        if result.exitCode == 0 && !result.timedOut {
+            return .success(())
+        }
+        return .failure(TailscaleBridgeError.commandFailed(result.errorSummary))
+    }
+
+    @MainActor
+    @discardableResult
+    func launchTailscaleApp() -> Bool {
+        guard let appPath = resolveAppPath() else { return false }
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        NSWorkspace.shared.openApplication(
+            at: URL(fileURLWithPath: appPath),
+            configuration: config,
+            completionHandler: nil
+        )
+        return true
+    }
+
+    // MARK: - Deadlock-Free Subprocess Runner
+
+    private func runCLI(
+        executablePath: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval
+    ) async -> TailscaleCommandResult {
+        await Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executablePath)
+            process.arguments = arguments
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+            process.standardInput = FileHandle.nullDevice
+
+            do {
+                try process.run()
+            } catch {
+                return TailscaleCommandResult(
+                    exitCode: -1,
+                    stdout: Data(),
+                    stderr: error.localizedDescription,
+                    timedOut: false
+                )
+            }
+
+            final class PipeCollector: @unchecked Sendable {
+                var stdoutData = Data()
+                var stderrData = Data()
+            }
+            let collector = PipeCollector()
+            let readGroup = DispatchGroup()
+
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                collector.stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+
+            readGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                collector.stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                readGroup.leave()
+            }
+
+            let exitSemaphore = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in
+                exitSemaphore.signal()
+            }
+
+            let waitResult = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
+            let timedOut = (waitResult == .timedOut)
+            if timedOut && process.isRunning {
+                process.terminate()
+                _ = exitSemaphore.wait(timeout: .now() + 1.0)
+            }
+
+            _ = readGroup.wait(timeout: .now() + 2.0)
+            let stderrText = String(data: collector.stderrData, encoding: .utf8) ?? ""
+
+            return TailscaleCommandResult(
+                exitCode: timedOut ? -1 : process.terminationStatus,
+                stdout: collector.stdoutData,
+                stderr: stderrText,
+                timedOut: timedOut
+            )
+        }.value
+    }
+}
+
+enum TailscaleBridgeError: LocalizedError {
+    case cliNotFound
+    case commandFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .cliNotFound:
+            return "Tailscale CLI not found"
+        case .commandFailed(let message):
+            return message
+        }
+    }
+}

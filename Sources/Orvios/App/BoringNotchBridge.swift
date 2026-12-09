@@ -288,6 +288,13 @@ public final class BoringNotchBridge {
             if deskflow.isEnabled {
                 directActionLabel = deskflow.isSharingActive ? "Stop" : "Start"
             }
+        } else if let tailscale = utility as? TailscaleUtility {
+            statusText = tailscale.statusLine
+            badgeText = tailscale.menuBarTitle
+            isBusy = tailscale.isBusy
+            if tailscale.isEnabled && tailscale.isInstalled {
+                directActionLabel = tailscale.isConnected ? "Disconnect" : "Connect"
+            }
         } else if utility.prefersDirectTileAction && utility.isEnabled {
             directActionLabel = "Open"
         }

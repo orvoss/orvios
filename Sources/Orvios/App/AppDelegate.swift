@@ -335,6 +335,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+
+        if let tailscale = registry.utilities.first(where: { $0 is TailscaleUtility }) as? TailscaleUtility {
+            tailscale.onConnectionToggled = { [weak bridge, weak tailscale] isConnected, detail in
+                guard let bridge, let tailscale else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: tailscale.id,
+                        title: isConnected ? "Tailscale Connected" : "Tailscale Disconnected",
+                        subtitle: detail,
+                        symbolName: tailscale.menuBarSymbolName,
+                        accent: isConnected ? .green : .gray,
+                        duration: 1.8
+                    )
+                )
+            }
+        }
     }
 
     private func syncMenuBarPinningStates() {
@@ -343,6 +359,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let fotMob = registry.utilities.first(where: { $0 is FotMobUtility }) as? FotMobUtility {
             fotMob.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(fotMob.id))
+        }
+        if let tailscale = registry.utilities.first(where: { $0 is TailscaleUtility }) as? TailscaleUtility {
+            tailscale.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(tailscale.id))
         }
     }
 
@@ -414,6 +433,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.settingsWindowController?.show(utilityID: menuBarHider?.id ?? "menu-bar-hider")
         }
         registry.register(deskflow)
+
+        let tailscale = TailscaleUtility()
+        tailscale.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(tailscale.id))
+        registry.register(tailscale)
     }
 
     /// Prevents duplicate menu bar icons and competing `CGEventTap`s when a second copy is launched.
