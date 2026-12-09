@@ -17,7 +17,7 @@ enum ShelfDropPayload {
 /// Marker protocol implemented by drag sources inside the File Shelf so the drop container
 /// ignores drags that originated from the shelf itself.
 @MainActor
-private protocol ShelfDragOrigin: AnyObject {}
+protocol ShelfDragOrigin: AnyObject {}
 
 // MARK: - Supporting AppKit Views
 
@@ -217,18 +217,7 @@ private final class ShelfDropBackdropView: NSVisualEffectView {
     }
 
     private func configureDropTypes() {
-        var types: [NSPasteboard.PasteboardType] = [
-            .fileURL,
-            .png,
-            .tiff,
-            .URL,
-            .string
-        ]
-        let promiseTypes = NSFilePromiseReceiver.readableDraggedTypes.map {
-            NSPasteboard.PasteboardType($0)
-        }
-        types.append(contentsOf: promiseTypes)
-        registerForDraggedTypes(types)
+        registerForDraggedTypes(ShelfPasteboardPayloadExtractor.draggedTypes)
     }
 
     override func updateTrackingAreas() {
@@ -310,82 +299,14 @@ private final class ShelfDropBackdropView: NSVisualEffectView {
             return false
         }
 
-        let pasteboard = sender.draggingPasteboard
-
-        // 1. Prefer direct local file URLs (stored as lightweight references without duplication).
-        if let fileURLs = pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL], !fileURLs.isEmpty {
-            return onDropPayload?(.fileURLs(fileURLs)) ?? false
+        guard let payload = ShelfPasteboardPayloadExtractor.extractPayload(from: sender.draggingPasteboard) else {
+            return false
         }
-
-        // 2. Promised files (Photos, Mail attachments, browser image drags, etc.).
-        if let promises = pasteboard.readObjects(
-            forClasses: [NSFilePromiseReceiver.self],
-            options: nil
-        ) as? [NSFilePromiseReceiver], !promises.isEmpty {
-            return onDropPayload?(.filePromises(promises)) ?? false
-        }
-
-        // 3. Raw image data (PNG or TIFF), preferred over web URL when browsers supply both.
-        if let pngData = pasteboard.data(forType: .png), !pngData.isEmpty {
-            return onDropPayload?(.imageData(pngData, fileExtension: "png", suggestedName: nil)) ?? false
-        }
-        if let tiffData = pasteboard.data(forType: .tiff), !tiffData.isEmpty {
-            if let bitmap = NSBitmapImageRep(data: tiffData),
-               let pngData = bitmap.representation(using: .png, properties: [:])
-            {
-                return onDropPayload?(.imageData(pngData, fileExtension: "png", suggestedName: nil)) ?? false
-            }
-            return onDropPayload?(.imageData(tiffData, fileExtension: "tiff", suggestedName: nil)) ?? false
-        }
-
-        // 4. Web URLs (http / https).
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-           let webURL = urls.first(where: {
-               let scheme = $0.scheme?.lowercased()
-               return scheme == "http" || scheme == "https"
-           })
-        {
-            let title = pasteboard.string(forType: NSPasteboard.PasteboardType("public.url-name"))
-            return onDropPayload?(.webURL(webURL, title: title)) ?? false
-        }
-
-        // 5. Plain text snippets.
-        if let text = pasteboard.string(forType: .string),
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            return onDropPayload?(.textSnippet(text)) ?? false
-        }
-
-        return false
+        return onDropPayload?(payload) ?? false
     }
 
     private func canAcceptPasteboard(_ pasteboard: NSPasteboard) -> Bool {
-        if pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
-            return true
-        }
-        if pasteboard.canReadObject(forClasses: [NSFilePromiseReceiver.self], options: nil) {
-            return true
-        }
-        if pasteboard.availableType(from: [.png, .tiff]) != nil {
-            return true
-        }
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL],
-           urls.contains(where: {
-               let scheme = $0.scheme?.lowercased()
-               return scheme == "http" || scheme == "https"
-           })
-        {
-            return true
-        }
-        if let text = pasteboard.string(forType: .string),
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            return true
-        }
-        return false
+        ShelfPasteboardPayloadExtractor.canAccept(pasteboard)
     }
 }
 
@@ -1588,9 +1509,16 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
     var onUngroupAll: (() -> Void)?
     var onClearAll: (() -> Void)?
     var onVisibilityChanged: ((Bool) -> Void)?
+    var onQuickActionClicked: ((ShelfQuickAction, NSView) -> Bool)?
+    var onQuickActionDropPayload: ((ShelfDropPayload, ShelfQuickAction, NSView, Bool) -> Bool)?
+    var onQuickSendAddApps: (() -> Void)?
+    var onQuickSendRemoveAction: ((String) -> Void)?
+    var onQuickSendResetActions: (() -> Void)?
+    var onQuickSendHideDock: (() -> Void)?
 
     private var configuration: FileShelfConfiguration
     private let stagingManager: FileShelfStagingManager
+    private let quickActionsDock: FileShelfQuickActionsDockController
 
     private var panel: FileShelfPanel?
     private var backdropView: ShelfDropBackdropView?
@@ -1620,10 +1548,41 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
     private var quickLookURLs: [URL] = []
     private var ownsQuickLookPanel: Bool = false
 
-    init(configuration: FileShelfConfiguration, stagingManager: FileShelfStagingManager) {
+    init(
+        configuration: FileShelfConfiguration,
+        stagingManager: FileShelfStagingManager,
+        quickActionExecutor: FileShelfQuickActionExecutor
+    ) {
         self.configuration = configuration
         self.stagingManager = stagingManager
+        self.quickActionsDock = FileShelfQuickActionsDockController(
+            actions: configuration.quickSendActions,
+            isDockEnabled: configuration.showQuickSendDock,
+            executor: quickActionExecutor
+        )
         super.init()
+        wireQuickActionsDock()
+    }
+
+    private func wireQuickActionsDock() {
+        quickActionsDock.onClickAction = { [weak self] action, anchor in
+            self?.onQuickActionClicked?(action, anchor) ?? false
+        }
+        quickActionsDock.onDropPayloadToAction = { [weak self] payload, action, anchor, isFromShelf in
+            self?.onQuickActionDropPayload?(payload, action, anchor, isFromShelf) ?? false
+        }
+        quickActionsDock.onAddAppsRequested = { [weak self] in
+            self?.onQuickSendAddApps?()
+        }
+        quickActionsDock.onRemoveActionRequested = { [weak self] actionID in
+            self?.onQuickSendRemoveAction?(actionID)
+        }
+        quickActionsDock.onResetActionsRequested = { [weak self] in
+            self?.onQuickSendResetActions?()
+        }
+        quickActionsDock.onHideDockRequested = { [weak self] in
+            self?.onQuickSendHideDock?()
+        }
     }
 
     var isVisible: Bool {
@@ -1631,7 +1590,7 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
     }
 
     var isDropTargeted: Bool {
-        backdropView?.isTargetedForDrop == true
+        backdropView?.isTargetedForDrop == true || quickActionsDock.isDragActive
     }
 
     func apply(configuration newConfiguration: FileShelfConfiguration) {
@@ -1644,12 +1603,19 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
             isExpandedList = false
         }
 
+        quickActionsDock.update(
+            actions: configuration.quickSendActions,
+            isDockEnabled: configuration.showQuickSendDock,
+            hasStagedItems: !currentItems.isEmpty
+        )
+
         if layoutChanged, let panel, panel.isVisible {
             activeEffectiveEdge = configuration.preferredEdge
             rebuildLayoutOrientationIfNeeded(effectiveEdge: configuration.preferredEdge)
             let anchor = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
             applyPlacement(to: panel, anchorCursor: anchor, effectiveEdge: configuration.preferredEdge)
             renderCurrentState(effectiveEdge: configuration.preferredEdge)
+            quickActionsDock.reposition(relativeTo: panel, animated: false)
         }
     }
 
@@ -1671,6 +1637,11 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
             effectiveEdge: effectiveEdge
         )
         renderCurrentState(effectiveEdge: effectiveEdge)
+        quickActionsDock.update(
+            actions: configuration.quickSendActions,
+            isDockEnabled: configuration.showQuickSendDock,
+            hasStagedItems: !currentItems.isEmpty
+        )
 
         if !wasVisible {
             panel.alphaValue = 0.0
@@ -1678,10 +1649,12 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
             // without stealing focus from Finder or interrupting an active drag session.
             panel.orderFrontRegardless()
             animateEntrance(panel: panel)
+            quickActionsDock.attach(to: panel, animated: true)
             onVisibilityChanged?(true)
         } else {
             panel.alphaValue = 1.0
             panel.orderFrontRegardless()
+            quickActionsDock.attach(to: panel, animated: false)
         }
     }
 
@@ -1691,6 +1664,7 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
         visibilityGeneration &+= 1
         let expectedGeneration = visibilityGeneration
 
+        quickActionsDock.fadeOut(duration: 0.12)
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.12
             context.timingFunction = CAMediaTimingFunction(name: .easeIn)
@@ -1698,6 +1672,7 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
         }, completionHandler: { [weak self, weak panel] in
             Task { @MainActor in
                 guard let self, let panel, self.visibilityGeneration == expectedGeneration else { return }
+                self.quickActionsDock.detachAndOrderOut()
                 panel.orderOut(nil)
                 panel.alphaValue = 1.0
                 self.isPanelHovered = false
@@ -1711,6 +1686,12 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
     func update(entries: [ShelfDisplayEntry], allItems: [ShelfItem]) {
         currentEntries = entries
         currentItems = allItems
+
+        quickActionsDock.update(
+            actions: configuration.quickSendActions,
+            isDockEnabled: configuration.showQuickSendDock,
+            hasStagedItems: !allItems.isEmpty
+        )
 
         if allItems.count < 2 && isExpandedList {
             isExpandedList = false
@@ -1778,6 +1759,7 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
         activeEffectiveEdge = nil
         cancelThumbnailTasks()
         dismissQuickLookIfOwned()
+        quickActionsDock.tearDown()
         panel?.orderOut(nil)
         panel?.delegate = nil
         panel?.onRequestClose = nil
@@ -1913,6 +1895,19 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
             visibleBounds: visibleBounds
         )
         panel.setFrame(Self.nsRect(nextRect), display: true, animate: animated)
+        quickActionsDock.reposition(relativeTo: panel, animated: animated)
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowDidMove(_ notification: Notification) {
+        guard let panel, notification.object as AnyObject? === panel, panel.isVisible else { return }
+        quickActionsDock.reposition(relativeTo: panel, animated: false)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        guard let panel, notification.object as AnyObject? === panel, panel.isVisible else { return }
+        quickActionsDock.reposition(relativeTo: panel, animated: false)
     }
 
     // MARK: - Panel Construction
@@ -1930,7 +1925,12 @@ final class FileShelfWindowController: NSObject, NSWindowDelegate, QLPreviewPane
         newPanel.contentMinSize = NSSize(width: 164, height: 150)
         newPanel.contentMaxSize = NSSize(width: 820, height: 740)
         newPanel.onRequestClose = { [weak self] in
-            self?.hide()
+            guard let self else { return }
+            if self.quickActionsDock.isExpanded {
+                self.quickActionsDock.collapse(animated: true)
+            } else {
+                self.hide()
+            }
         }
         newPanel.onRequestQuickLook = { [weak self] in
             guard let self, !self.currentItems.isEmpty else { return }

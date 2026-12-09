@@ -218,6 +218,14 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
     /// Clicking the File Shelf tile or pinned menu bar icon toggles the shelf directly.
     public var openShelfOnTileClick: Bool
 
+    /// Show the Quick Send lightning button below the floating File Shelf card.
+    public var showQuickSendDock: Bool
+
+    /// Ordered Quick Send targets shown when expanding the Quick Send dock.
+    public var quickSendActions: [ShelfQuickAction] {
+        didSet { quickSendActions = ShelfQuickAction.sanitized(quickSendActions) }
+    }
+
     public init(
         isEnabled: Bool = true,
         toggleShortcut: GlobalHotkey? = FileShelfConfiguration.defaultToggleShortcut,
@@ -234,7 +242,9 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
         autoExpireMinutes: Int = 0,
         persistAcrossRestarts: Bool = true,
         groupMultiFileDrops: Bool = true,
-        openShelfOnTileClick: Bool = false
+        openShelfOnTileClick: Bool = false,
+        showQuickSendDock: Bool = true,
+        quickSendActions: [ShelfQuickAction] = ShelfQuickAction.defaultActions
     ) {
         self.isEnabled = isEnabled
         self.toggleShortcut = toggleShortcut
@@ -252,6 +262,8 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
         self.persistAcrossRestarts = persistAcrossRestarts
         self.groupMultiFileDrops = groupMultiFileDrops
         self.openShelfOnTileClick = openShelfOnTileClick
+        self.showQuickSendDock = showQuickSendDock
+        self.quickSendActions = ShelfQuickAction.sanitized(quickSendActions)
     }
 
     // MARK: - Codable
@@ -274,6 +286,8 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
         case persistAcrossRestarts
         case groupMultiFileDrops
         case openShelfOnTileClick
+        case showQuickSendDock
+        case quickSendActions
     }
 
     public init(from decoder: Decoder) throws {
@@ -319,6 +333,16 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
         self.persistAcrossRestarts = try container.decodeIfPresent(Bool.self, forKey: .persistAcrossRestarts) ?? true
         self.groupMultiFileDrops = try container.decodeIfPresent(Bool.self, forKey: .groupMultiFileDrops) ?? true
         self.openShelfOnTileClick = try container.decodeIfPresent(Bool.self, forKey: .openShelfOnTileClick) ?? false
+        self.showQuickSendDock = try container.decodeIfPresent(Bool.self, forKey: .showQuickSendDock) ?? true
+        if container.contains(.quickSendActions) {
+            if let decodedActions = try? container.decode(LossyShelfQuickActionArray.self, forKey: .quickSendActions) {
+                self.quickSendActions = ShelfQuickAction.sanitized(decodedActions.elements)
+            } else {
+                self.quickSendActions = ShelfQuickAction.defaultActions
+            }
+        } else {
+            self.quickSendActions = ShelfQuickAction.defaultActions
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -340,6 +364,8 @@ public struct FileShelfConfiguration: Codable, Equatable, Sendable {
         try container.encode(persistAcrossRestarts, forKey: .persistAcrossRestarts)
         try container.encode(groupMultiFileDrops, forKey: .groupMultiFileDrops)
         try container.encode(openShelfOnTileClick, forKey: .openShelfOnTileClick)
+        try container.encode(showQuickSendDock, forKey: .showQuickSendDock)
+        try container.encode(quickSendActions, forKey: .quickSendActions)
     }
 
     // MARK: - Helpers

@@ -231,6 +231,68 @@ final class FileShelfStagingManager {
         }
     }
 
+    /// Materializes a batch of promised files for a Quick Send drop and invokes `onBatchComplete`
+    /// on the MainActor with all successfully materialized file URLs inside the managed staging folder.
+    func receivePromisedFilesBatch(
+        from receivers: [NSFilePromiseReceiver],
+        onBatchComplete: @escaping @MainActor ([URL]) -> Void
+    ) {
+        guard !receivers.isEmpty, ensureStagingDirectoryExists() else {
+            onBatchComplete([])
+            return
+        }
+
+        let batchDirectory = stagingDirectoryURL.appendingPathComponent(
+            "promise-\(UUID().uuidString.prefix(8))",
+            isDirectory: true
+        )
+        do {
+            try fileManager.createDirectory(at: batchDirectory, withIntermediateDirectories: true)
+        } catch {
+            onBatchComplete([])
+            return
+        }
+
+        let expectedCount = receivers.reduce(0) { $0 + max(1, $1.fileNames.count) }
+        final class BatchCollector: @unchecked Sendable {
+            let lock = NSLock()
+            var remaining: Int
+            var urls: [URL] = []
+            var didComplete = false
+
+            init(remaining: Int) {
+                self.remaining = remaining
+            }
+        }
+        let collector = BatchCollector(remaining: expectedCount)
+
+        for receiver in receivers {
+            receiver.receivePromisedFiles(
+                atDestination: batchDirectory,
+                options: [:],
+                operationQueue: promiseOperationQueue
+            ) { fileURL, error in
+                var completedURLs: [URL]?
+                collector.lock.lock()
+                if error == nil {
+                    collector.urls.append(fileURL.standardizedFileURL)
+                }
+                collector.remaining -= 1
+                if collector.remaining <= 0 && !collector.didComplete {
+                    collector.didComplete = true
+                    completedURLs = collector.urls
+                }
+                collector.lock.unlock()
+
+                if let completedURLs {
+                    Task { @MainActor in
+                        onBatchComplete(completedURLs)
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - Strict Managed-Temp-Only Cleanup
 
     /// Deletes ONLY files physically located inside `stagingDirectoryURL`.

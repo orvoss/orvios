@@ -726,4 +726,114 @@ final class FileShelfTests: XCTestCase {
         XCTAssertTrue(ShelfPlacementCalculator.isPointNearEdge(ShelfPoint(x: 1438, y: 400), edge: .nearCursor, in: screen, threshold: 12))
         XCTAssertFalse(ShelfPlacementCalculator.isPointNearEdge(ShelfPoint(x: -5, y: 400), edge: .left, in: screen, threshold: 12))
     }
+
+    // MARK: - Quick Send Actions & Dock Placement
+
+    func testQuickSendActionDefaultsSanitizationAndCodableRoundTrip() throws {
+        let config = FileShelfConfiguration()
+        XCTAssertTrue(config.showQuickSendDock)
+        XCTAssertEqual(config.quickSendActions, ShelfQuickAction.defaultActions)
+        XCTAssertEqual(config.quickSendActions.count, 4)
+
+        let slack = ShelfQuickAction.application(
+            bundleIdentifier: "com.tinyspeck.slackmacgap",
+            appPath: "/Applications/Slack.app",
+            displayName: "Slack"
+        )
+        let duplicateSlack = ShelfQuickAction.application(
+            bundleIdentifier: "COM.TINYSPECK.SLACKMACGAP",
+            appPath: "/Applications/Slack.app",
+            displayName: "Slack Duplicate"
+        )
+        let invalidApp = ShelfQuickAction.application(bundleIdentifier: " ", appPath: nil, displayName: "Broken")
+
+        let sanitized = ShelfQuickAction.sanitized([
+            .airDrop,
+            .airDrop,
+            slack,
+            duplicateSlack,
+            invalidApp,
+            .messages,
+            .mail,
+            .shareSheet,
+            .copyToClipboard,
+            ShelfQuickAction.application(bundleIdentifier: "com.app.1", displayName: "App 1"),
+            ShelfQuickAction.application(bundleIdentifier: "com.app.2", displayName: "App 2"),
+            ShelfQuickAction.application(bundleIdentifier: "com.app.3", displayName: "App 3"),
+            ShelfQuickAction.application(bundleIdentifier: "com.app.4", displayName: "App 4")
+        ])
+
+        XCTAssertEqual(sanitized.count, ShelfQuickAction.maxActions)
+        XCTAssertEqual(sanitized.filter { $0.id == slack.id }.count, 1)
+        XCTAssertFalse(sanitized.contains(where: { $0.displayName == "Broken" }))
+
+        var customConfig = FileShelfConfiguration(
+            showQuickSendDock: false,
+            quickSendActions: [.airDrop, slack, .mail]
+        )
+        let data = try JSONEncoder().encode(customConfig)
+        let decoded = try JSONDecoder().decode(FileShelfConfiguration.self, from: data)
+        XCTAssertEqual(decoded, customConfig)
+
+        // Unknown future action kind in JSON should be skipped without losing valid entries.
+        let mixedJSON = """
+        {
+            "configVersion": 2,
+            "showQuickSendDock": true,
+            "quickSendActions": [
+                { "kind": { "type": "airDrop" } },
+                { "kind": { "type": "futureQuantumBeam" } },
+                { "kind": { "type": "mail" } }
+            ]
+        }
+        """
+        let lossyDecoded = try JSONDecoder().decode(FileShelfConfiguration.self, from: Data(mixedJSON.utf8))
+        XCTAssertEqual(lossyDecoded.quickSendActions, [.airDrop, .mail])
+
+        customConfig.quickSendActions = [.mail, .mail]
+        XCTAssertEqual(customConfig.quickSendActions, [.mail])
+    }
+
+    func testQuickDockPlacementCentersBelowAndFlipsAboveNearBottomEdge() {
+        let visible = ShelfRect(x: 0, y: 0, width: 1440, height: 900)
+        let midShelf = ShelfRect(x: 620, y: 340, width: 200, height: 214)
+
+        let below = ShelfPlacementCalculator.quickDockFrame(
+            forShelfFrame: midShelf,
+            dockWidth: 276,
+            dockHeight: 92,
+            gap: 8,
+            visibleBounds: visible,
+            edgeInset: 12
+        )
+        XCTAssertFalse(below.isAboveShelf)
+        XCTAssertEqual(below.frame.midX, midShelf.midX, accuracy: 0.01)
+        XCTAssertEqual(below.frame.maxY, midShelf.minY - 8, accuracy: 0.01)
+
+        // Shelf resting near bottom edge must flip the dock cleanly above the shelf.
+        let bottomShelf = ShelfRect(x: 620, y: 16, width: 200, height: 214)
+        let flipped = ShelfPlacementCalculator.quickDockFrame(
+            forShelfFrame: bottomShelf,
+            dockWidth: 276,
+            dockHeight: 92,
+            gap: 8,
+            visibleBounds: visible,
+            edgeInset: 12
+        )
+        XCTAssertTrue(flipped.isAboveShelf)
+        XCTAssertEqual(flipped.frame.minY, bottomShelf.maxY + 8, accuracy: 0.01)
+
+        // Shelf hugging right edge must clamp expanded dock inside screen bounds.
+        let rightShelf = ShelfRect(x: 1228, y: 340, width: 200, height: 214)
+        let clamped = ShelfPlacementCalculator.quickDockFrame(
+            forShelfFrame: rightShelf,
+            dockWidth: 320,
+            dockHeight: 92,
+            gap: 8,
+            visibleBounds: visible,
+            edgeInset: 12
+        )
+        XCTAssertLessThanOrEqual(clamped.frame.maxX, visible.maxX - 12 + 0.01)
+        XCTAssertGreaterThanOrEqual(clamped.frame.minX, visible.minX + 12 - 0.01)
+    }
 }

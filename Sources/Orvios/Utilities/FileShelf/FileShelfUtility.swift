@@ -53,6 +53,8 @@ public final class FileShelfUtility: OrviosUtility {
     @ObservationIgnored
     private let stagingManager: FileShelfStagingManager
     @ObservationIgnored
+    private let quickActionExecutor = FileShelfQuickActionExecutor()
+    @ObservationIgnored
     private let dragMonitor: DragTriggerMonitor
     @ObservationIgnored
     private let windowController: FileShelfWindowController
@@ -128,7 +130,8 @@ public final class FileShelfUtility: OrviosUtility {
         self.dragMonitor = DragTriggerMonitor(configuration: loaded)
         self.windowController = FileShelfWindowController(
             configuration: loaded,
-            stagingManager: stagingManager
+            stagingManager: stagingManager,
+            quickActionExecutor: quickActionExecutor
         )
 
         wireCallbacks()
@@ -309,6 +312,51 @@ public final class FileShelfUtility: OrviosUtility {
         showShelf()
     }
 
+    // MARK: - Quick Send Actions
+
+    public func icon(forQuickAction action: ShelfQuickAction, size: CGFloat = 20) -> NSImage {
+        quickActionExecutor.icon(for: action, size: size)
+    }
+
+    public func addQuickSendApplicationsViaOpenPanel() {
+        let picked = FileShelfQuickActionExecutor.pickApplicationsViaOpenPanel()
+        guard !picked.isEmpty else { return }
+        var updated = configuration
+        updated.quickSendActions = ShelfQuickAction.sanitized(updated.quickSendActions + picked)
+        updated.showQuickSendDock = true
+        configuration = updated
+    }
+
+    public func addQuickSendAction(_ action: ShelfQuickAction) {
+        var updated = configuration
+        updated.quickSendActions = ShelfQuickAction.sanitized(updated.quickSendActions + [action])
+        configuration = updated
+    }
+
+    public func removeQuickSendAction(id: String) {
+        var updated = configuration
+        updated.quickSendActions.removeAll { $0.id == id }
+        configuration = updated
+    }
+
+    public func moveQuickSendAction(id: String, offset: Int) {
+        var actions = configuration.quickSendActions
+        guard let index = actions.firstIndex(where: { $0.id == id }) else { return }
+        let targetIndex = max(0, min(actions.count - 1, index + offset))
+        guard targetIndex != index else { return }
+        let moved = actions.remove(at: index)
+        actions.insert(moved, at: targetIndex)
+        var updated = configuration
+        updated.quickSendActions = actions
+        configuration = updated
+    }
+
+    public func resetQuickSendActions() {
+        var updated = configuration
+        updated.quickSendActions = ShelfQuickAction.defaultActions
+        configuration = updated
+    }
+
     // MARK: - Private Wiring
 
     private func wireCallbacks() {
@@ -399,6 +447,165 @@ public final class FileShelfUtility: OrviosUtility {
                 self.onShelfVisibilityChanged?(visible)
                 self.onStateChange?()
             }
+        }
+
+        windowController.onQuickActionClicked = { [weak self] action, anchorView in
+            guard let self else { return false }
+            return self.sendStagedItems(to: action, anchorView: anchorView)
+        }
+
+        windowController.onQuickActionDropPayload = { [weak self] payload, action, anchorView, isFromShelf in
+            guard let self else { return false }
+            return self.handleQuickSendDropPayload(
+                payload,
+                to: action,
+                anchorView: anchorView,
+                isFromShelf: isFromShelf
+            )
+        }
+
+        windowController.onQuickSendAddApps = { [weak self] in
+            self?.addQuickSendApplicationsViaOpenPanel()
+        }
+
+        windowController.onQuickSendRemoveAction = { [weak self] actionID in
+            self?.removeQuickSendAction(id: actionID)
+        }
+
+        windowController.onQuickSendResetActions = { [weak self] in
+            self?.resetQuickSendActions()
+        }
+
+        windowController.onQuickSendHideDock = { [weak self] in
+            guard let self else { return }
+            var updated = self.configuration
+            updated.showQuickSendDock = false
+            self.configuration = updated
+        }
+    }
+
+    private func sendStagedItems(to action: ShelfQuickAction, anchorView: NSView) -> Bool {
+        guard configuration.isEnabled else { return false }
+        let urls = items.map(\.fileURL)
+        guard !urls.isEmpty else { return false }
+        return quickActionExecutor.perform(action, urls: urls, anchorView: anchorView)
+    }
+
+    private func handleQuickSendDropPayload(
+        _ payload: ShelfDropPayload,
+        to action: ShelfQuickAction,
+        anchorView: NSView,
+        isFromShelf: Bool
+    ) -> Bool {
+        guard configuration.isEnabled else { return false }
+
+        let shouldAutoDismissAfterSend = !isFromShelf
+            && wasRevealedByDrag
+            && store.isEmpty
+            && configuration.autoHideWhenEmpty
+            && action.kind != .shareSheet
+
+        let scheduleAutoDismissIfNeeded: () -> Void = { [weak self] in
+            guard shouldAutoDismissAfterSend, let self else { return }
+            self.pendingEmptyDismissTask?.cancel()
+            self.pendingEmptyDismissTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(620))
+                guard !Task.isCancelled, let self else { return }
+                self.pendingEmptyDismissTask = nil
+                guard self.store.isEmpty,
+                      self.windowController.isVisible,
+                      !self.windowController.isDropTargeted
+                else { return }
+                self.wasRevealedByDrag = false
+                self.windowController.hide()
+            }
+        }
+
+        let makeTempCleanup: ([URL]) -> (@MainActor @Sendable () -> Void) = { [weak self] tempURLs in
+            return { @MainActor [weak self] in
+                guard let self else { return }
+                let activePaths = Set(self.store.items.map(\.normalizedFilePath))
+                let safeToDelete = tempURLs.filter { !activePaths.contains($0.standardizedFileURL.path) }
+                if !safeToDelete.isEmpty {
+                    self.stagingManager.deleteManagedTemporaryFiles(safeToDelete)
+                }
+            }
+        }
+
+        switch payload {
+        case .fileURLs(let urls):
+            let sent = quickActionExecutor.perform(action, urls: urls, anchorView: anchorView)
+            if sent {
+                scheduleAutoDismissIfNeeded()
+            }
+            return sent
+
+        case .filePromises(let receivers):
+            guard !receivers.isEmpty else { return false }
+            stagingManager.receivePromisedFilesBatch(from: receivers) { [weak self, weak anchorView] materializedURLs in
+                guard let self, !materializedURLs.isEmpty else { return }
+                let sent = self.quickActionExecutor.perform(
+                    action,
+                    urls: materializedURLs,
+                    anchorView: anchorView,
+                    onTemporaryFilesDone: makeTempCleanup(materializedURLs)
+                )
+                if sent {
+                    scheduleAutoDismissIfNeeded()
+                }
+            }
+            return true
+
+        case .imageData(let data, let ext, let suggestedName):
+            guard let item = stagingManager.materializeImageData(
+                data,
+                fileExtension: ext,
+                suggestedName: suggestedName,
+                autoExpireMinutes: 0
+            ) else { return false }
+            let sent = quickActionExecutor.perform(
+                action,
+                urls: [item.fileURL],
+                anchorView: anchorView,
+                onTemporaryFilesDone: makeTempCleanup([item.fileURL])
+            )
+            if sent {
+                scheduleAutoDismissIfNeeded()
+            }
+            return sent
+
+        case .webURL(let webURL, let title):
+            guard let item = stagingManager.materializeWebURL(
+                webURL,
+                title: title,
+                autoExpireMinutes: 0
+            ) else { return false }
+            let sent = quickActionExecutor.perform(
+                action,
+                urls: [item.fileURL],
+                anchorView: anchorView,
+                onTemporaryFilesDone: makeTempCleanup([item.fileURL])
+            )
+            if sent {
+                scheduleAutoDismissIfNeeded()
+            }
+            return sent
+
+        case .textSnippet(let text):
+            guard let item = stagingManager.materializeTextSnippet(
+                text,
+                autoExpireMinutes: 0
+            ) else { return false }
+            let sent = quickActionExecutor.perform(
+                action,
+                urls: [item.fileURL],
+                anchorView: anchorView,
+                onTemporaryFilesDone: makeTempCleanup([item.fileURL])
+            )
+            if sent {
+                scheduleAutoDismissIfNeeded()
+            }
+            return sent
         }
     }
 

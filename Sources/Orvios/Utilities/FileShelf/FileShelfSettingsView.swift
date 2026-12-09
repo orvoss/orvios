@@ -1,3 +1,4 @@
+import AppKit
 import OrviosCore
 import SwiftUI
 
@@ -14,6 +15,7 @@ public struct FileShelfSettingsView: View {
             UtilityMenuBarPinSection(utilityID: utility.id, utilityName: utility.descriptor.name)
             shortcutSection
             triggersSection
+            quickSendSection
             placementSection
             lifecycleSection
         }
@@ -116,6 +118,109 @@ public struct FileShelfSettingsView: View {
                         in: FileShelfConfiguration.minEdgeHoverThresholdPoints...FileShelfConfiguration.maxEdgeHoverThresholdPoints,
                         step: 2
                     )
+                }
+            }
+        }
+        .disabled(!utility.isEnabled)
+    }
+
+    private var quickSendSection: some View {
+        Section("Quick Send") {
+            Toggle("Show Quick Send Button", isOn: $utility.configuration.showQuickSendDock)
+            Text("Shows a lightning button below the floating shelf. Drag files over it or click to expand circular quick-send targets.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if utility.configuration.showQuickSendDock {
+                if utility.configuration.quickSendActions.isEmpty {
+                    Text("No quick-send targets configured. Add apps or system services below.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(utility.configuration.quickSendActions.enumerated()), id: \.element.id) { index, action in
+                        HStack(spacing: 10) {
+                            Image(nsImage: utility.icon(forQuickAction: action, size: 22))
+                                .resizable()
+                                .interpolation(.high)
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: 22, height: 22)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(action.displayName)
+                                Text(action.subtitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Spacer()
+
+                            HStack(spacing: 4) {
+                                Button {
+                                    utility.moveQuickSendAction(id: action.id, offset: -1)
+                                } label: {
+                                    Image(systemName: "chevron.up")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(index == 0)
+                                .help("Move up")
+
+                                Button {
+                                    utility.moveQuickSendAction(id: action.id, offset: 1)
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(index == utility.configuration.quickSendActions.count - 1)
+                                .help("Move down")
+
+                                Button {
+                                    utility.removeQuickSendAction(id: action.id)
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove target")
+                            }
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        utility.addQuickSendApplicationsViaOpenPanel()
+                    } label: {
+                        Label("Add App…", systemImage: "plus")
+                    }
+                    .controlSize(.small)
+                    .disabled(utility.configuration.quickSendActions.count >= ShelfQuickAction.maxActions)
+
+                    let missingBuiltIns = ShelfQuickAction.builtInActions.filter { candidate in
+                        !utility.configuration.quickSendActions.contains(where: { $0.id == candidate.id })
+                    }
+                    if !missingBuiltIns.isEmpty && utility.configuration.quickSendActions.count < ShelfQuickAction.maxActions {
+                        Menu("Add Service") {
+                            ForEach(missingBuiltIns) { builtIn in
+                                Button(builtIn.displayName) {
+                                    utility.addQuickSendAction(builtIn)
+                                }
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+
+                    Spacer()
+
+                    if utility.configuration.quickSendActions != ShelfQuickAction.defaultActions {
+                        Button("Reset Defaults") {
+                            utility.resetQuickSendActions()
+                        }
+                        .controlSize(.small)
+                    }
                 }
             }
         }

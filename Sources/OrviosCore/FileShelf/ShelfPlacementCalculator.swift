@@ -61,10 +61,22 @@ public struct ShelfRect: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Computed frame and vertical placement side for the Quick Send floating dock relative to the shelf.
+public struct ShelfQuickDockPlacement: Equatable, Sendable {
+    public let frame: ShelfRect
+    public let isAboveShelf: Bool
+
+    public init(frame: ShelfRect, isAboveShelf: Bool) {
+        self.frame = frame
+        self.isAboveShelf = isAboveShelf
+    }
+}
+
 /// Pure-Swift frame and screen-edge calculator for the floating File Shelf panel.
 public enum ShelfPlacementCalculator {
     public static let defaultEdgeInset: Double = 12.0
     public static let defaultCursorOffset: Double = 16.0
+    public static let defaultQuickDockGap: Double = 8.0
 
     /// Computes the panel frame for `edge` with the requested `width` and `height`,
     /// always clamped so the resulting rectangle fits completely inside `visibleBounds`.
@@ -157,6 +169,56 @@ public enum ShelfPlacementCalculator {
         let originY = currentFrame.maxY - clampedHeight
         let raw = ShelfRect(x: originX, y: originY, width: clampedWidth, height: clampedHeight)
         return clamp(raw, into: visibleBounds, inset: max(0, edgeInset))
+    }
+
+    /// Computes the frame of the floating Quick Send dock anchored horizontally to `shelfFrame.midX`.
+    ///
+    /// Prefers placing the dock directly below `shelfFrame`. If there is insufficient vertical room
+    /// below `shelfFrame` within `visibleBounds`, flips cleanly above `shelfFrame`.
+    public static func quickDockFrame(
+        forShelfFrame shelfFrame: ShelfRect,
+        dockWidth: Double,
+        dockHeight: Double,
+        gap: Double = defaultQuickDockGap,
+        visibleBounds: ShelfRect,
+        edgeInset: Double = defaultEdgeInset
+    ) -> ShelfQuickDockPlacement {
+        let inset = max(0, edgeInset)
+        let effectiveGap = max(0, gap)
+        let clampedWidth = Swift.min(Swift.max(1, dockWidth), Swift.max(1, visibleBounds.width))
+        let clampedHeight = Swift.min(Swift.max(1, dockHeight), Swift.max(1, visibleBounds.height))
+
+        let originX = shelfFrame.midX - clampedWidth / 2
+        let belowY = shelfFrame.minY - effectiveGap - clampedHeight
+        let aboveY = shelfFrame.maxY + effectiveGap
+
+        let fitsBelow = belowY >= visibleBounds.minY + inset
+        let fitsAbove = aboveY + clampedHeight <= visibleBounds.maxY - inset
+
+        let isAbove: Bool
+        let rawY: Double
+        if fitsBelow {
+            isAbove = false
+            rawY = belowY
+        } else if fitsAbove {
+            isAbove = true
+            rawY = aboveY
+        } else {
+            // Neither side has full clearance; pick whichever side has more room.
+            let roomBelow = shelfFrame.minY - visibleBounds.minY
+            let roomAbove = visibleBounds.maxY - shelfFrame.maxY
+            if roomAbove > roomBelow {
+                isAbove = true
+                rawY = aboveY
+            } else {
+                isAbove = false
+                rawY = belowY
+            }
+        }
+
+        let raw = ShelfRect(x: originX, y: rawY, width: clampedWidth, height: clampedHeight)
+        let clamped = clamp(raw, into: visibleBounds, inset: inset)
+        return ShelfQuickDockPlacement(frame: clamped, isAboveShelf: isAbove)
     }
 
     /// Picks the index of the screen containing `point`, or the nearest screen if `point` lies outside all screens.
