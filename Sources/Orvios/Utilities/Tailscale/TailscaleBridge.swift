@@ -254,68 +254,80 @@ final class TailscaleBridge: Sendable {
         timeoutSeconds: TimeInterval
     ) async -> TailscaleCommandResult {
         await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executablePath)
-            process.arguments = arguments
-
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-            process.standardInput = FileHandle.nullDevice
-
-            do {
-                try process.run()
-            } catch {
-                return TailscaleCommandResult(
-                    exitCode: -1,
-                    stdout: Data(),
-                    stderr: error.localizedDescription,
-                    timedOut: false
-                )
-            }
-
-            final class PipeCollector: @unchecked Sendable {
-                var stdoutData = Data()
-                var stderrData = Data()
-            }
-            let collector = PipeCollector()
-            let readGroup = DispatchGroup()
-
-            readGroup.enter()
-            DispatchQueue.global(qos: .utility).async {
-                collector.stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-                readGroup.leave()
-            }
-
-            readGroup.enter()
-            DispatchQueue.global(qos: .utility).async {
-                collector.stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-                readGroup.leave()
-            }
-
-            let exitSemaphore = DispatchSemaphore(value: 0)
-            process.terminationHandler = { _ in
-                exitSemaphore.signal()
-            }
-
-            let waitResult = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
-            let timedOut = (waitResult == .timedOut)
-            if timedOut && process.isRunning {
-                process.terminate()
-                _ = exitSemaphore.wait(timeout: .now() + 1.0)
-            }
-
-            _ = readGroup.wait(timeout: .now() + 2.0)
-            let stderrText = String(data: collector.stderrData, encoding: .utf8) ?? ""
-
-            return TailscaleCommandResult(
-                exitCode: timedOut ? -1 : process.terminationStatus,
-                stdout: collector.stdoutData,
-                stderr: stderrText,
-                timedOut: timedOut
+            Self.runCLISynchronously(
+                executablePath: executablePath,
+                arguments: arguments,
+                timeoutSeconds: timeoutSeconds
             )
         }.value
+    }
+
+    private static func runCLISynchronously(
+        executablePath: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval
+    ) -> TailscaleCommandResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+        process.standardInput = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            return TailscaleCommandResult(
+                exitCode: -1,
+                stdout: Data(),
+                stderr: error.localizedDescription,
+                timedOut: false
+            )
+        }
+
+        final class PipeCollector: @unchecked Sendable {
+            var stdoutData = Data()
+            var stderrData = Data()
+        }
+        let collector = PipeCollector()
+        let readGroup = DispatchGroup()
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            collector.stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            collector.stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        let waitResult = exitSemaphore.wait(timeout: .now() + timeoutSeconds)
+        let timedOut = (waitResult == .timedOut)
+        if timedOut && process.isRunning {
+            process.terminate()
+            _ = exitSemaphore.wait(timeout: .now() + 1.0)
+        }
+
+        _ = readGroup.wait(timeout: .now() + 2.0)
+        let stderrText = String(data: collector.stderrData, encoding: .utf8) ?? ""
+
+        return TailscaleCommandResult(
+            exitCode: timedOut ? -1 : process.terminationStatus,
+            stdout: collector.stdoutData,
+            stderr: stderrText,
+            timedOut: timedOut
+        )
     }
 }
 

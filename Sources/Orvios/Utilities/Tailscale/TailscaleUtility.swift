@@ -100,8 +100,11 @@ public final class TailscaleUtility: OrviosUtility {
         if hasCompletedInitialRefresh && !snapshot.isInstalled {
             return .error("Tailscale not installed")
         }
-        if snapshot.backendState == .needsLogin || snapshot.backendState == .needsMachineAuth {
-            return .needsPermission
+        if snapshot.backendState == .needsLogin {
+            return .needsPermission("Sign in required")
+        }
+        if snapshot.backendState == .needsMachineAuth {
+            return .needsPermission("Approval required")
         }
         return .active
     }

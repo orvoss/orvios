@@ -256,17 +256,19 @@ final class FileShelfQuickActionExecutor: NSObject, NSSharingServiceDelegate, NS
 
     // MARK: - NSSharingServicePickerDelegate
 
-    func sharingServicePicker(
+    nonisolated func sharingServicePicker(
         _ sharingServicePicker: NSSharingServicePicker,
         didChoose service: NSSharingService?
     ) {
-        let key = ObjectIdentifier(sharingServicePicker)
-        guard let context = activePickers.removeValue(forKey: key) else { return }
-        if let service {
-            context.didSelectService = true
-            trackSharingService(service, onTemporaryFilesDone: context.onFinish)
-        } else {
-            context.onFinish?()
+        MainActor.assumeIsolated {
+            let key = ObjectIdentifier(sharingServicePicker)
+            guard let context = activePickers.removeValue(forKey: key) else { return }
+            if let service {
+                context.didSelectService = true
+                trackSharingService(service, onTemporaryFilesDone: context.onFinish)
+            } else {
+                context.onFinish?()
+            }
         }
     }
 
