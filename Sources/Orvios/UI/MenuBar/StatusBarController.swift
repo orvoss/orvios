@@ -19,6 +19,7 @@ public final class StatusBarController: NSObject {
         }
 
         let symbolName: String
+        let imageKey: String?
         let title: String?
         let alphaValue: CGFloat
         let badge: BadgeKind
@@ -149,6 +150,7 @@ public final class StatusBarController: NSObject {
 
         let desiredState = RenderedButtonState(
             symbolName: symbolName,
+            imageKey: nil,
             title: nil,
             alphaValue: alphaValue,
             badge: badgeKind,
@@ -263,6 +265,8 @@ public final class StatusBarController: NSObject {
         guard let button = item.button else { return }
 
         let symbolName = utility.menuBarSymbolName
+        let customImage = utility.menuBarImage
+        let customImageKey = customImage != nil ? utility.menuBarImageKey : nil
         let normalizedTitle = utility.menuBarTitle.flatMap { $0.isEmpty ? nil : $0 }
         let isSelected = activePinnedUtilityID == utility.id && isPinnedPopoverVisible
         let isDimmed = !utility.isEnabled && !utility.healthState.needsAttention && !isSelected
@@ -272,6 +276,7 @@ public final class StatusBarController: NSObject {
 
         let desiredState = RenderedButtonState(
             symbolName: symbolName,
+            imageKey: customImageKey,
             title: normalizedTitle,
             alphaValue: alphaValue,
             badge: badge,
@@ -280,14 +285,22 @@ public final class StatusBarController: NSObject {
         let previousState = lastPinnedButtonStates[utility.id]
         guard desiredState != previousState else { return }
 
-        if desiredState.symbolName != previousState?.symbolName {
-            let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
-            if let image = NSImage(
-                systemSymbolName: symbolName,
-                accessibilityDescription: utility.descriptor.name
-            )?.withSymbolConfiguration(config) {
-                image.isTemplate = true
-                button.image = image
+        if desiredState.symbolName != previousState?.symbolName
+            || desiredState.imageKey != previousState?.imageKey
+        {
+            if let customImage {
+                customImage.isTemplate = true
+                customImage.accessibilityDescription = utility.descriptor.name
+                button.image = customImage
+            } else {
+                let config = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+                if let image = NSImage(
+                    systemSymbolName: symbolName,
+                    accessibilityDescription: utility.descriptor.name
+                )?.withSymbolConfiguration(config) {
+                    image.isTemplate = true
+                    button.image = image
+                }
             }
         }
 

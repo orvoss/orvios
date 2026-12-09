@@ -67,6 +67,12 @@ public final class FotMobUtility: OrviosUtility {
     private nonisolated(unsafe) var searchTask: Task<Void, Never>?
     @ObservationIgnored
     private nonisolated(unsafe) var displayTickTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var crestTemplateTask: Task<Void, Never>?
+    @ObservationIgnored
+    private var menuBarCrestImage: NSImage?
+    @ObservationIgnored
+    private var menuBarCrestTeamID: Int?
 
     public var isEnabled: Bool {
         get { configuration.isEnabled }
@@ -95,6 +101,23 @@ public final class FotMobUtility: OrviosUtility {
             style: configuration.menuBarStyle,
             now: Date()
         )
+    }
+
+    public var menuBarImage: NSImage? {
+        guard configuration.isEnabled,
+              let activeTeamID = snapshot?.team.id ?? configuration.selectedTeamID,
+              menuBarCrestTeamID == activeTeamID
+        else { return nil }
+        return menuBarCrestImage
+    }
+
+    public var menuBarImageKey: String? {
+        guard configuration.isEnabled,
+              let activeTeamID = snapshot?.team.id ?? configuration.selectedTeamID,
+              menuBarCrestTeamID == activeTeamID,
+              menuBarCrestImage != nil
+        else { return nil }
+        return "fotmob.crest.\(activeTeamID)"
     }
 
     public var statusLine: String {
@@ -176,6 +199,7 @@ public final class FotMobUtility: OrviosUtility {
         wakeRefreshTask?.cancel()
         searchTask?.cancel()
         displayTickTask?.cancel()
+        crestTemplateTask?.cancel()
         if !workspaceObservers.isEmpty {
             let center = NSWorkspace.shared.notificationCenter
             for observer in workspaceObservers {
@@ -190,6 +214,7 @@ public final class FotMobUtility: OrviosUtility {
         guard !isStarted else { return }
         isStarted = true
         installWorkspaceObserversIfNeeded()
+        reconcileMenuBarCrestIcon()
         reconcileLifecycle(triggerImmediateIfStale: true)
         onStateChange?()
     }
@@ -199,6 +224,8 @@ public final class FotMobUtility: OrviosUtility {
         stopPolling()
         stopDisplayTick()
         cancelSearch()
+        crestTemplateTask?.cancel()
+        crestTemplateTask = nil
         removeWorkspaceObservers()
     }
 
@@ -230,6 +257,7 @@ public final class FotMobUtility: OrviosUtility {
     public func setMenuBarPinned(_ pinned: Bool) {
         guard pinned != isMenuBarPinned else { return }
         isMenuBarPinned = pinned
+        reconcileMenuBarCrestIcon()
         reconcileLifecycle(triggerImmediateIfStale: pinned)
     }
 
@@ -354,6 +382,7 @@ public final class FotMobUtility: OrviosUtility {
 
     private func reconcileLifecycle(triggerImmediateIfStale: Bool) {
         reconcileDisplayTick()
+        reconcileMenuBarCrestIcon()
 
         guard shouldPollInBackground else {
             stopPolling()
@@ -389,6 +418,10 @@ public final class FotMobUtility: OrviosUtility {
             stopPolling()
             lastErrorMessage = nil
             consecutiveFailures = 0
+            menuBarCrestImage = nil
+            menuBarCrestTeamID = nil
+            crestTemplateTask?.cancel()
+            crestTemplateTask = nil
 
             if let newID = newValue.selectedTeamID, newID > 0 {
                 if snapshot?.team.id != newID {
@@ -397,6 +430,7 @@ public final class FotMobUtility: OrviosUtility {
                     clearPersistedSnapshot()
                 }
                 reconcileDisplayTick()
+                reconcileMenuBarCrestIcon()
                 // Fetch once immediately so Settings/popover populate the newly selected team,
                 // then continue background polling only if visible or pinned with text.
                 restartPolling(immediate: true)
@@ -737,6 +771,66 @@ public final class FotMobUtility: OrviosUtility {
             center.removeObserver(observer)
         }
         workspaceObservers.removeAll()
+    }
+
+    // MARK: - Menu Bar Team Crest Template
+
+    private func reconcileMenuBarCrestIcon() {
+        guard configuration.isEnabled,
+              isMenuBarPinned,
+              let teamID = snapshot?.team.id ?? configuration.selectedTeamID,
+              teamID > 0,
+              let crestURL = selectedTeamCrestURL
+        else {
+            if configuration.selectedTeamID == nil || !configuration.isEnabled {
+                crestTemplateTask?.cancel()
+                crestTemplateTask = nil
+                if menuBarCrestImage != nil || menuBarCrestTeamID != nil {
+                    menuBarCrestImage = nil
+                    menuBarCrestTeamID = nil
+                }
+            }
+            return
+        }
+
+        if menuBarCrestTeamID == teamID && menuBarCrestImage != nil {
+            return
+        }
+
+        crestTemplateTask?.cancel()
+        crestTemplateTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let rawImage = await FotMobCrestImageLoader.shared.loadImage(for: crestURL)
+            guard !Task.isCancelled,
+                  let rawImage,
+                  let cgImage = rawImage.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            else { return }
+
+            let pointSize = FotMobCrestTemplateRenderer.defaultPointSize
+            let pixelDim = Int((pointSize * 2).rounded())
+            let templateCG: CGImage? = await Task.detached(priority: .utility) {
+                FotMobCrestTemplateRenderer.makeTemplateCGImage(
+                    from: cgImage,
+                    pixelDimension: pixelDim
+                )
+            }.value
+
+            guard !Task.isCancelled,
+                  let templateCG,
+                  self.configuration.isEnabled,
+                  (self.snapshot?.team.id ?? self.configuration.selectedTeamID) == teamID
+            else { return }
+
+            let rendered = NSImage(
+                cgImage: templateCG,
+                size: NSSize(width: pointSize, height: pointSize)
+            )
+            rendered.isTemplate = true
+            self.menuBarCrestImage = rendered
+            self.menuBarCrestTeamID = teamID
+            self.crestTemplateTask = nil
+            self.onStateChange?()
+        }
     }
 
     // MARK: - Persistence

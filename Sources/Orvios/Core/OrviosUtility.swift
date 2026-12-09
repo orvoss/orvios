@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import OrviosCore
 import SwiftUI
@@ -23,6 +24,13 @@ public protocol OrviosUtility: AnyObject {
     /// Optional SF Symbol name override when pinned to the menu bar. Defaults to `descriptor.symbolName`.
     var menuBarSymbolName: String { get }
 
+    /// Optional custom template `NSImage` override when pinned to the menu bar (e.g. a monochrome team crest).
+    /// Return `nil` to fall back to `menuBarSymbolName`.
+    var menuBarImage: NSImage? { get }
+
+    /// Stable cache key describing `menuBarImage` so the status bar only updates when the image changes.
+    var menuBarImageKey: String? { get }
+
     /// When `true`, clicking the utility's tile or pinned menu bar icon triggers `performDirectAction()`
     /// immediately instead of opening its popover (right-click or Option-click still opens controls).
     var prefersDirectTileAction: Bool { get }
@@ -41,6 +49,8 @@ public extension OrviosUtility {
     var id: String { descriptor.id }
     var menuBarTitle: String? { nil }
     var menuBarSymbolName: String { descriptor.symbolName }
+    var menuBarImage: NSImage? { nil }
+    var menuBarImageKey: String? { nil }
     var prefersDirectTileAction: Bool { false }
 
     func toggle() {

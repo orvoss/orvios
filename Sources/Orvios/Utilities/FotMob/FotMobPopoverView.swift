@@ -571,7 +571,7 @@ public struct FotMobPopoverView: View {
 
 /// Shared in-memory crest image cache and deduplicated network loader.
 @MainActor
-private final class FotMobCrestImageLoader {
+final class FotMobCrestImageLoader {
     static let shared = FotMobCrestImageLoader()
 
     private let cache: NSCache<NSURL, NSImage> = {
