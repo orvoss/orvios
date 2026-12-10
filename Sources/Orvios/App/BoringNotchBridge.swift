@@ -276,7 +276,10 @@ public final class BoringNotchBridge {
             }
         } else if let fotMob = utility as? FotMobUtility {
             statusText = fotMob.statusLine
-            badgeText = fotMob.menuBarTitle
+            // The menu bar shows only the crest; the notch keeps the live/next-match badge.
+            badgeText = fotMob.isEnabled
+                ? FotMobParser.formatMenuBarTitle(snapshot: fotMob.snapshot, style: .liveOrNext)
+                : nil
             isBusy = fotMob.isLoading
             if fotMob.isEnabled && fotMob.configuration.selectedTeamID != nil {
                 directActionLabel = "Refresh"

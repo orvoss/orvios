@@ -94,13 +94,7 @@ public final class FotMobUtility: OrviosUtility {
     }
 
     public var menuBarTitle: String? {
-        _ = displayTick
-        guard configuration.isEnabled else { return nil }
-        return FotMobParser.formatMenuBarTitle(
-            snapshot: snapshot,
-            style: configuration.menuBarStyle,
-            now: Date()
-        )
+        nil
     }
 
     public var menuBarImage: NSImage? {
@@ -364,7 +358,7 @@ public final class FotMobUtility: OrviosUtility {
             && configuration.isEnabled
             && configuration.hasSelectedTeam
             && !isSystemAsleep
-            && (isPopoverVisible || (isMenuBarPinned && configuration.menuBarStyle != .iconOnly))
+            && isPopoverVisible
     }
 
     private func isSnapshotStale(now: Date = Date()) -> Bool {
@@ -623,10 +617,7 @@ public final class FotMobUtility: OrviosUtility {
     // MARK: - Display Tick & Sleep/Wake
 
     private var hasVisiblePinnedCountdown: Bool {
-        isMenuBarPinned
-            && (configuration.menuBarStyle == .liveOrNext || configuration.menuBarStyle == .lastAndNext)
-            && snapshot?.isLive == false
-            && snapshot?.nextMatch?.kickoff != nil
+        false
     }
 
     private var needsDisplayTick: Bool {

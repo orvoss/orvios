@@ -27,6 +27,14 @@ public enum TailscaleStatusParser {
         let TailscaleIPs: [String]?
     }
 
+    private struct RawLocation: Decodable {
+        let Country: String?
+        let CountryCode: String?
+        let City: String?
+        let CityCode: String?
+        let Priority: Int?
+    }
+
     private struct RawPeer: Decodable {
         let ID: String?
         let PublicKey: String?
@@ -41,6 +49,7 @@ public enum TailscaleStatusParser {
         let Tags: [String]?
         let Relay: String?
         let LastSeen: String?
+        let Location: RawLocation?
     }
 
     // MARK: - Parsing
@@ -86,6 +95,16 @@ public enum TailscaleStatusParser {
                     ?? isoFormatterBasic.date(from: rawDate)
             }
             let isActiveExit = (raw.ExitNode == true) || (exitNodeID != nil && id == exitNodeID)
+            let parsedLocation: TailscaleLocation? = raw.Location.flatMap { rawLocation in
+                let location = TailscaleLocation(
+                    country: rawLocation.Country ?? "",
+                    countryCode: rawLocation.CountryCode ?? "",
+                    city: rawLocation.City ?? "",
+                    cityCode: rawLocation.CityCode ?? "",
+                    priority: rawLocation.Priority ?? 0
+                )
+                return location.shortDisplayName.isEmpty ? nil : location
+            }
             let peer = TailscalePeer(
                 id: id,
                 hostName: raw.HostName ?? "",
@@ -98,7 +117,8 @@ public enum TailscaleStatusParser {
                 isActiveExitNode: isActiveExit,
                 tags: raw.Tags ?? [],
                 relay: raw.Relay.flatMap { $0.isEmpty ? nil : $0 },
-                lastSeen: lastSeenDate
+                lastSeen: lastSeenDate,
+                location: parsedLocation
             )
             parsedPeers.append(peer)
         }
@@ -113,6 +133,10 @@ public enum TailscaleStatusParser {
             let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
             if nameOrder != .orderedSame {
                 return nameOrder == .orderedAscending
+            }
+            let deviceOrder = lhs.deviceName.localizedCaseInsensitiveCompare(rhs.deviceName)
+            if deviceOrder != .orderedSame {
+                return deviceOrder == .orderedAscending
             }
             return lhs.id < rhs.id
         }

@@ -232,4 +232,188 @@ final class TailscaleTests: XCTestCase {
         XCTAssertNil(TailscaleStatusParser.taildropArguments(filePaths: [], peerTarget: "100.64.0.20"))
         XCTAssertNil(TailscaleStatusParser.taildropArguments(filePaths: ["/tmp/a.png"], peerTarget: "  "))
     }
+
+    // MARK: - Location Formatting & Mullvad Exit Node Grouping
+
+    func testLocationFlagEmojiAndDisplayFormatting() {
+        XCTAssertEqual(TailscaleLocation.flagEmoji(forCountryCode: "AU"), "🇦🇺")
+        XCTAssertEqual(TailscaleLocation.flagEmoji(forCountryCode: "us"), "🇺🇸")
+        XCTAssertEqual(TailscaleLocation.flagEmoji(forCountryCode: "AL"), "🇦🇱")
+        XCTAssertNil(TailscaleLocation.flagEmoji(forCountryCode: ""))
+        XCTAssertNil(TailscaleLocation.flagEmoji(forCountryCode: "AUS"))
+        XCTAssertNil(TailscaleLocation.flagEmoji(forCountryCode: "12"))
+
+        let sydney = TailscaleLocation(
+            country: "Australia",
+            countryCode: "AU",
+            city: "Sydney",
+            cityCode: "SYD",
+            priority: 100
+        )
+        XCTAssertEqual(sydney.shortDisplayName, "🇦🇺 Sydney")
+        XCTAssertEqual(sydney.countryDisplayName, "🇦🇺 Australia")
+        XCTAssertEqual(sydney.fullDisplayName, "🇦🇺 Australia: Sydney")
+
+        let singapore = TailscaleLocation(
+            country: "Singapore",
+            countryCode: "SG",
+            city: "Singapore",
+            cityCode: "SIN",
+            priority: 100
+        )
+        XCTAssertEqual(singapore.shortDisplayName, "🇸🇬 Singapore")
+        XCTAssertEqual(singapore.fullDisplayName, "🇸🇬 Singapore")
+    }
+
+    func testParseMullvadLocationNodesExcludedFromDevicesAndGroupedByCountryCity() throws {
+        let json = """
+        {
+            "Version": "1.82.0",
+            "BackendState": "Running",
+            "Self": {
+                "ID": "self-1",
+                "HostName": "mfr",
+                "DNSName": "mfr.tail9c12.ts.net.",
+                "OS": "macOS",
+                "TailscaleIPs": ["100.96.97.65"],
+                "Online": true
+            },
+            "ExitNodeStatus": {
+                "ID": "mullvad-syd-2",
+                "Online": true,
+                "TailscaleIPs": ["100.80.10.2"]
+            },
+            "Peer": {
+                "key-phone": {
+                    "ID": "node-phone",
+                    "HostName": "iphone",
+                    "DNSName": "iphone.tail9c12.ts.net.",
+                    "OS": "iOS",
+                    "TailscaleIPs": ["100.64.0.30"],
+                    "Online": true,
+                    "ExitNodeOption": false
+                },
+                "key-personal-exit": {
+                    "ID": "node-vps",
+                    "HostName": "tokyo-vps",
+                    "DNSName": "tokyo-vps.tail9c12.ts.net.",
+                    "OS": "linux",
+                    "TailscaleIPs": ["100.64.0.40"],
+                    "Online": true,
+                    "ExitNodeOption": true
+                },
+                "key-syd-1": {
+                    "ID": "mullvad-syd-1",
+                    "HostName": "au-syd-wg-001",
+                    "DNSName": "au-syd-wg-001.mullvad.ts.net.",
+                    "OS": "",
+                    "TailscaleIPs": ["100.80.10.1"],
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "Location": {
+                        "Country": "Australia",
+                        "CountryCode": "AU",
+                        "City": "Sydney",
+                        "CityCode": "SYD",
+                        "Priority": 50
+                    }
+                },
+                "key-syd-2": {
+                    "ID": "mullvad-syd-2",
+                    "HostName": "au-syd-wg-002",
+                    "DNSName": "au-syd-wg-002.mullvad.ts.net.",
+                    "OS": "",
+                    "TailscaleIPs": ["100.80.10.2"],
+                    "Online": true,
+                    "ExitNode": true,
+                    "ExitNodeOption": true,
+                    "Location": {
+                        "Country": "Australia",
+                        "CountryCode": "AU",
+                        "City": "Sydney",
+                        "CityCode": "SYD",
+                        "Priority": 100
+                    }
+                },
+                "key-mel-1": {
+                    "ID": "mullvad-mel-1",
+                    "HostName": "au-mel-wg-001",
+                    "DNSName": "au-mel-wg-001.mullvad.ts.net.",
+                    "OS": "",
+                    "TailscaleIPs": ["100.80.11.1"],
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "Location": {
+                        "Country": "Australia",
+                        "CountryCode": "AU",
+                        "City": "Melbourne",
+                        "CityCode": "MEL",
+                        "Priority": 120
+                    }
+                },
+                "key-tia-1": {
+                    "ID": "mullvad-tia-1",
+                    "HostName": "al-tia-wg-001",
+                    "DNSName": "al-tia-wg-001.mullvad.ts.net.",
+                    "OS": "",
+                    "TailscaleIPs": ["100.77.189.15"],
+                    "Online": true,
+                    "ExitNodeOption": true,
+                    "Location": {
+                        "Country": "Albania",
+                        "CountryCode": "AL",
+                        "City": "Tirana",
+                        "CityCode": "TIA",
+                        "Priority": 100
+                    }
+                }
+            }
+        }
+        """
+
+        let snapshot = try TailscaleStatusParser.parseStatusJSON(
+            Data(json.utf8),
+            cliPath: "/usr/local/bin/tailscale",
+            appPath: nil
+        )
+
+        // Mullvad nodes are excluded from devicePeers and onlinePeerCount
+        XCTAssertEqual(snapshot.devicePeers.map(\.id), ["node-phone", "node-vps"])
+        XCTAssertEqual(snapshot.onlinePeerCount, 2)
+
+        // Active Mullvad exit node displays with flag + city
+        XCTAssertEqual(snapshot.activeExitNode?.id, "mullvad-syd-2")
+        XCTAssertEqual(snapshot.activeExitNode?.displayName, "🇦🇺 Sydney")
+        XCTAssertEqual(snapshot.activeExitNode?.deviceName, "au-syd-wg-002")
+        XCTAssertEqual(
+            TailscaleStatusParser.formatMenuBarTitle(snapshot: snapshot, style: .exitNodeOnly),
+            "🇦🇺 Sydney"
+        )
+
+        // Personal vs location-based exit node separation
+        XCTAssertEqual(snapshot.personalExitNodeOptions.map(\.id), ["node-vps"])
+
+        let countries = snapshot.locationExitNodeCountries
+        XCTAssertEqual(countries.map(\.country), ["Albania", "Australia"])
+
+        let albania = countries[0]
+        XCTAssertEqual(albania.displayName, "🇦🇱 Albania")
+        XCTAssertEqual(albania.cities.count, 1)
+        XCTAssertEqual(albania.cities[0].displayName, "🇦🇱 Tirana")
+        XCTAssertEqual(albania.cities[0].fullDisplayName, "🇦🇱 Albania: Tirana")
+        XCTAssertFalse(albania.isActive)
+
+        let australia = countries[1]
+        XCTAssertEqual(australia.displayName, "🇦🇺 Australia")
+        XCTAssertTrue(australia.isActive)
+        // Best available in Australia is Melbourne (priority 120 > Sydney 100)
+        XCTAssertEqual(australia.bestPeer.id, "mullvad-mel-1")
+        XCTAssertEqual(australia.cities.map(\.menuCityTitle), ["Melbourne", "Sydney"])
+
+        let sydney = australia.cities[1]
+        XCTAssertEqual(sydney.displayName, "🇦🇺 Sydney")
+        XCTAssertTrue(sydney.isActive)
+        // Highest priority online node in Sydney is mullvad-syd-2 (priority 100 > 50)
+        XCTAssertEqual(sydney.bestPeer.id, "mullvad-syd-2")
+    }
 }

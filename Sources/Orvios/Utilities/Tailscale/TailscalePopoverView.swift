@@ -306,18 +306,82 @@ public struct TailscalePopoverView: View {
                     }
                 }
 
-                Divider()
+                let personalExitNodes = utility.snapshot.personalExitNodeOptions
+                if !personalExitNodes.isEmpty {
+                    Divider()
 
-                ForEach(utility.snapshot.exitNodeOptions) { node in
-                    Button {
-                        utility.selectExitNode(node)
-                    } label: {
-                        let statusSuffix = node.isOnline ? "" : " (Offline)"
-                        let labelText = "\(node.displayName)\(statusSuffix)"
-                        if node.isActiveExitNode {
-                            Label(labelText, systemImage: "checkmark")
-                        } else {
-                            Text(labelText)
+                    ForEach(personalExitNodes) { node in
+                        Button {
+                            utility.selectExitNode(node)
+                        } label: {
+                            let statusSuffix = node.isOnline ? "" : " (Offline)"
+                            let labelText = "\(node.displayName)\(statusSuffix)"
+                            if node.isActiveExitNode {
+                                Label(labelText, systemImage: "checkmark")
+                            } else {
+                                Text(labelText)
+                            }
+                        }
+                    }
+                }
+
+                let locationCountries = utility.snapshot.locationExitNodeCountries
+                if !locationCountries.isEmpty {
+                    Divider()
+
+                    Section("Location Based Exit Nodes") {
+                        Menu {
+                            ForEach(locationCountries) { country in
+                                if country.cities.count == 1, let onlyCity = country.cities.first {
+                                    Button {
+                                        utility.selectExitNode(onlyCity.bestPeer)
+                                    } label: {
+                                        let statusSuffix = onlyCity.isOnline ? "" : " (Offline)"
+                                        let labelText = "\(onlyCity.fullDisplayName)\(statusSuffix)"
+                                        if onlyCity.isActive {
+                                            Label(labelText, systemImage: "checkmark")
+                                        } else {
+                                            Text(labelText)
+                                        }
+                                    }
+                                } else {
+                                    Menu {
+                                        Button {
+                                            utility.selectExitNode(country.bestPeer)
+                                        } label: {
+                                            Text("Best Available")
+                                        }
+
+                                        Divider()
+
+                                        ForEach(country.cities) { city in
+                                            Button {
+                                                utility.selectExitNode(city.bestPeer)
+                                            } label: {
+                                                let statusSuffix = city.isOnline ? "" : " (Offline)"
+                                                let labelText = "\(city.menuCityTitle)\(statusSuffix)"
+                                                if city.isActive {
+                                                    Label(labelText, systemImage: "checkmark")
+                                                } else {
+                                                    Text(labelText)
+                                                }
+                                            }
+                                        }
+                                    } label: {
+                                        if country.isActive {
+                                            Label(country.displayName, systemImage: "checkmark")
+                                        } else {
+                                            Text(country.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        } label: {
+                            if locationCountries.contains(where: \.isActive) {
+                                Label("Countries", systemImage: "checkmark")
+                            } else {
+                                Text("Countries")
+                            }
                         }
                     }
                 }
@@ -367,7 +431,7 @@ public struct TailscalePopoverView: View {
                 .buttonStyle(.link)
             }
 
-            if utility.snapshot.peers.count > 5 {
+            if utility.snapshot.devicePeers.count > 5 {
                 TextField("Filter devices…", text: $searchQuery)
                     .textFieldStyle(.roundedBorder)
                     .controlSize(.small)
@@ -381,7 +445,7 @@ public struct TailscalePopoverView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
             } else {
                 ScrollView {
-                    VStack(spacing: 4) {
+                    LazyVStack(spacing: 4) {
                         ForEach(filtered) { peer in
                             peerRow(peer)
                         }
@@ -428,9 +492,11 @@ public struct TailscalePopoverView: View {
                     }
 
                     if let ip = peer.primaryIPv4 {
-                        Text(ip)
+                        let subtitle = peer.location != nil ? "\(peer.deviceName) · \(ip)" : ip
+                        Text(subtitle)
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -547,14 +613,19 @@ public struct TailscalePopoverView: View {
 
     private var filteredPeers: [TailscalePeer] {
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return utility.snapshot.peers.filter { peer in
+        return utility.snapshot.devicePeers.filter { peer in
             if !utility.configuration.showOfflinePeers && !peer.isOnline && !peer.isActiveExitNode {
                 return false
             }
             guard !query.isEmpty else { return true }
             return peer.displayName.lowercased().contains(query)
+                || peer.deviceName.lowercased().contains(query)
                 || peer.hostName.lowercased().contains(query)
                 || peer.dnsName.lowercased().contains(query)
+                || (peer.location?.country.lowercased().contains(query) ?? false)
+                || (peer.location?.city.lowercased().contains(query) ?? false)
+                || (peer.location?.countryCode.lowercased().contains(query) ?? false)
+                || (peer.location?.cityCode.lowercased().contains(query) ?? false)
                 || (peer.primaryIPv4?.lowercased().contains(query) ?? false)
         }
     }

@@ -211,6 +211,93 @@ public struct TailscaleSelfNode: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+/// Geographic location metadata reported by `tailscale status --json` (e.g. Mullvad exit nodes).
+public struct TailscaleLocation: Codable, Equatable, Hashable, Sendable {
+    public let country: String
+    public let countryCode: String
+    public let city: String
+    public let cityCode: String
+    public let priority: Int
+
+    public init(
+        country: String = "",
+        countryCode: String = "",
+        city: String = "",
+        cityCode: String = "",
+        priority: Int = 0
+    ) {
+        self.country = country.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.countryCode = countryCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        self.city = city.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.cityCode = cityCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        self.priority = priority
+    }
+
+    /// Regional indicator flag emoji derived from the 2-letter ISO 3166-1 alpha-2 `countryCode` (e.g. `"AU"` -> `"🇦🇺"`).
+    public var flagEmoji: String? {
+        Self.flagEmoji(forCountryCode: countryCode)
+    }
+
+    /// Compact location label matching Tailscale's style, e.g. `"🇦🇺 Sydney"`.
+    public var shortDisplayName: String {
+        let place: String
+        if !city.isEmpty {
+            place = city
+        } else if !country.isEmpty {
+            place = country
+        } else if !cityCode.isEmpty {
+            place = cityCode
+        } else {
+            place = countryCode
+        }
+        guard !place.isEmpty else { return "" }
+        if let flag = flagEmoji {
+            return "\(flag) \(place)"
+        }
+        return place
+    }
+
+    /// Country label with flag emoji, e.g. `"🇦🇺 Australia"`.
+    public var countryDisplayName: String {
+        let name = !country.isEmpty ? country : countryCode
+        guard !name.isEmpty else { return shortDisplayName }
+        if let flag = flagEmoji {
+            return "\(flag) \(name)"
+        }
+        return name
+    }
+
+    /// Full location label with country and city, e.g. `"🇦🇺 Australia: Sydney"` (or `"🇸🇬 Singapore"` when identical).
+    public var fullDisplayName: String {
+        if !country.isEmpty && !city.isEmpty
+            && country.localizedCaseInsensitiveCompare(city) != .orderedSame
+        {
+            if let flag = flagEmoji {
+                return "\(flag) \(country): \(city)"
+            }
+            return "\(country): \(city)"
+        }
+        return shortDisplayName
+    }
+
+    public static func flagEmoji(forCountryCode code: String) -> String? {
+        let upper = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let scalars = Array(upper.unicodeScalars)
+        guard scalars.count == 2 else { return nil }
+        let base: UInt32 = 0x1F1E6
+        var flagScalars = String.UnicodeScalarView()
+        for scalar in scalars {
+            guard scalar.value >= 0x41 && scalar.value <= 0x5A,
+                  let indicator = UnicodeScalar(base + (scalar.value - 0x41))
+            else {
+                return nil
+            }
+            flagScalars.append(indicator)
+        }
+        return String(flagScalars)
+    }
+}
+
 /// A remote peer device on the user's Tailnet.
 public struct TailscalePeer: Codable, Identifiable, Equatable, Hashable, Sendable {
     public let id: String
@@ -225,6 +312,7 @@ public struct TailscalePeer: Codable, Identifiable, Equatable, Hashable, Sendabl
     public let tags: [String]
     public let relay: String?
     public let lastSeen: Date?
+    public let location: TailscaleLocation?
 
     public init(
         id: String,
@@ -238,7 +326,8 @@ public struct TailscalePeer: Codable, Identifiable, Equatable, Hashable, Sendabl
         isActiveExitNode: Bool = false,
         tags: [String] = [],
         relay: String? = nil,
-        lastSeen: Date? = nil
+        lastSeen: Date? = nil,
+        location: TailscaleLocation? = nil
     ) {
         self.id = id
         self.hostName = hostName
@@ -252,6 +341,7 @@ public struct TailscalePeer: Codable, Identifiable, Equatable, Hashable, Sendabl
         self.tags = tags
         self.relay = relay
         self.lastSeen = lastSeen
+        self.location = location
     }
 
     public var shortDNSName: String {
@@ -259,9 +349,27 @@ public struct TailscalePeer: Codable, Identifiable, Equatable, Hashable, Sendabl
         return dnsName.split(separator: ".").first.map(String.init) ?? hostName
     }
 
-    public var displayName: String {
+    /// Raw device name (short DNS label or hostname) without geographic location formatting.
+    public var deviceName: String {
         let candidate = shortDNSName.trimmingCharacters(in: .whitespacesAndNewlines)
         return candidate.isEmpty ? hostName : candidate
+    }
+
+    public var displayName: String {
+        if let locationLabel = location?.shortDisplayName, !locationLabel.isEmpty {
+            return locationLabel
+        }
+        return deviceName
+    }
+
+    /// Whether this peer is a Tailscale-managed Mullvad VPN exit node.
+    public var isMullvadNode: Bool {
+        dnsName.lowercased().hasSuffix(".mullvad.ts.net")
+    }
+
+    /// Whether this peer offers exit node routing with geographic location metadata.
+    public var isLocationBasedExitNode: Bool {
+        offersExitNode && location != nil
     }
 
     public var primaryIPv4: String? {
@@ -296,6 +404,64 @@ public struct TailscalePeer: Codable, Identifiable, Equatable, Hashable, Sendabl
         default:
             return "network"
         }
+    }
+}
+
+/// A city group of location-based exit nodes (e.g. Sydney with multiple Mullvad WireGuard servers).
+public struct TailscaleExitNodeCityGroup: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let country: String
+    public let countryCode: String
+    public let city: String
+    public let cityCode: String
+    public let peers: [TailscalePeer]
+    public let bestPeer: TailscalePeer
+
+    /// Compact location label, e.g. `"🇦🇺 Sydney"`.
+    public var displayName: String {
+        bestPeer.displayName
+    }
+
+    /// Full country + city label for single-city entries, e.g. `"🇦🇱 Albania: Tirana"` or `"🇸🇬 Singapore"`.
+    public var fullDisplayName: String {
+        bestPeer.location?.fullDisplayName ?? displayName
+    }
+
+    /// City name shown inside a country submenu, e.g. `"Sydney"`.
+    public var menuCityTitle: String {
+        if !city.isEmpty { return city }
+        if !cityCode.isEmpty { return cityCode }
+        return bestPeer.deviceName
+    }
+
+    public var isOnline: Bool {
+        peers.contains(where: \.isOnline)
+    }
+
+    public var isActive: Bool {
+        peers.contains(where: \.isActiveExitNode)
+    }
+}
+
+/// A country group of location-based exit nodes containing one or more cities.
+public struct TailscaleExitNodeCountryGroup: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let country: String
+    public let countryCode: String
+    public let cities: [TailscaleExitNodeCityGroup]
+    public let bestPeer: TailscalePeer
+
+    /// Country label with flag emoji, e.g. `"🇦🇺 Australia"`.
+    public var displayName: String {
+        bestPeer.location?.countryDisplayName ?? country
+    }
+
+    public var isOnline: Bool {
+        cities.contains(where: \.isOnline)
+    }
+
+    public var isActive: Bool {
+        cities.contains(where: \.isActive)
     }
 }
 
@@ -365,12 +531,124 @@ public struct TailscaleStatusSnapshot: Codable, Equatable, Sendable {
         selfNode?.primaryIPv4
     }
 
+    /// Tailnet device peers excluding Tailscale-managed Mullvad VPN exit nodes.
+    public var devicePeers: [TailscalePeer] {
+        peers.filter { !$0.isMullvadNode }
+    }
+
     public var onlinePeerCount: Int {
-        peers.reduce(0) { $0 + ($1.isOnline ? 1 : 0) }
+        devicePeers.reduce(0) { $0 + ($1.isOnline ? 1 : 0) }
     }
 
     public var exitNodeOptions: [TailscalePeer] {
         peers.filter(\.offersExitNode)
+    }
+
+    /// Non-location (personal/tailnet) exit node peers.
+    public var personalExitNodeOptions: [TailscalePeer] {
+        exitNodeOptions.filter { !$0.isLocationBasedExitNode }
+    }
+
+    /// Location-based exit nodes grouped alphabetically by country and city, picking the highest-priority
+    /// online server for each city and country.
+    public var locationExitNodeCountries: [TailscaleExitNodeCountryGroup] {
+        let locatedPeers = exitNodeOptions.filter(\.isLocationBasedExitNode)
+        guard !locatedPeers.isEmpty else { return [] }
+
+        var peersByCountry: [String: [TailscalePeer]] = [:]
+        for peer in locatedPeers {
+            guard let loc = peer.location else { continue }
+            let countryKey = !loc.countryCode.isEmpty
+                ? loc.countryCode
+                : loc.country.lowercased()
+            peersByCountry[countryKey, default: []].append(peer)
+        }
+
+        var countries: [TailscaleExitNodeCountryGroup] = []
+        countries.reserveCapacity(peersByCountry.count)
+
+        for (countryKey, countryPeers) in peersByCountry {
+            var peersByCity: [String: [TailscalePeer]] = [:]
+            for peer in countryPeers {
+                guard let loc = peer.location else { continue }
+                let cityKey = !loc.city.isEmpty
+                    ? loc.city.lowercased()
+                    : (!loc.cityCode.isEmpty ? loc.cityCode.lowercased() : peer.id)
+                peersByCity[cityKey, default: []].append(peer)
+            }
+
+            var cityGroups: [TailscaleExitNodeCityGroup] = []
+            cityGroups.reserveCapacity(peersByCity.count)
+
+            for (cityKey, cityPeers) in peersByCity {
+                let sortedCityPeers = cityPeers.sorted(by: Self.isHigherPriorityExitNode)
+                guard let bestCityPeer = sortedCityPeers.first,
+                      let loc = bestCityPeer.location
+                else { continue }
+                cityGroups.append(
+                    TailscaleExitNodeCityGroup(
+                        id: "\(countryKey):\(cityKey)",
+                        country: loc.country,
+                        countryCode: loc.countryCode,
+                        city: loc.city,
+                        cityCode: loc.cityCode,
+                        peers: sortedCityPeers,
+                        bestPeer: bestCityPeer
+                    )
+                )
+            }
+
+            cityGroups.sort { lhs, rhs in
+                let order = lhs.menuCityTitle.localizedCaseInsensitiveCompare(rhs.menuCityTitle)
+                if order != .orderedSame {
+                    return order == .orderedAscending
+                }
+                return lhs.id < rhs.id
+            }
+
+            let sortedCountryPeers = countryPeers.sorted(by: Self.isHigherPriorityExitNode)
+            guard let bestCountryPeer = sortedCountryPeers.first,
+                  let loc = bestCountryPeer.location
+            else { continue }
+
+            countries.append(
+                TailscaleExitNodeCountryGroup(
+                    id: countryKey,
+                    country: loc.country,
+                    countryCode: loc.countryCode,
+                    cities: cityGroups,
+                    bestPeer: bestCountryPeer
+                )
+            )
+        }
+
+        countries.sort { lhs, rhs in
+            let lhsName = !lhs.country.isEmpty ? lhs.country : lhs.countryCode
+            let rhsName = !rhs.country.isEmpty ? rhs.country : rhs.countryCode
+            let order = lhsName.localizedCaseInsensitiveCompare(rhsName)
+            if order != .orderedSame {
+                return order == .orderedAscending
+            }
+            return lhs.id < rhs.id
+        }
+
+        return countries
+    }
+
+    private static func isHigherPriorityExitNode(_ lhs: TailscalePeer, _ rhs: TailscalePeer) -> Bool {
+        if lhs.isOnline != rhs.isOnline {
+            return lhs.isOnline
+        }
+        let lhsPriority = lhs.location?.priority ?? 0
+        let rhsPriority = rhs.location?.priority ?? 0
+        if lhsPriority != rhsPriority {
+            return lhsPriority > rhsPriority
+        }
+        let nameOrder = lhs.deviceName.localizedCaseInsensitiveCompare(rhs.deviceName)
+        if nameOrder != .orderedSame {
+            return nameOrder == .orderedAscending
+        }
+        return lhs.id < rhs.id
     }
 
     public var activeExitNode: TailscalePeer? {

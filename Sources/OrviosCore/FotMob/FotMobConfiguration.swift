@@ -85,7 +85,7 @@ public struct FotMobConfiguration: Codable, Equatable, Sendable {
         selectedTeamID: Int? = nil,
         selectedTeamName: String? = nil,
         selectedTeamShortName: String? = nil,
-        menuBarStyle: FotMobMenuBarStyle = .liveOrNext,
+        menuBarStyle: FotMobMenuBarStyle = .iconOnly,
         liveRefreshSeconds: Int = FotMobConfiguration.defaultLiveRefreshSeconds,
         idleRefreshMinutes: Int = FotMobConfiguration.defaultIdleRefreshMinutes
     ) {
@@ -105,7 +105,7 @@ public struct FotMobConfiguration: Codable, Equatable, Sendable {
         self.selectedTeamName = try container.decodeIfPresent(String.self, forKey: .selectedTeamName)
         self.selectedTeamShortName = try container.decodeIfPresent(String.self, forKey: .selectedTeamShortName)
         self.menuBarStyle = (try? container.decodeIfPresent(FotMobMenuBarStyle.self, forKey: .menuBarStyle))
-            ?? .liveOrNext
+            ?? .iconOnly
         let decodedLive = try container.decodeIfPresent(Int.self, forKey: .liveRefreshSeconds)
             ?? Self.defaultLiveRefreshSeconds
         self.liveRefreshSeconds = Self.clampLiveRefreshSeconds(decodedLive)

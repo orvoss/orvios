@@ -982,6 +982,7 @@ final class FotMobTests: XCTestCase {
         // Empty JSON decodes cleanly with defaults
         let defaultsDecoded = try JSONDecoder().decode(FotMobConfiguration.self, from: Data("{}".utf8))
         XCTAssertEqual(defaultsDecoded, FotMobConfiguration())
+        XCTAssertEqual(defaultsDecoded.menuBarStyle, .iconOnly)
     }
 
     func testSnapshotCodableRoundTripAndEndpoints() throws {
