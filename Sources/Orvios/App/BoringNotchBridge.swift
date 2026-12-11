@@ -298,6 +298,20 @@ public final class BoringNotchBridge {
             if tailscale.isEnabled && tailscale.isInstalled {
                 directActionLabel = tailscale.isConnected ? "Disconnect" : "Connect"
             }
+        } else if let airDrop = utility as? AirDropUtility {
+            statusText = airDrop.statusLine
+            badgeText = airDrop.menuBarTitle
+            isBusy = airDrop.isBusy
+            if airDrop.isEnabled && !airDrop.snapshot.isRestrictedByPolicy {
+                directActionLabel = airDrop.snapshot.mode == .everyone ? "Revert" : "Send"
+            }
+        } else if let bluetooth = utility as? BluetoothUtility {
+            statusText = bluetooth.statusLine
+            badgeText = bluetooth.menuBarTitle
+            isBusy = bluetooth.isBusy
+            if bluetooth.isEnabled && bluetooth.snapshot.isHardwareAvailable {
+                directActionLabel = bluetooth.snapshot.isPoweredOn ? "Turn Off" : "Turn On"
+            }
         } else if utility.prefersDirectTileAction && utility.isEnabled {
             directActionLabel = "Open"
         }

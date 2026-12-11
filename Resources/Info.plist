@@ -41,6 +41,8 @@
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>orvios uses Bluetooth to display your paired devices, show accessory battery levels, and connect or disconnect devices from the menu bar.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSHumanReadableCopyright</key>

@@ -370,6 +370,60 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+
+        if let airDrop = registry.utilities.first(where: { $0 is AirDropUtility }) as? AirDropUtility {
+            airDrop.onModeChanged = { [weak bridge, weak airDrop] mode, detail in
+                guard let bridge, let airDrop else { return }
+                let accent: OrviosBridgeHUDAccent
+                switch mode {
+                case .off:
+                    accent = .gray
+                case .contactsOnly:
+                    accent = .green
+                case .everyone:
+                    accent = .blue
+                }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: airDrop.id,
+                        title: "AirDrop · \(mode.shortLabel)",
+                        subtitle: detail,
+                        symbolName: mode.symbolName,
+                        accent: accent,
+                        duration: 2.0
+                    )
+                )
+            }
+        }
+
+        if let bluetooth = registry.utilities.first(where: { $0 is BluetoothUtility }) as? BluetoothUtility {
+            bluetooth.onPowerToggled = { [weak bridge, weak bluetooth] isPoweredOn, detail in
+                guard let bridge, let bluetooth else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: bluetooth.id,
+                        title: isPoweredOn ? "Bluetooth On" : "Bluetooth Off",
+                        subtitle: detail,
+                        symbolName: bluetooth.menuBarSymbolName,
+                        accent: isPoweredOn ? .blue : .gray,
+                        duration: 1.8
+                    )
+                )
+            }
+            bluetooth.onDeviceConnectionChanged = { [weak bridge, weak bluetooth] deviceName, isConnected in
+                guard let bridge, let bluetooth else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: bluetooth.id,
+                        title: deviceName,
+                        subtitle: isConnected ? "Connected" : "Disconnected",
+                        symbolName: bluetooth.descriptor.symbolName,
+                        accent: isConnected ? .blue : .gray,
+                        duration: 1.8
+                    )
+                )
+            }
+        }
     }
 
     private func syncMenuBarPinningStates() {
@@ -381,6 +435,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let tailscale = registry.utilities.first(where: { $0 is TailscaleUtility }) as? TailscaleUtility {
             tailscale.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(tailscale.id))
+        }
+        if let airDrop = registry.utilities.first(where: { $0 is AirDropUtility }) as? AirDropUtility {
+            airDrop.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(airDrop.id))
+        }
+        if let bluetooth = registry.utilities.first(where: { $0 is BluetoothUtility }) as? BluetoothUtility {
+            bluetooth.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(bluetooth.id))
         }
     }
 
@@ -456,6 +516,14 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let tailscale = TailscaleUtility()
         tailscale.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(tailscale.id))
         registry.register(tailscale)
+
+        let airDrop = AirDropUtility()
+        airDrop.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(airDrop.id))
+        registry.register(airDrop)
+
+        let bluetooth = BluetoothUtility()
+        bluetooth.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(bluetooth.id))
+        registry.register(bluetooth)
     }
 
     /// Prevents duplicate menu bar icons and competing `CGEventTap`s when a second copy is launched.

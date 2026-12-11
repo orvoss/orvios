@@ -135,6 +135,20 @@ Monitors and controls an existing **Deskflow** installation (keyboard & mouse sh
 - **Quick controls & clean menu bar:** One-click Start / Stop / Restart (GUI app or headless `deskflow-core` mode), copy local hostname/IP for pairing, global toggle shortcut, `BoringNotchBridge` HUD events, and direct integration with **Menu Bar Hider**.
 - **Trusted Wi-Fi auto-connect:** Event-driven (`CoreWLAN` + `NWPathMonitor` + wake notifications, zero polling) auto-start when joining configured Wi-Fi SSIDs (e.g., home network) and automatic quit after a configurable grace period off those networks (default 5 minutes), while respecting manual Start/Stop overrides.
 
+### AirDrop
+Controls macOS AirDrop discoverability and launches instant AirDrop transfers right from the menu bar.
+
+- **One-click discoverability switching:** Toggle between **Receiving Off**, **Contacts Only**, and **Everyone** with prerequisite Wi-Fi / Bluetooth radio checks and optional global shortcut cycling.
+- **Privacy auto-revert:** Automatically drops **Everyone** mode back to **Contacts Only** or **Off** after a configurable countdown (`5m`–`1h`, with `+10m` extend and instant revert controls) and optionally on system sleep.
+- **Instant sharing:** Drag and drop files directly onto the popover, pick files/folders via global shortcut or button, or share your current clipboard (files, images, links, or text) through the native macOS AirDrop sheet.
+
+### Bluetooth
+Event-driven native macOS Bluetooth manager for radio power, paired devices, and accessory battery levels.
+
+- **Power & device switching:** Toggle Bluetooth power (via popover, optional direct tile click, or global shortcut) and connect or disconnect any paired device in one click without blocking the UI.
+- **Live accessory battery telemetry:** Surfaces single-device percentages (Magic Mouse, Magic Keyboard, Trackpad, headphones) via `IORegistry` and `IOBluetooth`, plus per-earbud and case levels (`L / R / Case`) for AirPods with configurable low-battery highlights.
+- **Menu bar readout & zero idle polling:** Driven by `IOBluetooth` connect/disconnect and power notifications, with optional pinned menu bar icon, connected count, or pinned/lowest-battery readout.
+
 ## Updating
 
 **orvios** checks the rolling `latest` GitHub Release automatically and can update itself directly from the menu bar:
