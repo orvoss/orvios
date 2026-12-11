@@ -551,6 +551,19 @@ public final class StatusBarController: NSObject {
         updateStatusIcon()
     }
 
+    public func showUtility(_ utilityID: String) {
+        guard registry.utility(withID: utilityID) != nil else {
+            showPanel(autoSelectAttentionUtility: false)
+            return
+        }
+        if preferences.isUtilityEffectivelyPinned(utilityID) {
+            showPinnedPopover(for: utilityID)
+        } else {
+            registry.selectedUtilityID = utilityID
+            showPanel(autoSelectAttentionUtility: false)
+        }
+    }
+
     public func dismissPanel() {
         dismissAllPopovers()
     }

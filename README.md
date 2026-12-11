@@ -122,10 +122,11 @@ Temporarily blocks all keyboard and media/function key input so you can clean yo
 - **Floating HUD & failsafes:** Displays an unmistakable floating **Unlock Keyboard** HUD with optional auto-unlock countdown timer and automatic unlock on sleep, screen lock, or quit, plus optional built-in keyboard targeting.
 
 ### FotMob
-Tracks a chosen football/soccer team's live match or latest completed result alongside their next scheduled fixture.
+Tracks a chosen football/soccer team's live match or latest completed result alongside their next scheduled fixture — in Notification Centre (WidgetKit) and the menu bar.
 
+- **Notification Centre Widget (Small, Medium & Large):** Add the **FotMob** widget from Notification Centre (**Edit Widgets**) or Desktop to view live scores, last result with W/D/L badge, and next fixture countdown at a glance, with direct links to matches on FotMob and `orvios` Settings.
 - **Team search & live scores:** Search teams by name or paste a FotMob team ID/URL, view live score and match clock or last completed result with W/D/L badge, and see the next fixture in your local timezone with a live countdown.
-- **Adaptive refresh & offline cache:** Polls every 30–60s during live matches, backs off between fixtures, caches the latest snapshot across restarts, opens matches/teams directly on FotMob, and supports compact pinned menu bar scores.
+- **Adaptive refresh & offline cache:** Polls every 30–60s during live matches, backs off between fixtures, caches the latest snapshot and club crests across restarts, and opens matches/teams directly on FotMob.
 
 ### Deskflow
 Monitors and controls an existing **Deskflow** installation (keyboard & mouse sharing) directly from `orvios`.

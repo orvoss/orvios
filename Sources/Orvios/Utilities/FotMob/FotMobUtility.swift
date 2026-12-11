@@ -3,6 +3,7 @@ import Foundation
 import Observation
 import OrviosCore
 import SwiftUI
+import WidgetKit
 
 @MainActor
 @Observable
@@ -48,6 +49,8 @@ public final class FotMobUtility: OrviosUtility {
     @ObservationIgnored
     private let dataSource: any FotMobDataSource
     @ObservationIgnored
+    private let widgetStore: FotMobWidgetStore
+    @ObservationIgnored
     private var isStarted: Bool = false
     @ObservationIgnored
     private var isSystemAsleep: Bool = false
@@ -69,6 +72,10 @@ public final class FotMobUtility: OrviosUtility {
     private nonisolated(unsafe) var displayTickTask: Task<Void, Never>?
     @ObservationIgnored
     private nonisolated(unsafe) var crestTemplateTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var widgetCrestSyncTask: Task<Void, Never>?
+    @ObservationIgnored
+    private nonisolated(unsafe) var widgetRegistrationTask: Task<Void, Never>?
     @ObservationIgnored
     private var menuBarCrestImage: NSImage?
     @ObservationIgnored
@@ -174,10 +181,12 @@ public final class FotMobUtility: OrviosUtility {
 
     public init(
         defaults: UserDefaults = .standard,
-        dataSource: any FotMobDataSource = URLSessionFotMobDataSource()
+        dataSource: any FotMobDataSource = URLSessionFotMobDataSource(),
+        widgetStore: FotMobWidgetStore = FotMobWidgetStore()
     ) {
         self.defaults = defaults
         self.dataSource = dataSource
+        self.widgetStore = widgetStore
         let loadedConfig = Self.loadConfiguration(from: defaults)
         self.configuration = loadedConfig
 
@@ -194,6 +203,8 @@ public final class FotMobUtility: OrviosUtility {
         searchTask?.cancel()
         displayTickTask?.cancel()
         crestTemplateTask?.cancel()
+        widgetCrestSyncTask?.cancel()
+        widgetRegistrationTask?.cancel()
         if !workspaceObservers.isEmpty {
             let center = NSWorkspace.shared.notificationCenter
             for observer in workspaceObservers {
@@ -209,6 +220,8 @@ public final class FotMobUtility: OrviosUtility {
         isStarted = true
         installWorkspaceObserversIfNeeded()
         reconcileMenuBarCrestIcon()
+        registerWidgetExtensionIfBundled()
+        syncWidgetState(reloadTimeline: true)
         reconcileLifecycle(triggerImmediateIfStale: true)
         onStateChange?()
     }
@@ -220,6 +233,10 @@ public final class FotMobUtility: OrviosUtility {
         cancelSearch()
         crestTemplateTask?.cancel()
         crestTemplateTask = nil
+        widgetCrestSyncTask?.cancel()
+        widgetCrestSyncTask = nil
+        widgetRegistrationTask?.cancel()
+        widgetRegistrationTask = nil
         removeWorkspaceObservers()
     }
 
@@ -351,6 +368,17 @@ public final class FotMobUtility: OrviosUtility {
         NSWorkspace.shared.open(url)
     }
 
+    public var isWidgetExtensionBundled: Bool {
+        bundledWidgetExtensionURL != nil
+    }
+
+    /// Re-registers the embedded Notification Centre widget extension (when bundled),
+    /// writes the latest FotMob state to the shared store, and asks WidgetKit to reload.
+    public func reloadNotificationCenterWidget() {
+        registerWidgetExtensionIfBundled()
+        syncWidgetState(reloadTimeline: true)
+    }
+
     // MARK: - Configuration & Polling Lifecycle
 
     private var shouldPollInBackground: Bool {
@@ -398,6 +426,7 @@ public final class FotMobUtility: OrviosUtility {
         if !newValue.isEnabled {
             stopPolling()
             stopDisplayTick()
+            syncWidgetState(reloadTimeline: true)
             onStateChange?()
             return
         }
@@ -434,6 +463,7 @@ public final class FotMobUtility: OrviosUtility {
                 clearPersistedSnapshot()
                 stopDisplayTick()
             }
+            syncWidgetState(reloadTimeline: true)
             onStateChange?()
             return
         }
@@ -448,6 +478,7 @@ public final class FotMobUtility: OrviosUtility {
             reconcileDisplayTick()
         }
 
+        syncWidgetState(reloadTimeline: true)
         onStateChange?()
     }
 
@@ -587,6 +618,7 @@ public final class FotMobUtility: OrviosUtility {
             }
 
             reconcileDisplayTick()
+            syncWidgetState(reloadTimeline: true)
             onStateChange?()
         } catch is CancellationError {
             return
@@ -821,6 +853,77 @@ public final class FotMobUtility: OrviosUtility {
             self.menuBarCrestTeamID = teamID
             self.crestTemplateTask = nil
             self.onStateChange?()
+        }
+    }
+
+    // MARK: - Notification Centre Widget Sync
+
+    private var bundledWidgetExtensionURL: URL? {
+        guard let plugInsURL = Bundle.main.builtInPlugInsURL else { return nil }
+        let candidate = plugInsURL.appendingPathComponent("OrviosFotMobWidget.appex", isDirectory: true)
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
+    }
+
+    private func registerWidgetExtensionIfBundled() {
+        guard let extensionURL = bundledWidgetExtensionURL else { return }
+        widgetRegistrationTask?.cancel()
+        widgetRegistrationTask = Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+            process.arguments = ["-a", extensionURL.path]
+            process.standardOutput = Pipe()
+            process.standardError = Pipe()
+            try? process.run()
+            process.waitUntilExit()
+        }
+    }
+
+    private func syncWidgetState(reloadTimeline: Bool) {
+        let state = FotMobWidgetState(
+            configuration: configuration,
+            snapshot: snapshot,
+            updatedAt: Date()
+        )
+        try? widgetStore.saveState(state)
+        precacheWidgetCrests(for: state)
+        if reloadTimeline {
+            WidgetCenter.shared.reloadTimelines(ofKind: FotMobWidgetConstants.widgetKind)
+        }
+    }
+
+    private func precacheWidgetCrests(for state: FotMobWidgetState) {
+        let missingTeamIDs = state.referencedTeamIDs.filter {
+            widgetStore.loadCrestData(forTeamID: $0) == nil
+        }
+        guard !missingTeamIDs.isEmpty else { return }
+
+        let store = widgetStore
+        widgetCrestSyncTask?.cancel()
+        widgetCrestSyncTask = Task.detached(priority: .utility) {
+            var cachedAny = false
+            for teamID in missingTeamIDs {
+                if Task.isCancelled { return }
+                guard let url = FotMobTeam.crestURL(forTeamID: teamID) else { continue }
+                var request = URLRequest(
+                    url: url,
+                    cachePolicy: .returnCacheDataElseLoad,
+                    timeoutInterval: 10
+                )
+                request.httpMethod = "GET"
+                guard let (data, response) = try? await URLSession.shared.data(for: request) else {
+                    continue
+                }
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    continue
+                }
+                guard !data.isEmpty else { continue }
+                if (try? store.saveCrestData(data, forTeamID: teamID)) != nil {
+                    cachedAny = true
+                }
+            }
+            if cachedAny && !Task.isCancelled {
+                WidgetCenter.shared.reloadTimelines(ofKind: FotMobWidgetConstants.widgetKind)
+            }
         }
     }
 

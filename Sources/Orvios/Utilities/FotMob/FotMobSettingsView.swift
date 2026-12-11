@@ -8,6 +8,7 @@ public struct FotMobSettingsView: View {
     @State private var lastSubmittedQuery: String = ""
     @State private var directTeamInput: String = ""
     @State private var directInputError: String?
+    @State private var didReloadWidgetRecently: Bool = false
 
     public init(utility: FotMobUtility) {
         self.utility = utility
@@ -18,6 +19,7 @@ public struct FotMobSettingsView: View {
             headerSection
             selectedTeamSection
             findTeamSection
+            widgetSection
             menuBarSection
             refreshSection
         }
@@ -59,7 +61,7 @@ public struct FotMobSettingsView: View {
             }
             .padding(.vertical, 2)
 
-            Text("Follow your favourite football club's live score, latest result, and next fixture directly from the menu bar.")
+            Text("Follow your favourite football club's live score, latest result, and next fixture in Notification Centre and the menu bar.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -291,6 +293,42 @@ public struct FotMobSettingsView: View {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(isSelected ? Color.green.opacity(0.09) : Color.primary.opacity(0.04))
         )
+    }
+
+    // MARK: - Notification Centre Widget
+
+    private var widgetSection: some View {
+        Section("Notification Centre Widget") {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("FotMob Widget (Small, Medium, Large)")
+                        .font(.subheadline.weight(.medium))
+                    Text("Click the date and time in the menu bar, choose Edit Widgets, then search for FotMob or orvios.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                Button(didReloadWidgetRecently ? "Reloaded" : "Reload Widget") {
+                    utility.reloadNotificationCenterWidget()
+                    didReloadWidgetRecently = true
+                    Task {
+                        try? await Task.sleep(for: .seconds(2))
+                        didReloadWidgetRecently = false
+                    }
+                }
+                .controlSize(.small)
+            }
+            .padding(.vertical, 2)
+
+            if !utility.isWidgetExtensionBundled {
+                Text("Widget extension is available when running the packaged orvios.app bundle.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     // MARK: - Menu Bar

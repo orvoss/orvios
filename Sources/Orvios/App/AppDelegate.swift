@@ -107,6 +107,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         statusBarController?.cleanup()
     }
 
+    public func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls {
+            guard let deepLink = FotMobDeepLink.parse(url) else { continue }
+            switch deepLink {
+            case .settings:
+                statusBarController?.dismissAllPopovers()
+                settingsWindowController?.show(utilityID: "fotmob")
+            case .open:
+                statusBarController?.showUtility("fotmob")
+            case .refresh:
+                if let fotMob = registry.utility(withID: "fotmob") as? FotMobUtility {
+                    fotMob.refreshNow()
+                    fotMob.reloadNotificationCenterWidget()
+                }
+                statusBarController?.showUtility("fotmob")
+            }
+        }
+    }
+
     private func wireBridgeHUDEvents(_ bridge: BoringNotchBridge) {
         if let forceClick = registry.utilities.first(where: { $0 is ForceClickUtility }) as? ForceClickUtility {
             forceClick.onHotkeyToggled = { [weak bridge, weak forceClick] enabled in

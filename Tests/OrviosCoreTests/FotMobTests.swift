@@ -1038,6 +1038,184 @@ final class FotMobTests: XCTestCase {
         XCTAssertTrue(searchResults.isEmpty)
     }
 
+    // MARK: - Notification Centre Widget Support
+
+    func testWidgetDeepLinkParsing() {
+        XCTAssertEqual(FotMobDeepLink.parse(FotMobWidgetConstants.settingsURL), .settings)
+        XCTAssertEqual(FotMobDeepLink.parse(FotMobWidgetConstants.openURL), .open)
+        XCTAssertEqual(FotMobDeepLink.parse(FotMobWidgetConstants.refreshURL), .refresh)
+        XCTAssertEqual(FotMobDeepLink.parse(URL(string: "orvios://fotmob")!), .open)
+        XCTAssertEqual(FotMobDeepLink.parse(URL(string: "ORVIOS://FotMob/Settings")!), .settings)
+        XCTAssertNil(FotMobDeepLink.parse(URL(string: "https://www.fotmob.com/teams/8650/overview")!))
+        XCTAssertNil(FotMobDeepLink.parse(URL(string: "orvios://other/settings")!))
+        XCTAssertNil(FotMobDeepLink.parse(URL(string: "orvios://fotmob/unknown")!))
+    }
+
+    func testWidgetStateMatchingSnapshotPrimaryURLAndReferencedTeams() {
+        let now = Self.referenceDate
+        let team = FotMobTeam(id: 8650, name: "Liverpool", shortName: "LIV")
+        let liveMatch = FotMobMatch(
+            id: "4506321",
+            home: FotMobMatchSide(id: 8650, name: "Liverpool", shortName: "LIV", score: 2),
+            away: FotMobMatchSide(id: 9825, name: "Arsenal", shortName: "ARS", score: 1),
+            status: .live(clock: "67'"),
+            kickoff: now.addingTimeInterval(-4000),
+            pagePath: "/matches/liverpool-vs-arsenal/abc#4506321"
+        )
+        let nextMatch = FotMobMatch(
+            id: "4506350",
+            home: FotMobMatchSide(id: 8456, name: "Manchester City", shortName: "MCI"),
+            away: FotMobMatchSide(id: 8650, name: "Liverpool", shortName: "LIV"),
+            status: .scheduled,
+            kickoff: now.addingTimeInterval(3 * 86_400)
+        )
+        let snapshot = FotMobTeamSnapshot(
+            team: team,
+            currentOrLastMatch: liveMatch,
+            nextMatch: nextMatch,
+            fetchedAt: now
+        )
+
+        let liveState = FotMobWidgetState(
+            configuration: FotMobConfiguration(isEnabled: true, selectedTeamID: 8650, selectedTeamName: "Liverpool"),
+            snapshot: snapshot,
+            updatedAt: now
+        )
+        XCTAssertEqual(liveState.matchingSnapshot, snapshot)
+        XCTAssertEqual(liveState.primaryActionURL, liveMatch.matchURL)
+        XCTAssertEqual(liveState.referencedTeamIDs, [8650, 9825, 8456])
+
+        // Mismatched team ignores stale snapshot and falls back to team page URL
+        let mismatchedState = FotMobWidgetState(
+            configuration: FotMobConfiguration(isEnabled: true, selectedTeamID: 8633, selectedTeamName: "Real Madrid"),
+            snapshot: snapshot,
+            updatedAt: now
+        )
+        XCTAssertNil(mismatchedState.matchingSnapshot)
+        XCTAssertEqual(mismatchedState.primaryActionURL, FotMobTeam.pageURL(forTeamID: 8633))
+        XCTAssertEqual(mismatchedState.referencedTeamIDs, [8633])
+
+        // Disabled or no team selected routes to settings deep link
+        let disabledState = FotMobWidgetState(
+            configuration: FotMobConfiguration(isEnabled: false, selectedTeamID: 8650),
+            snapshot: snapshot,
+            updatedAt: now
+        )
+        XCTAssertEqual(disabledState.primaryActionURL, FotMobWidgetConstants.settingsURL)
+
+        let noTeamState = FotMobWidgetState(
+            configuration: FotMobConfiguration(isEnabled: true, selectedTeamID: nil),
+            snapshot: nil,
+            updatedAt: now
+        )
+        XCTAssertEqual(noTeamState.primaryActionURL, FotMobWidgetConstants.settingsURL)
+    }
+
+    func testWidgetStoreRoundTripCrestCacheAndFresherSnapshotSelection() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("orvios-fotmob-widget-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = FotMobWidgetStore(baseDirectoryURL: tempDir)
+        XCTAssertNil(store.loadState())
+        XCTAssertNil(store.loadCrestData(forTeamID: 8650))
+
+        let now = Self.referenceDate
+        let team = FotMobTeam(id: 8650, name: "Liverpool", shortName: "LIV")
+        let olderSnapshot = FotMobTeamSnapshot(team: team, currentOrLastMatch: nil, nextMatch: nil, fetchedAt: now)
+        let newerSnapshot = FotMobTeamSnapshot(
+            team: team,
+            currentOrLastMatch: makeMatch(id: "9", homeID: 8650, homeScore: 1, awayID: 9825, awayScore: 0, status: .finished),
+            nextMatch: nil,
+            fetchedAt: now.addingTimeInterval(120)
+        )
+        let otherTeamSnapshot = FotMobTeamSnapshot(
+            team: FotMobTeam(id: 9825, name: "Arsenal", shortName: "ARS"),
+            currentOrLastMatch: nil,
+            nextMatch: nil,
+            fetchedAt: now.addingTimeInterval(600)
+        )
+
+        let state = FotMobWidgetState(
+            configuration: FotMobConfiguration(isEnabled: true, selectedTeamID: 8650, selectedTeamName: "Liverpool"),
+            snapshot: olderSnapshot,
+            updatedAt: now
+        )
+        try store.saveState(state)
+        XCTAssertEqual(store.loadState(), state)
+        XCTAssertEqual(store.loadBestAvailableState(hostDefaultsSuiteName: nil), state)
+
+        let fakePNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A])
+        try store.saveCrestData(fakePNG, forTeamID: 8650)
+        XCTAssertEqual(store.loadCrestData(forTeamID: 8650), fakePNG)
+
+        XCTAssertEqual(
+            FotMobWidgetStore.selectFresherSnapshot(primary: olderSnapshot, secondary: newerSnapshot, expectedTeamID: 8650),
+            newerSnapshot
+        )
+        XCTAssertEqual(
+            FotMobWidgetStore.selectFresherSnapshot(primary: olderSnapshot, secondary: otherTeamSnapshot, expectedTeamID: 8650),
+            olderSnapshot
+        )
+    }
+
+    func testWidgetTimelinePolicyRefreshStalenessAndEntryDates() {
+        let now = Self.referenceDate
+        let team = FotMobTeam(id: 8650, name: "Liverpool", shortName: "LIV")
+        let config = FotMobConfiguration(
+            isEnabled: true,
+            selectedTeamID: 8650,
+            selectedTeamName: "Liverpool",
+            liveRefreshSeconds: 45,
+            idleRefreshMinutes: 60
+        )
+
+        // Disabled / unselected team -> never reload
+        XCTAssertNil(
+            FotMobWidgetTimelinePolicy.nextReloadDate(
+                state: FotMobWidgetState(configuration: FotMobConfiguration(isEnabled: false, selectedTeamID: 8650), snapshot: nil, updatedAt: now),
+                snapshot: nil,
+                now: now
+            )
+        )
+        XCTAssertNil(
+            FotMobWidgetTimelinePolicy.nextReloadDate(
+                state: FotMobWidgetState(configuration: FotMobConfiguration(isEnabled: true, selectedTeamID: nil), snapshot: nil, updatedAt: now),
+                snapshot: nil,
+                now: now
+            )
+        )
+
+        // Live match uses budget-friendly minimum 120s reload
+        let liveMatch = makeMatch(id: "live", homeID: 8650, homeScore: 1, awayID: 9825, awayScore: 0, status: .live(clock: "55'"))
+        let liveSnapshot = FotMobTeamSnapshot(team: team, currentOrLastMatch: liveMatch, nextMatch: nil, fetchedAt: now.addingTimeInterval(-50))
+        let state = FotMobWidgetState(configuration: config, snapshot: liveSnapshot, updatedAt: now)
+        XCTAssertTrue(FotMobWidgetTimelinePolicy.shouldFetchFreshData(snapshot: liveSnapshot, configuration: config, now: now))
+        XCTAssertEqual(
+            FotMobWidgetTimelinePolicy.nextReloadDate(state: state, snapshot: liveSnapshot, now: now),
+            now.addingTimeInterval(FotMobWidgetTimelinePolicy.minLiveReloadSeconds)
+        )
+
+        // Fetch failure schedules retry in 5 minutes
+        XCTAssertEqual(
+            FotMobWidgetTimelinePolicy.nextReloadDate(state: state, snapshot: liveSnapshot, fetchFailed: true, now: now),
+            now.addingTimeInterval(FotMobWidgetTimelinePolicy.errorRetrySeconds)
+        )
+
+        // Upcoming match within 2 hours schedules imminent/match-day reload and intermediate entry dates
+        let kickoff = now.addingTimeInterval(20 * 60)
+        let upcomingMatch = makeMatch(id: "next", homeID: 8650, awayID: 9825, status: .scheduled, kickoff: kickoff)
+        let upcomingSnapshot = FotMobTeamSnapshot(team: team, currentOrLastMatch: nil, nextMatch: upcomingMatch, fetchedAt: now.addingTimeInterval(-30))
+        XCTAssertFalse(FotMobWidgetTimelinePolicy.shouldFetchFreshData(snapshot: upcomingSnapshot, configuration: config, now: now))
+        let reloadDate = FotMobWidgetTimelinePolicy.nextReloadDate(state: state, snapshot: upcomingSnapshot, now: now)
+        // Imminent window starts 15m before kickoff = now + 5m, which is earlier than 15m match-day cadence
+        XCTAssertEqual(reloadDate, now.addingTimeInterval(5 * 60))
+
+        let entries = FotMobWidgetTimelinePolicy.entryDates(snapshot: upcomingSnapshot, now: now, reloadDate: reloadDate)
+        XCTAssertEqual(entries.first, now)
+        XCTAssertGreaterThan(entries.count, 1)
+    }
+
     // MARK: - Helpers
 
     private static func isoDate(_ value: String) -> Date {
