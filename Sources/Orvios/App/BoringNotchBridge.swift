@@ -312,6 +312,13 @@ public final class BoringNotchBridge {
             if bluetooth.isEnabled && bluetooth.snapshot.isHardwareAvailable {
                 directActionLabel = bluetooth.snapshot.isPoweredOn ? "Turn Off" : "Turn On"
             }
+        } else if let usbCable = utility as? USBCableUtility {
+            statusText = usbCable.statusLine
+            badgeText = usbCable.menuBarTitle
+            isBusy = usbCable.isRefreshing
+            if usbCable.isEnabled {
+                directActionLabel = "Refresh"
+            }
         } else if utility.prefersDirectTileAction && utility.isEnabled {
             directActionLabel = "Open"
         }

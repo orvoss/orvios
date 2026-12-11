@@ -149,6 +149,13 @@ Event-driven native macOS Bluetooth manager for radio power, paired devices, and
 - **Live accessory battery telemetry:** Surfaces single-device percentages (Magic Mouse, Magic Keyboard, Trackpad, headphones) via `IORegistry` and `IOBluetooth`, plus per-earbud and case levels (`L / R / Case`) for AirPods with configurable low-battery highlights.
 - **Menu bar readout & zero idle polling:** Driven by `IOBluetooth` connect/disconnect and power notifications, with optional pinned menu bar icon, connected count, or pinned/lowest-battery readout.
 
+### USB-C Cables
+Live USB-C and MagSafe cable inspector for Apple Silicon Macs (inspired by [WhatCable](https://www.whatcable.uk/)) using read-only native `IOKit` and `AppleSMC` queries with zero helper daemons or extra permissions.
+
+- **Live power metering & PD contracts:** Displays real-time wattage, voltage, and current (via SMC per-port / DC-in sensors with `AppleSmartBattery` fallback), rolling wattage sparkline, negotiated USB-PD contracts, and charger PDO profiles.
+- **Cable e-marker & speed diagnostics:** Decodes USB-PD VDOs (`USB 2.0`, `USB 3.2 5/10 Gbps`, `USB4 / Thunderbolt 40/80 Gbps`, `60W / 100W / 240W EPR`, passive/active/optical construction, vendor identity, and USB-IF certification XID) alongside active USB 3, USB4/Thunderbolt, and DisplayPort links.
+- **Plain-English bottleneck & fault detection:** Explains whether the cable, charger, or battery state is limiting charging or data speed, validates e-marker fields for spec anomalies, alerts on overcurrent or liquid detection faults, and includes an expandable **Technical Details** mode and one-click plain-text diagnostics export.
+
 ## Updating
 
 **orvios** checks the rolling `latest` GitHub Release automatically and can update itself directly from the menu bar:

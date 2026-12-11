@@ -424,6 +424,22 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         }
+
+        if let usbCable = registry.utilities.first(where: { $0 is USBCableUtility }) as? USBCableUtility {
+            usbCable.onFaultDetected = { [weak bridge, weak usbCable] portName, detail in
+                guard let bridge, let usbCable else { return }
+                bridge.emitHUDEvent(
+                    OrviosBridgeHUDEvent(
+                        utilityID: usbCable.id,
+                        title: "\(portName) Fault",
+                        subtitle: detail,
+                        symbolName: "exclamationmark.triangle.fill",
+                        accent: .orange,
+                        duration: 3.0
+                    )
+                )
+            }
+        }
     }
 
     private func syncMenuBarPinningStates() {
@@ -441,6 +457,9 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if let bluetooth = registry.utilities.first(where: { $0 is BluetoothUtility }) as? BluetoothUtility {
             bluetooth.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(bluetooth.id))
+        }
+        if let usbCable = registry.utilities.first(where: { $0 is USBCableUtility }) as? USBCableUtility {
+            usbCable.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(usbCable.id))
         }
     }
 
@@ -524,6 +543,10 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let bluetooth = BluetoothUtility()
         bluetooth.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(bluetooth.id))
         registry.register(bluetooth)
+
+        let usbCable = USBCableUtility()
+        usbCable.setMenuBarPinned(preferences.isUtilityEffectivelyPinned(usbCable.id))
+        registry.register(usbCable)
     }
 
     /// Prevents duplicate menu bar icons and competing `CGEventTap`s when a second copy is launched.
