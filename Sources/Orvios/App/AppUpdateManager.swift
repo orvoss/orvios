@@ -704,6 +704,11 @@ public final class AppUpdateManager {
         fi
 
         /usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true
+        /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" 2>/dev/null || true
+        if [ -d "$TARGET_APP/Contents/PlugIns/OrviosFotMobWidget.appex" ]; then
+          /usr/bin/pluginkit -a "$TARGET_APP/Contents/PlugIns/OrviosFotMobWidget.appex" 2>/dev/null || true
+          /usr/bin/pluginkit -e use -i com.orvoss.orvios.fotmob-widget 2>/dev/null || true
+        fi
         /usr/bin/open -n "$TARGET_APP"
         rm -rf "$STAGING_DIR"
         """

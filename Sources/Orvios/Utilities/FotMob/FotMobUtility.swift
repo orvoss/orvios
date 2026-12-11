@@ -866,15 +866,40 @@ public final class FotMobUtility: OrviosUtility {
 
     private func registerWidgetExtensionIfBundled() {
         guard let extensionURL = bundledWidgetExtensionURL else { return }
+        let appBundlePath = Bundle.main.bundlePath
+        let extensionPath = extensionURL.path
         widgetRegistrationTask?.cancel()
         widgetRegistrationTask = Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-            process.arguments = ["-a", extensionURL.path]
-            process.standardOutput = Pipe()
-            process.standardError = Pipe()
-            try? process.run()
+            Self.runRegistrationHelper(
+                executablePath: "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+                arguments: ["-f", appBundlePath]
+            )
+            Self.runRegistrationHelper(
+                executablePath: "/usr/bin/pluginkit",
+                arguments: ["-a", extensionPath]
+            )
+            Self.runRegistrationHelper(
+                executablePath: "/usr/bin/pluginkit",
+                arguments: ["-e", "use", "-i", FotMobWidgetConstants.widgetBundleIdentifier]
+            )
+            if !Task.isCancelled {
+                WidgetCenter.shared.reloadTimelines(ofKind: FotMobWidgetConstants.widgetKind)
+            }
+        }
+    }
+
+    private nonisolated static func runRegistrationHelper(executablePath: String, arguments: [String]) {
+        guard FileManager.default.isExecutableFile(atPath: executablePath) else { return }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executablePath)
+        process.arguments = arguments
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do {
+            try process.run()
             process.waitUntilExit()
+        } catch {
+            return
         }
     }
 

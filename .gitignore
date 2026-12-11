@@ -4,6 +4,13 @@ build/
 dist/
 *.xcodeproj/
 *.xcworkspace/
+!WidgetExtension/OrviosFotMobWidgetExtension.xcodeproj/
+!WidgetExtension/OrviosFotMobWidgetExtension.xcodeproj/project.pbxproj
+!WidgetExtension/OrviosFotMobWidgetExtension.xcodeproj/project.xcworkspace/
+!WidgetExtension/OrviosFotMobWidgetExtension.xcodeproj/project.xcworkspace/contents.xcworkspacedata
+!WidgetExtension/OrviosFotMobWidgetExtension.xcodeproj/xcshareddata/
+!WidgetExtension/OrviosFotMobWidgetExtension.xcodeproj/xcshareddata/**
+xcuserdata/
 DerivedData/
 .DS_Store
 *.swp
