@@ -69,6 +69,10 @@ public final class AudioControlUtility: OrviosUtility {
     @ObservationIgnored
     private var lastObservedOutput: AudioDeviceInfo?
     @ObservationIgnored
+    private var lastObservedOutputSince: TimeInterval?
+    @ObservationIgnored
+    private var lastBluetoothInputOverrideAt: TimeInterval?
+    @ObservationIgnored
     private var manuallyAllowedInputUID: String?
     @ObservationIgnored
     private var isApplyingInputOverride: Bool = false
@@ -179,6 +183,9 @@ public final class AudioControlUtility: OrviosUtility {
         removeSleepObserver()
         hotkeyManager.unregister()
         audioController.stop()
+        lastObservedOutput = nil
+        lastObservedOutputSince = nil
+        lastBluetoothInputOverrideAt = nil
     }
 
     public func refreshPermissions() {}
@@ -186,6 +193,9 @@ public final class AudioControlUtility: OrviosUtility {
     public func selectOutput(_ device: AudioDeviceInfo) {
         guard audioController.setDefaultOutput(deviceID: device.id) else { return }
         defaultOutputID = device.id
+        if lastObservedOutput?.uid != device.uid {
+            lastObservedOutputSince = nil
+        }
         lastObservedOutput = device
         onStateChange?()
     }
@@ -193,9 +203,13 @@ public final class AudioControlUtility: OrviosUtility {
     public func selectInput(_ device: AudioDeviceInfo) {
         // Respect any explicit manual input selection (Bluetooth, USB, wired, etc.)
         // until it disconnects or policy settings are changed.
+        let wasBluetoothInput = activeInputDevice?.transportType.isBluetooth == true
         manuallyAllowedInputUID = device.uid
         guard audioController.setDefaultInput(deviceID: device.id) else { return }
         defaultInputID = device.id
+        if wasBluetoothInput && !device.transportType.isBluetooth {
+            lastBluetoothInputOverrideAt = ProcessInfo.processInfo.systemUptime
+        }
         refreshMicMuteState(notify: false)
         onStateChange?()
     }
@@ -281,17 +295,25 @@ public final class AudioControlUtility: OrviosUtility {
             manuallyAllowedInputUID = nil
         }
 
+        let now = ProcessInfo.processInfo.systemUptime
         let currentOutput = activeOutputDevice
+        let previousOutputDuration = lastObservedOutputSince.map { max(0, now - $0) }
+        let timeSinceBluetoothInputOverride = lastBluetoothInputOverrideAt.map { max(0, now - $0) }
         if checkOutputUnplug,
            AudioControlPolicy.shouldAutoMuteOutputOnChange(
                previousOutput: lastObservedOutput,
                newOutput: currentOutput,
                availableOutputs: outputDevices,
+               previousOutputDuration: previousOutputDuration,
+               timeSinceBluetoothInputOverride: timeSinceBluetoothInputOverride,
                config: configuration
            ),
            let newOutID = currentOutput?.id {
             _ = audioController.setOutputMuted(true, deviceID: newOutID)
             lastGuardNotice = "Muted speakers after headphones unplugged"
+        }
+        if currentOutput?.uid != lastObservedOutput?.uid {
+            lastObservedOutputSince = (currentOutput != nil && checkOutputUnplug) ? now : nil
         }
         lastObservedOutput = currentOutput
 
@@ -319,6 +341,9 @@ public final class AudioControlUtility: OrviosUtility {
 
         if audioController.setDefaultInput(deviceID: target.id) {
             defaultInputID = target.id
+            if currentInput?.transportType.isBluetooth == true {
+                lastBluetoothInputOverrideAt = ProcessInfo.processInfo.systemUptime
+            }
             lastGuardNotice = reason
             refreshMicMuteState(notify: false)
             onBluetoothHijackBlocked?(reason)

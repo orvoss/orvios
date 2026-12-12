@@ -89,13 +89,24 @@ public enum AudioControlPolicy {
         return nonBluetooth.first
     }
 
+    /// Minimum time a Bluetooth output must remain active before a fallback to built-in speakers
+    /// is treated as a real disconnect rather than a connect-time handshake/profile bounce.
+    public static let minimumBluetoothDwellInterval: TimeInterval = 3.0
+
+    /// Grace period after switching default input away from a Bluetooth headset during which a
+    /// transient output fallback (caused by HFP/SCO -> A2DP endpoint teardown) must not auto-mute.
+    public static let bluetoothInputOverrideGraceInterval: TimeInterval = 2.5
+
     /// Returns `true` when audio output transitioned from headphones or a Bluetooth headset
-    /// back to built-in Mac speakers due to an actual unplug/disconnect (not a manual output switch)
-    /// and the user enabled the headphone-unplug mute guard.
+    /// back to built-in Mac speakers due to an actual unplug/disconnect (not a manual output switch
+    /// or a Bluetooth connect-time/profile-reconfiguration bounce) and the user enabled the
+    /// headphone-unplug mute guard.
     public static func shouldAutoMuteOutputOnChange(
         previousOutput: AudioDeviceInfo?,
         newOutput: AudioDeviceInfo?,
         availableOutputs: [AudioDeviceInfo]? = nil,
+        previousOutputDuration: TimeInterval? = nil,
+        timeSinceBluetoothInputOverride: TimeInterval? = nil,
         config: AudioControlConfiguration
     ) -> Bool {
         guard config.isEnabled, config.muteOutputOnHeadphonesUnplug else {
@@ -121,16 +132,54 @@ public enum AudioControlPolicy {
             return false
         }
 
+        if previousOutput.transportType.isBluetooth {
+            // Ignore transient fallbacks while a Bluetooth headset is still completing its initial
+            // connection handshake (e.g. AirPods handoff or A2DP/HFP profile negotiation).
+            if let previousOutputDuration, previousOutputDuration < minimumBluetoothDwellInterval {
+                return false
+            }
+            // Ignore transient fallbacks immediately after kicking a Bluetooth headset off the
+            // default input, which can trigger an HFP/SCO -> A2DP CoreAudio endpoint reset.
+            if let timeSinceBluetoothInputOverride,
+               timeSinceBluetoothInputOverride >= 0,
+               timeSinceBluetoothInputOverride < bluetoothInputOverrideGraceInterval {
+                return false
+            }
+        }
+
         // Only mute if the previous headphone/Bluetooth device actually disconnected.
-        // If it is still available, the user manually switched outputs (e.g. in Control Center).
+        // If it is still available, the user manually switched outputs (e.g. in Control Center)
+        // or the Bluetooth device swapped CoreAudio endpoints while staying connected.
         if let availableOutputs {
-            let previousStillConnected = availableOutputs.contains { $0.uid == previousOutput.uid }
+            let previousStillConnected: Bool
+            if previousOutput.transportType.isBluetooth {
+                let previousIdentity = normalizedBluetoothIdentity(for: previousOutput.uid)
+                previousStillConnected = availableOutputs.contains { candidate in
+                    candidate.uid == previousOutput.uid ||
+                        (candidate.transportType.isBluetooth &&
+                         normalizedBluetoothIdentity(for: candidate.uid) == previousIdentity)
+                }
+            } else {
+                previousStillConnected = availableOutputs.contains { $0.uid == previousOutput.uid }
+            }
             if previousStillConnected {
                 return false
             }
         }
 
         return true
+    }
+
+    /// Normalizes a Bluetooth CoreAudio UID by stripping trailing `:output` / `:input` stream
+    /// suffixes so profile/endpoint swaps on the same headset match as the same physical device.
+    static func normalizedBluetoothIdentity(for uid: String) -> String {
+        let lowered = uid.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        for suffix in [":output", ":input"] {
+            if lowered.hasSuffix(suffix) {
+                return String(lowered.dropLast(suffix.count))
+            }
+        }
+        return lowered
     }
 
     /// Sorts audio devices consistently: built-in first, then USB/hardware, Bluetooth, HDMI, virtual,

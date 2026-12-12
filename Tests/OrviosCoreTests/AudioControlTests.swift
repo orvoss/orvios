@@ -287,6 +287,81 @@ final class AudioControlTests: XCTestCase {
         )
     }
 
+    func testBluetoothConnectBounceAndInputOverrideDoNotFalseAutoMute() {
+        let config = AudioControlConfiguration(isEnabled: true, muteOutputOnHeadphonesUnplug: true)
+
+        // Newly connecting Bluetooth output bouncing back to built-in speakers during handshake
+        // (dwell < minimumBluetoothDwellInterval) must NOT auto-mute.
+        XCTAssertFalse(
+            AudioControlPolicy.shouldAutoMuteOutputOnChange(
+                previousOutput: airPodsOutput,
+                newOutput: builtInSpeakers,
+                availableOutputs: [builtInSpeakers],
+                previousOutputDuration: 0.4,
+                config: config
+            )
+        )
+
+        // Settled Bluetooth output bouncing briefly right after blocking Bluetooth mic hijack
+        // (HFP/SCO -> A2DP endpoint reset) must NOT auto-mute.
+        XCTAssertFalse(
+            AudioControlPolicy.shouldAutoMuteOutputOnChange(
+                previousOutput: airPodsOutput,
+                newOutput: builtInSpeakers,
+                availableOutputs: [builtInSpeakers],
+                previousOutputDuration: 120.0,
+                timeSinceBluetoothInputOverride: 0.3,
+                config: config
+            )
+        )
+
+        // Same Bluetooth headset changing UID suffix (e.g. ":output" -> base address) while still
+        // present in availableOutputs must NOT auto-mute.
+        let airPodsBaseUIDOutput = AudioDeviceInfo(
+            id: 23,
+            uid: "AA-BB-CC",
+            name: "AirPods Pro",
+            transportType: .bluetooth,
+            hasInput: false,
+            hasOutput: true,
+            isHeadphoneOutput: true
+        )
+        XCTAssertFalse(
+            AudioControlPolicy.shouldAutoMuteOutputOnChange(
+                previousOutput: airPodsOutput,
+                newOutput: builtInSpeakers,
+                availableOutputs: [builtInSpeakers, airPodsBaseUIDOutput],
+                previousOutputDuration: 60.0,
+                timeSinceBluetoothInputOverride: 30.0,
+                config: config
+            )
+        )
+
+        // Settled Bluetooth output actually disappearing outside the override grace period MUST auto-mute.
+        XCTAssertTrue(
+            AudioControlPolicy.shouldAutoMuteOutputOnChange(
+                previousOutput: airPodsOutput,
+                newOutput: builtInSpeakers,
+                availableOutputs: [builtInSpeakers],
+                previousOutputDuration: 10.0,
+                timeSinceBluetoothInputOverride: 10.0,
+                config: config
+            )
+        )
+
+        // Wired headphones still auto-mute immediately even after short dwell.
+        XCTAssertTrue(
+            AudioControlPolicy.shouldAutoMuteOutputOnChange(
+                previousOutput: wiredHeadphones,
+                newOutput: builtInSpeakers,
+                availableOutputs: [builtInSpeakers],
+                previousOutputDuration: 0.2,
+                timeSinceBluetoothInputOverride: 0.2,
+                config: config
+            )
+        )
+    }
+
     func testManuallyAllowedInputPreventsBounceBackForWiredOrUSBMic() {
         let config = AudioControlConfiguration(
             isEnabled: true,
